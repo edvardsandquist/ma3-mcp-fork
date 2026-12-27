@@ -1,10 +1,44 @@
 """MA3 File Communication - Direct file-based IPC with grandMA3."""
 
+import os
+import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Optional
 
 from .config import get_command_file, get_response_file
+
+if sys.platform == "darwin":
+    import fcntl
+
+    # Exposed by the fcntl module on macOS; 48 is the value in <sys/fcntl.h>.
+    _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+
+
+def _read_uncached(path: Path) -> bytes:
+    """
+    Read a whole file without using the local file cache.
+
+    When the exchange folder is an SMB share, macOS can keep serving an old copy
+    of mcp_response.txt from its cache, so the answer from the console is never
+    seen. F_NOCACHE makes every read go to the server.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if sys.platform == "darwin":
+            try:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except OSError:
+                pass  # Not supported by this file system; a normal read still works.
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
 
 
 def _ensure_files() -> None:
@@ -39,7 +73,7 @@ def send(command: str, timeout: float = 5.0) -> Optional[str]:
     start = time.time()
     while time.time() - start < timeout:
         try:
-            response = response_file.read_text().strip()
+            response = _read_uncached(response_file).decode("utf-8", "replace").strip()
             if response.startswith(f"{request_id}:"):
                 return response[len(request_id) + 1:]
         except Exception:
