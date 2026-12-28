@@ -2,7 +2,7 @@
 Configuration management for MA3-MCP.
 
 Paths and settings can be configured via:
-1. Environment variables (MA3_COMMAND_FILE, MA3_RESPONSE_FILE)
+1. Environment variables (MA3_IPC_DIR, MA3_TIMEOUT, ..., see .env.example)
 2. .env file in project root
 3. Default platform-specific paths
 """
@@ -29,7 +29,8 @@ def get_default_ipc_dir() -> Path:
     elif system == "Windows":
         return Path("C:/ProgramData/MA3")
     else:
-        raise RuntimeError(f"Unsupported platform: {system}")
+        # grandMA3 onPC does not run here, so this is a mounted folder: set MA3_IPC_DIR.
+        return Path("/tmp/ma3")
 
 
 def get_ipc_dir() -> Path:
@@ -54,6 +55,29 @@ def get_response_file() -> Path:
     if env_file:
         return Path(env_file)
     return get_ipc_dir() / "mcp_response.txt"
+
+
+def get_lock_file() -> Path:
+    """Get the path of the lock that lets one MCP client at a time use the files."""
+    return get_command_file().parent / "mcp_client.lock"
+
+
+def get_timeout() -> float:
+    """Seconds without any sign of life from the console before a tool gives up."""
+    try:
+        return max(1.0, float(os.environ.get("MA3_TIMEOUT", "5")))
+    except ValueError:
+        return 5.0
+
+
+def get_user() -> Optional[str]:
+    """The MA3 user that the plugin has to run as, or None when any user is fine."""
+    return os.environ.get("MA3_USER", "").strip() or None
+
+
+def get_client_name() -> Optional[str]:
+    """Name for this client in the change log on the console, or None to use its own."""
+    return os.environ.get("MA3_CLIENT_NAME", "").strip() or None
 
 
 def get_ma3_plugin_dir() -> Optional[Path]:

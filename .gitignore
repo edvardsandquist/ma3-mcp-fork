@@ -26,6 +26,7 @@ build/
 .pytest_cache/
 .coverage
 htmlcov/
+ma3_live_check.json
 
 # Poetry
 poetry.lock

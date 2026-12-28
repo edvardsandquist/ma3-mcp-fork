@@ -1,28 +1,416 @@
 """MCP Server for grandMA3 control."""
 
+import functools
+import math
+from inspect import cleandoc, signature
+from typing import Any, Callable, Literal, Optional
+
+import anyio
 from mcp.server.fastmcp import FastMCP
-from ma3_mcp.ma3_comm import send, cmd
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import Tool, ToolAnnotations
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-mcp = FastMCP(
+from ma3_mcp import __version__
+from ma3_mcp.config import get_command_file, get_user
+from ma3_mcp.errors import MA3Error
+from ma3_mcp.ma3_comm import Answer, connection
+from ma3_mcp.render import clean, group_rows, to_json
+
+
+class StrictMCP(FastMCP):
+    """
+    FastMCP drops arguments that a tool does not have. With a misspelled dry_run a cue would
+    really be deleted, so here such a call fails before anything is sent to the console.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        self.arguments: dict[str, list[str]] = {}  # of each tool
+        super().__init__(*args, **kwargs)
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for t in tools:
+            t.inputSchema = {**t.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        known = self.arguments.get(name, list(arguments))
+        unknown = [argument for argument in arguments if argument not in known]
+        try:
+            if not unknown:
+                return await super().call_tool(name, arguments)
+            problem = f"{name} has no argument {' or '.join(unknown)}. Its arguments: {', '.join(known) or 'none'}."
+        except ToolError as error:
+            if not isinstance(error.__cause__, ValidationError):
+                raise
+            wrong = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.__cause__.errors()]
+            problem = f"Wrong arguments for {name}. {'; '.join(wrong)}."
+        raise ToolError(str(MA3Error(f"{problem} Nothing was run.", code="bad_argument")))
+
+
+mcp = StrictMCP(
     "grandMA3",
-    instructions="""
-    Control grandMA3 lighting console via MCP.
+    # Some clients cut everything after 2,048 characters.
+    instructions=cleandoc("""
+    Control a grandMA3 lighting console in a show that a person, "the operator", is programming
+    at the same time from another station. You have your own programmer. Stage output, cues,
+    presets and playback are shared.
 
-    CRITICAL SYNTAX RULES:
-    - Combine groups/fixtures with + not comma: "Group 1 + Group 3 At Full"
-    - Use Thru for ranges: "Group 19 Thru 24 At Full"
-    - Always append /NC to Store and Delete commands to avoid confirmation popups
-    - Group by NUMBER is more reliable than by name (use ma3_list_groups() to find numbers)
+    RULES
+    1. Change cues with ma3_apply_preset_to_cue, ma3_set_cue_values or ma3_program_cues. They
+       work in Preview: the stage does not change, the stored cue is read back and checked, and
+       nothing stays in the programmer. Prefer presets to raw values: then the cue follows when
+       the operator updates the preset.
+    2. Leave the live programmer alone (ma3_select, ma3_set_attribute, ma3_set_color,
+       ma3_set_position, ma3_store_cue) unless the operator wants to see something on stage.
+       Then always end with ma3_clear_programmer, also after an error.
+    3. Read a cue before you change it (ma3_get_cue_values). If a tool says that it changed
+       since then, the operator is probably working on it: read it again and check that your
+       edit still makes sense. Pass override=True or allow_live=True only when the operator
+       agrees.
+    4. Playback, faders and most raw commands are locked until the operator unlocks them at the
+       console. When something is locked, say what you need. Do not look for another way.
+    5. Errors say whether something was changed ("ran"). After "ran: unknown" it may still run:
+       call ma3_check_command with the request_id first. Never blindly repeat a store or a
+       playback command.
 
-    WORKFLOW FOR FIXTURE CONTROL:
-    1. ma3_select("Group 17")           → select fixtures
-    2. ma3_set_attribute("Dimmer", 100) → set values on selection
-    3. ma3_store_cue(1, name="Look")    → optionally store to cue
+    USUAL STEPS
+    ma3_status -> ma3_get_sequence_overview -> ma3_get_cue_values -> a tool from rule 1 (large
+    edits: dry_run=True first) -> tell the operator what changed. ma3_undo_change takes a
+    change back.
 
-    For one-off commands not covered by specific tools, use ma3_command().
-    The MA3 console must be running with the MCP plugin active.
-    """,
+    NOTATION
+    - Fixtures: "1", "1 Thru 10 + 15", "Group 5 + Group 7". Use +, not a comma.
+    - Presets: "4.1" is preset 1 in pool 4. Values are percent, times are seconds.
+    - sequence=0 is the one selected on this station. Results name the sequence they used.
+    - Cues track: a value stays until a later cue changes it. "tracks_into" lists the cues that
+      also look different after an edit. cue_only=True keeps them as they are.
+    """),
 )
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+
+def _client_name() -> Optional[str]:
+    """Name that the MCP client gave itself, for the change log."""
+    try:
+        params = mcp.get_context().session.client_params
+        return params.clientInfo.name if params else None
+    except (AttributeError, LookupError, ValueError):
+        return None
+
+
+def tool(*, changes: bool = False, destructive: bool = False) -> Callable:
+    """
+    Register a tool. It runs in a thread, so that waiting for the console does not block the
+    server. The plain function stays usable from Python.
+    """
+
+    def register(function: Callable[..., str]) -> Callable[..., str]:
+        @functools.wraps(function)
+        async def run(*args: Any, **kwargs: Any) -> str:
+            connection.name = connection.name or _client_name()
+            return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs))
+
+        hints = ToolAnnotations(readOnlyHint=not changes, destructiveHint=destructive, openWorldHint=False)
+        mcp.add_tool(run, annotations=hints)
+        mcp.arguments[function.__name__] = list(signature(function).parameters)
+        return function
+
+    return register
+
+
+def _learn(result: Any, sequence: Optional[int] = None) -> None:
+    """Remember what the cues in an answer looked like, to notice later that somebody changed them."""
+    if isinstance(result, list):
+        for item in result:
+            _learn(item, sequence)
+    if not isinstance(result, dict):
+        return
+    sequence = result.get("sequence", sequence)
+    if sequence and "k" in result:
+        connection.remember(sequence, result["k"], result.get("print"))
+    for key in ("cues", "prints", "next_cue", "kept_by_break"):
+        _learn(result.get(key), sequence)
+
+
+def _call(op: str, changes: bool = False, **args: Any) -> Answer:
+    """Run an operation of the plugin and keep the fingerprints of the cues it returns."""
+    try:
+        answer = connection.request(op, {k: v for k, v in args.items() if v is not None}, changes=changes)
+    except MA3Error as error:
+        _learn(error.result)
+        result = clean(error.result)
+        # A cue that does not exist comes without any content: it only has to be forgotten.
+        error.result = None if isinstance(result, dict) and result.keys() == {"sequence"} else result
+        raise
+    _learn(answer.result)
+    return answer
+
+
+def _show(answer: Answer, **more: Any) -> str:
+    out = {**clean(answer.result), **{key: value for key, value in more.items() if value is not None}}
+    if answer.warnings:
+        out["warnings"] = answer.warnings
+    return to_json(out)
+
+
+def _thousandths(cue: float) -> int:
+    """Cue 1.5 is 1500 inside the console."""
+    k = round(cue * 1000)
+    if k < 1 or abs(cue * 1000 - k) > 1e-6:
+        raise MA3Error(f"{cue} is not a cue number. Use a number above 0 with at most three decimals.", code="bad_argument")
+    return k
+
+
+def _timing(fade_in: Optional[float] = None, fade_out: Optional[float] = None, delay_in: Optional[float] = None,
+            delay_out: Optional[float] = None, snap_delay: Optional[float] = None) -> dict[str, float]:
+    times = {"fade_in": fade_in, "fade_out": fade_out, "delay_in": delay_in, "delay_out": delay_out, "snap_delay": snap_delay}
+    return {name: value for name, value in times.items() if value is not None}
+
+
+def _timed(trigger_type: Optional[str]) -> bool:
+    """Whether a trigger of this type has a time."""
+    return (trigger_type or "").strip().lower() in ("time", "follow")
+
+
+# =============================================================================
+# Status
+# =============================================================================
+
+_MODES = {
+    "off": "agents are switched off; only ma3_clear_programmer works",
+    "read": "you can read, and clear your own programmer; changes and playback are locked",
+    "program": "you can read and program; playback, faders and raw commands are locked",
+    "full": "you can do everything, including playback",
+}
+
+
+@tool()
+def ma3_status() -> str:
+    """
+    Is the console there, and what are you allowed to do?
+
+    Returns whether MA3 answers and how fast, the mode the operator has set, the user and
+    station you work as, the show file, whether this station is in Preview, whether an
+    interrupted edit needs ma3_recover, who is using the live programmer, and the last change.
+    """
+    facts = {"server_version": __version__, "folder": str(get_command_file().parent)}
+    try:
+        answer = _call("status")
+    except MA3Error as error:
+        return to_json({"connected": False, "problem": str(error), **facts})
+    mode = answer.result.get("mode", "")
+    return _show(answer, connected=True, response_ms=round(answer.seconds * 1000), allowed=_MODES.get(mode, mode), **facts)
+
+
+@tool()
+def ma3_whoami() -> str:
+    """
+    Which user, profile, station and session do your commands run as?
+
+    Also lists the users of the show and who shares your profile. Preview belongs to the
+    profile, so nobody else should share yours.
+    """
+    answer = _call("whoami")
+    shared = ", ".join(map(str, answer.result.get("profile_shared_with") or []))
+    if shared and not any(shared in warning for warning in answer.warnings):
+        answer.warnings.append(
+            f"You share a user profile with {shared}, and with it the programmer and Preview. That is fine as long as nobody "
+            "works as them at another station.")
+    note = None if get_user() else (
+        "The setting MA3_USER is empty, so your commands run as whoever starts the plugin. With the name of your user "
+        "in it, nothing is run when the plugin was started at the wrong station.")
+    return _show(answer, note=note)
+
+
+@tool()
+def ma3_check_command(request_id: str) -> str:
+    """
+    Find out what became of a command after an error with "ran: unknown".
+
+    Args:
+        request_id: The request_id from the error message
+    """
+    answer = _call("request.status", id=request_id)
+    found = answer.result
+    if found.pop("forgotten", None):
+        return _show(answer, note="That was so long ago that the plugin has no record of it any more. Look at ma3_get_change_log and at the cue.")
+    if not found.get("found"):
+        return _show(answer, note=(
+            f"There is no record of this command, so it has not run, or it only read something. The records go back to "
+            f"{found.get('records_since')}. If you sent it before that, look at ma3_get_change_log and at the cue."))
+    reply = found.pop("reply", None) or {}
+    if found.get("state") == "interrupted":
+        return _show(answer, note=(
+            "The plugin was stopped or restarted in the middle of it, so it can be half done. Look at ma3_get_change_log and at the "
+            "cue, and ask ma3_status whether ma3_recover is needed."))
+    if found.get("state") != "done":
+        return _show(answer, note="It is still running.")
+    _learn(reply.get("result"))
+    error, dry_run = reply.get("error") or {}, found.get("dry_run")
+    return _show(answer, succeeded=bool(reply.get("ok")), ran=error.get("ran", "no" if dry_run else "yes"), message=error.get("message"),
+                 change_id=error.get("change_id"), result=clean(reply.get("result")), reply_warnings=reply.get("warnings"),
+                 note="This was a dry run, so nothing was changed." if dry_run else None)
+
+
+# =============================================================================
+# Programming cues without touching the stage
+# =============================================================================
+
+
+class Look(BaseModel):
+    """What one selection of fixtures does in a cue."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixtures: str = Field(description='For example "1 Thru 10 + 15" or "Group 5"')
+    presets: list[str] = Field(default=[], description='Presets to use, for example ["4.1", "2.3"]')
+    values: dict[str, float] = Field(default={}, description='Attribute values in percent, for example {"Dimmer": 80}')
+
+
+class CueEdit(BaseModel):
+    """One cue (or one part of it) to build."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cue: float
+    looks: list[Look]
+    part: int = 0
+    name: str = ""
+    mode: Literal["merge", "overwrite"] = Field(default="merge", description="For a cue that exists already")
+    cue_only: bool = Field(default=False, description="Keep the following cues as they are")
+    fade_in: Optional[float] = None
+    fade_out: Optional[float] = None
+    delay_in: Optional[float] = None
+    delay_out: Optional[float] = None
+    trigger_type: Optional[str] = Field(default=None, description="Go, Time, Follow, Sound or BPM")
+    trigger_time: Optional[float] = None
+    override: bool = Field(default=False, description="Change it although it was not read or was changed by someone else")
+
+
+def _program(edits: list[CueEdit], sequence: int, dry_run: bool, allow_live: bool, backup: bool) -> str:
+    items = []
+    for edit in edits:
+        k = _thousandths(edit.cue)
+        trigger = {"type": edit.trigger_type, "time": edit.trigger_time} if edit.trigger_type else None
+        if edit.trigger_time is not None and not _timed(edit.trigger_type):
+            raise MA3Error(f'Cue {edit.cue:g}: trigger_time needs the trigger_type "Time" or "Follow". Nothing was stored.', code="bad_argument")
+        items.append({
+            "cue": k, "part": edit.part, "name": edit.name or None, "mode": edit.mode, "cue_only": edit.cue_only,
+            "timing": _timing(edit.fade_in, edit.fade_out, edit.delay_in, edit.delay_out), "trigger": trigger,
+            "looks": [{"fixtures": look.fixtures, "presets": look.presets, "values": list(look.values.items())} for look in edit.looks],
+            "seen": connection.seen(k), "override": edit.override,
+        })
+    answer = _call("cue.program", changes=not dry_run, sequence=sequence, items=items, dry_run=dry_run,
+                   allow_live=allow_live, backup=backup)
+    return _show(answer)
+
+
+@tool(changes=True, destructive=True)
+def ma3_apply_preset_to_cue(
+    preset: str,
+    fixtures: str,
+    cue: float,
+    sequence: int = 0,
+    part: int = 0,
+    name: str = "",
+    mode: Literal["merge", "overwrite"] = "merge",
+    fade_in: Optional[float] = None,
+    fade_out: Optional[float] = None,
+    cue_only: bool = False,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
+) -> str:
+    """
+    Put a preset into a cue without changing the stage. The cue stays linked to the preset.
+
+    Works in Preview with a programmer of its own: applies the preset, stores, reads the cue
+    back, and always clears up behind itself. Creates the cue (and the sequence) if needed.
+
+    Args:
+        preset: "4.1" or the name of the preset (see ma3_list_presets)
+        fixtures: "1 Thru 10 + 15", "Group 5"
+        cue: Cue number, for example 1 or 1.5
+        sequence: 0 = selected sequence
+        part: Cue part, 0 = the main part
+        name: Name for the cue or part
+        mode: For an existing cue: "merge" adds to it, "overwrite" replaces its content
+        fade_in, fade_out: Seconds; left out = no change
+        cue_only: Keep the following cues as they are (otherwise the change tracks on)
+        dry_run: Only show what would be stored
+        override: Change a cue that you did not read, or that changed since you read it
+        allow_live: Go on although a running sequence would change the stage now
+        backup: Copy the old cue to the sequence "MCP Backup" first
+    """
+    edit = CueEdit(cue=cue, part=part, name=name, mode=mode, cue_only=cue_only, fade_in=fade_in, fade_out=fade_out,
+                   override=override, looks=[Look(fixtures=fixtures, presets=[preset])])
+    return _program([edit], sequence, dry_run, allow_live, backup)
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_cue_values(
+    fixtures: str,
+    values: dict[str, float],
+    cue: float,
+    sequence: int = 0,
+    part: int = 0,
+    name: str = "",
+    mode: Literal["merge", "overwrite"] = "merge",
+    fade_in: Optional[float] = None,
+    fade_out: Optional[float] = None,
+    cue_only: bool = False,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
+) -> str:
+    """
+    Put attribute values into a cue without changing the stage.
+
+    Like ma3_apply_preset_to_cue, but with plain values. Use a preset when there is one.
+
+    Args:
+        fixtures: "1 Thru 10 + 15", "Group 5"
+        values: Percent for each attribute, for example {"Dimmer": 80, "Pan": 50}.
+            ma3_list_attributes shows the names. Setting one color of a mix also stores the
+            others; the result lists everything.
+        cue, sequence, part, name, mode, fade_in, fade_out, cue_only, dry_run, override,
+        allow_live, backup: see ma3_apply_preset_to_cue
+    """
+    edit = CueEdit(cue=cue, part=part, name=name, mode=mode, cue_only=cue_only, fade_in=fade_in, fade_out=fade_out,
+                   override=override, looks=[Look(fixtures=fixtures, values=values)])
+    return _program([edit], sequence, dry_run, allow_live, backup)
+
+
+@tool(changes=True, destructive=True)
+def ma3_program_cues(
+    cues: list[CueEdit],
+    sequence: int = 0,
+    dry_run: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
+) -> str:
+    """
+    Build several cues, or a cue with several looks, in one go without changing the stage.
+
+    Everything is checked before the first cue is stored. If a cue fails, it stops there and
+    tells which cues were stored. Later looks in a cue win over earlier ones.
+
+    Args:
+        cues: For example [{"cue": 1, "name": "Intro", "fade_in": 3, "looks": [
+            {"fixtures": "Group 1", "presets": ["4.1"], "values": {"Dimmer": 80}},
+            {"fixtures": "Group 2", "presets": ["2.5"]}]}]
+        sequence: 0 = selected sequence
+        dry_run, allow_live, backup: see ma3_apply_preset_to_cue
+    """
+    return _program([CueEdit.model_validate(c) for c in cues], sequence, dry_run, allow_live, backup)
 
 
 # =============================================================================
@@ -30,68 +418,24 @@ mcp = FastMCP(
 # =============================================================================
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
 def ma3_command(command: str) -> str:
     """
-    Execute any grandMA3 console command string directly.
+    Run a raw grandMA3 command. Prefer the other tools: they check the result.
 
-    Use this for one-off commands not covered by other tools.
-    For fixture control workflows, prefer ma3_select() + ma3_set_attribute().
+    Allowed without the mode "full" (they only touch your own programmer, but change the stage
+    at once): "Fixture 1 Thru 10", "Group 1 + Group 3 At Full", "At 50", "At Preset 4.1",
+    "ClearAll". Everything else needs the mode "full", which only the operator can set at the
+    console.
 
-    SELECTION SYNTAX — use + (not comma) to combine:
-    - "Fixture 1 At 50"                   → fixture 1 dimmer to 50%
-    - "Fixture 1 Thru 10 At Full"         → fixtures 1-10 to 100%
-    - "Group 1 At 50"                     → group 1 dimmer to 50%
-    - "Group 1 + Group 3 At Full"         → groups 1 AND 3 to 100%
-    - "Group 19 Thru 24 At Full"          → groups 19,20,21,22,23,24 to 100%
-    - "Group 17 + Group 19 Thru 24 At Full" → group 17 AND 19-24 to 100%
-
-    CUE MANAGEMENT:
-    - "Store Cue 1 /NC"                   → store programmer to cue 1
-    - "Delete Cue 5 /NC"                  → delete cue 5
-    - "Copy Cue 1 At Cue 10 /NC"         → copy cue 1 to cue 10
-    - "Move Cue 2 At Cue 5 /NC"          → move cue 2 to position 5
-    - "Update Cue 1 /NC"                  → update cue 1 with programmer
-
-    PLAYBACK:
-    - "Go+ Sequence 1"                    → next cue in sequence 1
-    - "Go- Sequence 1"                    → previous cue
-    - "Off Sequence 1"                    → stop sequence 1
-
-    EXECUTORS:
-    - "Assign Sequence 1 At Page 1.201"  → assign sequence to executor
-    - "Label Page 1.201 \"Main Show\""   → name an executor
-    - "Off Executor 1.201"               → turn off executor
-
-    PROGRAMMER:
-    - "Clear"                             → clear programmer values
-    - "ClearAll"                          → clear programmer AND selection
-    - "Oops"                              → undo last action
-    - "Stomp"                             → remove active values from programmer
-
-    MODES:
-    - "Blind" / "Blind Off"             → toggle blind mode
-    - "Highlight" / "Highlight Off"     → toggle highlight
-    - "BlackOut" / "BlackOut Off"       → master blackout
-
-    PRESETS / GROUPS:
-    - "Store Preset 1.1 \"Color Red\" /NC" → store preset
-    - "Call Preset 1.1"                    → apply preset to selection
-    - "Store Group 1 \"All Movers\" /NC"   → store selection as group
-    - "Park Fixture 1" / "Unpark Fixture 1"
-
-    FLAGS (append to commands):
-    - /NC         → no confirmation popup (always use with Store/Delete)
-    - /Merge      → merge into existing object
-    - /Overwrite  → overwrite existing object
+    In a raw command use + to combine and Thru for ranges, and end commands that ask back
+    (Store, Delete, Copy, Assign, Import, ...) with /NC, because otherwise a window opens at
+    the console. Raw commands are not checked, not backed up, and not in the change log.
 
     Args:
-        command: MA3 command string
-
-    Returns:
-        "Ok" or empty string on success, error message on failure
+        command: Command as it is typed at the console
     """
-    return cmd(command) or "Command executed"
+    return _show(_call("cmd", changes=True, command=command))
 
 
 # =============================================================================
@@ -99,89 +443,89 @@ def ma3_command(command: str) -> str:
 # =============================================================================
 
 
-@mcp.tool()
+@tool()
 def ma3_list_fixtures() -> str:
-    """
-    List all patched fixtures with their IDs (FID), names, and DMX patch addresses.
-
-    Returns JSON array. Use FID values with ma3_select() or ma3_set_attribute_single().
-    Run this first if you don't know which fixture IDs exist.
-    """
-    return send("listfix:") or "No fixtures found"
+    """List all patched fixtures: ID (fid), name, DMX address, and how many cells they have."""
+    return _show(_call("fix.list"))
 
 
-@mcp.tool()
+@tool()
 def ma3_list_attributes(fixture_id: int) -> str:
     """
-    List all attributes of a fixture.
+    List the attributes of a fixture (Dimmer, Pan, Tilt, ColorRGB_R, ...), its cells included.
 
     Args:
         fixture_id: The fixture ID (FID)
-
-    Returns:
-        JSON with available attributes (Dimmer, Pan, Tilt, ColorRGB_R, etc.)
     """
-    return send(f"listattr:{fixture_id}") or f"Could not get attributes for fixture {fixture_id}"
+    return _show(_call("fix.attrs", fixture=fixture_id))
 
 
-@mcp.tool()
+@tool()
 def ma3_get_attribute(fixture_id: int, attribute: str) -> str:
     """
-    Get detailed attribute data including programmer values.
+    Details of one attribute of a fixture: programmer value and DMX output.
 
     Args:
         fixture_id: The fixture ID (FID)
-        attribute: Attribute name (e.g., "Dimmer", "Pan", "ColorRGB_R")
-
-    Returns:
-        JSON with attribute data, programmer value in "programmer.step1.absolute"
+        attribute: Attribute name, for example "Dimmer"
     """
-    return send(f"getattr:{fixture_id} {attribute}") or f"Could not get {attribute}"
+    return _show(_call("fix.attr", fixture=fixture_id, attribute=attribute))
 
 
-@mcp.tool()
+@tool()
 def ma3_get_fixture_value(fixture_id: int, attribute: str) -> str:
     """
-    Get current programmer value of a fixture attribute.
+    Value of one attribute in the live programmer, or in_programmer: false.
 
     Args:
         fixture_id: The fixture ID (FID)
         attribute: Attribute name
-
-    Returns:
-        Value as percentage, or "Not in programmer"
     """
-    result = send(f"getprog:{fixture_id} {attribute}")
-    return result or "Not in programmer"
+    return _show(_call("prog.value", fixture=fixture_id, attribute=attribute))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_attribute_single(fixture_id: int, attribute: str, value: float) -> str:
     """
-    Set attribute on a SINGLE fixture (selects it first).
-    
-    For multiple fixtures, use ma3_select() + ma3_set_attribute() instead.
-    
+    LIVE: select one fixture and set an attribute. Changes the stage at once.
+
+    To change a cue use ma3_set_cue_values. End with ma3_clear_programmer.
+
     Args:
         fixture_id: The fixture ID (FID)
         attribute: Attribute name
-        value: Value (0-100)
+        value: 0-100
     """
-    cmd(f"ClearSelection")
-    cmd(f"Fixture {fixture_id}")
-    return send(f"setattr:{attribute} {value}") or "Failed"
+    return _show(_call("prog.set", changes=True, fixture=fixture_id, values=[[attribute, value]]))
 
 
-@mcp.tool()
+@tool()
 def ma3_list_groups() -> str:
-    """
-    List all fixture groups with their numbers and names.
+    """List all groups with number and name. Select them by number: "Group 17"."""
+    return _show(_call("group.list"))
 
-    Returns JSON array with group number and name.
-    Use group NUMBER (not name) with ma3_select("Group 17") — it is faster and more reliable.
-    Run this first if you need to find which group number corresponds to a fixture type.
+
+@tool()
+def ma3_list_presets(pool: str = "") -> str:
     """
-    return send("listgroups:") or "No groups found"
+    List presets, for example {"preset": "4.1", "name": "Red", "pool": "Color"}.
+
+    Args:
+        pool: Number or name of one pool ("4" or "Color"); empty = all pools
+    """
+    return _show(_call("preset.list", pool=pool or None))
+
+
+@tool()
+def ma3_get_preset_usage(preset: str, sequence: Optional[int] = None) -> str:
+    """
+    Which cues use a preset? Ask this before you suggest changing or deleting one.
+
+    Args:
+        preset: "4.1" or its name
+        sequence: Search only this sequence (0 = selected); left out = all sequences
+    """
+    return _show(_call("preset.usage", preset=preset, sequence=sequence))
 
 
 # =============================================================================
@@ -189,124 +533,127 @@ def ma3_list_groups() -> str:
 # =============================================================================
 
 
-@mcp.tool()
+@tool()
 def ma3_get_selection() -> str:
-    """
-    Get currently selected fixtures.
-    
-    IMPORTANT: All attribute operations (set_attribute, set_color, etc.) 
-    work on the current SELECTION. Always check selection before modifying!
-    
-    Returns:
-        JSON with selected fixtures
-    """
-    return send("getselection:") or "No selection"
+    """List the fixtures that are selected for your user."""
+    return _show(_call("sel.get"))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_select(fixture_spec: str) -> str:
     """
-    Select fixtures, REPLACING the current selection entirely.
+    LIVE: select fixtures in your programmer, replacing the selection.
 
-    ALWAYS call this before ma3_set_attribute() or ma3_set_color() to control
-    exactly which fixtures are modified.
+    Only needed for live work. The tools that change cues take the fixtures directly.
 
     Args:
-        fixture_spec: Selection string — examples:
-            "1"                      → single fixture by FID
-            "1 Thru 10"             → fixture range
-            "Group 17"              → group by number (PREFERRED — use ma3_list_groups() to find numbers)
-            "Group \"ALL MAC\""     → group by name (requires double quotes around name)
-            "Group 17 + Group 19 Thru 24"  → multiple groups (use + not comma)
-            "Clear"                 → clear selection
-
-    NOTE: Group by NUMBER is more reliable than by name. Prefer it.
-
-    Returns:
-        Confirmation string or "Selection changed"
+        fixture_spec: "1", "1 Thru 10", "Group 17", "Group 17 + Group 19 Thru 24",
+            "Group \\"ALL MAC\\"", or "Clear"
     """
-    return send(f"select:{fixture_spec}") or "Selection changed"
+    return _show(_call("sel.set", changes=True, fixtures=fixture_spec))
 
 
-@mcp.tool()
+def _fixtures_of(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fixtures: dict[Any, dict[str, Any]] = {}
+    for row in rows:
+        label = row.get("fixture")
+        entry = fixtures.setdefault(label, {"fid": label, "name": row.get("name"), "values": 0})
+        entry["values"] += 1
+    return list(fixtures.values())
+
+
+_OWNERS = (
+    'owner "unknown" means that the console does not tell whose value it is: it can show values of other users too. '
+    '"ours" was set by you, "not ours" was still there after you cleared your programmer.'
+)
+
+
+@tool()
 def ma3_list_programmer() -> str:
     """
-    List fixtures currently in the programmer (summary — no attribute values).
+    List the fixtures with values in the live programmer, whether they are selected or not.
 
-    Shows which fixtures have programmer values. For actual values per attribute,
-    use ma3_list_programmer_detailed() instead.
-    The programmer contents are what gets stored when you call ma3_store_cue().
+    Values of other users can be included. ma3_list_programmer_detailed shows the values.
     """
-    return send("listprog:") or "Programmer is empty"
+    answer = _call("prog.scan")
+    rows = answer.result.pop("rows")
+    fixtures = _fixtures_of(rows)
+    unknown = sum(1 for row in rows if row.get("owner") == "unknown")
+    return _show(answer, fixtures=fixtures, fixture_count=len(fixtures),
+                 owners={"ours": sum(1 for r in rows if r.get("owner") == "ours"), "unknown": unknown,
+                         "not_ours": sum(1 for r in rows if r.get("owner") == "not ours")},
+                 note=_OWNERS if unknown else None)
 
 
-@mcp.tool()
+@tool()
+def ma3_list_programmer_detailed() -> str:
+    """
+    List every value in the live programmer, whether the fixture is selected or not.
+
+    Fixtures with the same values are put together. "active": false marks values that were
+    stored already; MA3 does not store them again. "preset" is the preset that was applied
+    last; MA3 goes on showing it when the value was changed by hand after that. "owner" tells
+    whose value it is, as far as that is known: "ours", "not ours" or "unknown".
+    """
+    answer = _call("prog.scan")
+    rows = answer.result.pop("rows")
+    unknown = any(row.get("owner") == "unknown" for row in rows)
+    return _show(answer, values=group_rows(rows), total_fixtures=len(_fixtures_of(rows)), total_attributes=len(rows),
+                 note=_OWNERS if unknown else None)
+
+
+@tool(changes=True)
 def ma3_clear_programmer() -> str:
-    """Clear the programmer and selection (ClearAll)."""
-    return cmd("ClearAll") or "Programmer cleared"
+    """
+    Clear your own live programmer and selection (ClearAll). Works in every mode.
+
+    Does not touch the programmers of other users. still_visible counts values that are not
+    yours but that the console shows anyway.
+    """
+    return _show(_call("prog.clear", changes=True))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_attribute(attribute: str, value: float) -> str:
     """
-    Set an attribute value on the CURRENTLY SELECTED fixtures.
+    LIVE: set an attribute on the selected fixtures. Changes the stage at once.
 
-    IMPORTANT: Operates on current selection only. Call ma3_select() first.
+    To change a cue use ma3_set_cue_values. End with ma3_clear_programmer.
 
     Args:
-        attribute: Attribute name — common values:
-            "Dimmer"      → brightness (0=off, 100=full)
-            "Pan"         → horizontal position (0-100, 50=center)
-            "Tilt"        → vertical position (0-100, 50=center)
-            "ColorRGB_R"  → red channel
-            "ColorRGB_G"  → green channel
-            "ColorRGB_B"  → blue channel
-            Use ma3_list_attributes(fixture_id) to discover all attributes.
-        value: 0-100
-
-    Workflow:
-        ma3_select("Group 17")         # 1. select fixtures
-        ma3_set_attribute("Dimmer", 100)  # 2. set attribute on selection
+        attribute: "Dimmer", "Pan", "Tilt", "ColorRGB_R", ... (see ma3_list_attributes)
+        value: 0-100 (for Pan and Tilt 50 is the center)
     """
-    return send(f"setattr:{attribute} {value}") or "Failed"
+    return _show(_call("prog.set", changes=True, values=[[attribute, value]]))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_color(red: float, green: float, blue: float) -> str:
     """
-    Set RGB color on the CURRENTLY SELECTED fixtures.
+    LIVE: set the RGB color of the selected fixtures. Changes the stage at once.
 
-    IMPORTANT: Operates on current selection only. Call ma3_select() first.
+    To change a cue use ma3_apply_preset_to_cue or ma3_set_cue_values. End with
+    ma3_clear_programmer.
 
     Args:
-        red: 0-100 (0=none, 100=full red)
-        green: 0-100
-        blue: 0-100
-
-    Examples: (100,0,0)=red, (0,100,0)=green, (0,0,100)=blue,
-              (100,100,0)=yellow, (100,0,100)=magenta, (0,100,100)=cyan,
-              (100,100,100)=white, (0,0,0)=off
-
-    Workflow:
-        ma3_select("Group 5")          # 1. select fixtures
-        ma3_set_color(100, 0, 100)     # 2. set magenta on selection
+        red, green, blue: 0-100
     """
-    return send(f"setcolor:{red} {green} {blue}") or "Failed"
+    values = [["ColorRGB_R", red], ["ColorRGB_G", green], ["ColorRGB_B", blue]]
+    return _show(_call("prog.set", changes=True, values=values))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_position(pan: float, tilt: float) -> str:
     """
-    Set pan/tilt on the CURRENTLY SELECTED fixtures.
+    LIVE: set pan and tilt of the selected fixtures. Changes the stage at once.
 
-    IMPORTANT: Operates on current selection only. Call ma3_select() first.
+    To change a cue use ma3_apply_preset_to_cue or ma3_set_cue_values. End with
+    ma3_clear_programmer.
 
     Args:
-        pan: 0-100 (50 = center)
-        tilt: 0-100 (50 = center)
+        pan, tilt: 0-100 (50 = center)
     """
-    send(f"setattr:Pan {pan}")
-    return send(f"setattr:Tilt {tilt}") or "Position set"
+    return _show(_call("prog.set", changes=True, values=[["Pan", pan], ["Tilt", tilt]]))
 
 
 # =============================================================================
@@ -314,483 +661,401 @@ def ma3_set_position(pan: float, tilt: float) -> str:
 # =============================================================================
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
 def ma3_store_cue(
     cue: float,
     name: str = "",
     sequence: int = 0,
-    fade_in: float = 0,
-    fade_out: float = 0,
-    delay_in: float = 0,
-    delay_out: float = 0,
+    fade_in: Optional[float] = None,
+    fade_out: Optional[float] = None,
+    delay_in: Optional[float] = None,
+    delay_out: Optional[float] = None,
     merge: bool = False,
     overwrite: bool = False,
+    cue_only: bool = False,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
 ) -> str:
     """
-    Store programmer contents to a cue.
-    
-    💡 Best Practice: Always name cues descriptively!
-    Good names: "Intro", "Verse 1", "Chorus Bump", "Blackout"
+    LIVE: store your live programmer to a cue, then read the cue back.
+
+    Only for a look that you built on stage. Otherwise use ma3_apply_preset_to_cue,
+    ma3_set_cue_values or ma3_program_cues. Call ma3_clear_programmer right after it. Values
+    can be stored once: after a store they are not active any more.
 
     Args:
-        cue: Cue number (e.g., 1, 1.5)
-        name: Cue name (recommended! e.g., "Opening Look")
-        sequence: Sequence number (0 = selected sequence)
-        fade_in: Fade in time in seconds
-        fade_out: Fade out time in seconds (default = fade_in)
-        delay_in: Delay before fade in starts (seconds)
-        delay_out: Delay before fade out starts (seconds)
-        merge: Merge into existing cue
-        overwrite: Overwrite existing cue
-
-    Example:
-        ma3_store_cue(1, name="Opening")  # Named cue
-        ma3_store_cue(2, name="Build", fade_in=3)  # With 3s fade
-        ma3_store_cue(3, name="Slow Out", fade_in=1, fade_out=5)  # Split fade
+        cue: Cue number, for example 1 or 1.5
+        name: Name of the cue
+        sequence: 0 = selected sequence
+        fade_in, fade_out, delay_in, delay_out: Seconds; left out = as MA3 does it (the out
+            times follow the in times)
+        merge: Add to an existing cue (this is what happens without overwrite)
+        overwrite: Replace the content of an existing cue
+        cue_only, dry_run, override, allow_live, backup: see ma3_apply_preset_to_cue
     """
-    # Build the store command with timing INLINE (most reliable)
-    # MA3 syntax: Store Cue X "Name" CueFade "Y/Z" CueDelay "A/B" /NC
-    if sequence > 0:
-        store_cmd = f"Store Sequence {sequence} Cue {cue}"
-    else:
-        store_cmd = f"Store Cue {cue}"
-    
-    # Add cue name if provided
-    if name:
-        store_cmd += f' "{name}"'
-    
-    # Add timing - MA3 requires quoted values
-    # Format: CueFade "InFade/OutFade" or just "InFade" if same
-    if fade_in > 0 or fade_out > 0:
-        if fade_out > 0 and fade_out != fade_in:
-            store_cmd += f' CueFade "{fade_in}/{fade_out}"'
-        elif fade_in > 0:
-            store_cmd += f' CueFade "{fade_in}"'
-    
-    if delay_in > 0 or delay_out > 0:
-        if delay_out > 0 and delay_out != delay_in:
-            store_cmd += f' CueDelay "{delay_in}/{delay_out}"'
-        elif delay_in > 0:
-            store_cmd += f' CueDelay "{delay_in}"'
-    
-    # Add store options
-    if merge:
-        store_cmd += " /Merge"
-    if overwrite:
-        store_cmd += " /Overwrite"
-    store_cmd += " /NC"
-    
-    return cmd(store_cmd) or "Cue stored"
+    if merge and overwrite:
+        raise MA3Error("Use merge or overwrite, not both. Nothing was stored.", code="bad_argument")
+    k = _thousandths(cue)
+    mode = "overwrite" if overwrite else "merge" if merge else None
+    return _show(_call("cue.store", changes=not dry_run, cue=k, name=name or None, sequence=sequence, mode=mode,
+                       timing=_timing(fade_in, fade_out, delay_in, delay_out), cue_only=cue_only, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
 def ma3_store_cue_part(
     cue: float,
     part: int,
     name: str = "",
     sequence: int = 0,
-    fade_in: float = 0,
-    delay_in: float = 0,
+    fade_in: Optional[float] = None,
+    delay_in: Optional[float] = None,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
 ) -> str:
     """
-    Store programmer contents to a cue PART for complex timing.
-    
-    Cue Parts allow different fade times for different fixtures/attributes
-    within the same cue. All parts trigger together when cue is executed.
+    LIVE: store your live programmer to a cue part, for a different timing within one cue.
+
+    ma3_program_cues does the same without touching the stage ("part": 1).
 
     Args:
         cue: Cue number
-        part: Part number (1-255, Part 0 is the main cue)
-        name: Part name (e.g., "Colors-Slow", "Dimmer-Delayed")
-        sequence: Sequence number (0 = selected sequence)
-        fade_in: Fade time for this part
-        delay_in: Delay before this part starts
-
-    Example:
-        # Store dimmer on Part 0 (main cue) with 1s fade
-        ma3_select("1 Thru 10")
-        ma3_set_attribute("Dimmer", 100)
-        ma3_store_cue(1, name="Complex", fade_in=1)
-        
-        # Store color on Part 1 with 5s fade
-        ma3_select("1 Thru 10")
-        ma3_set_color(100, 0, 0)
-        ma3_store_cue_part(1, part=1, name="Color-Slow", fade_in=5)
+        part: Part number (0 is the main part)
+        name: Name of the part, for example "Color slow"
+        sequence: 0 = selected sequence
+        fade_in, delay_in: Seconds
+        dry_run, override, allow_live, backup: see ma3_apply_preset_to_cue
     """
-    if sequence > 0:
-        store_cmd = f"Store Sequence {sequence} Cue {cue} Part {part}"
-    else:
-        store_cmd = f"Store Cue {cue} Part {part}"
-    
-    if name:
-        store_cmd += f' "{name}"'
-    
-    if fade_in > 0:
-        store_cmd += f' CueFade "{fade_in}"'
-    
-    if delay_in > 0:
-        store_cmd += f' CueDelay "{delay_in}"'
-    
-    store_cmd += " /NC"
-    
-    return cmd(store_cmd) or "Cue part stored"
+    k = _thousandths(cue)
+    return _show(_call("cue.store", changes=not dry_run, cue=k, part=part, name=name or None, sequence=sequence,
+                       timing=_timing(fade_in, delay_in=delay_in), dry_run=dry_run, seen=connection.seen(k),
+                       override=override, allow_live=allow_live, backup=backup))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_cue_timing(
     cue: float,
     sequence: int = 0,
-    fade_in: float = None,
-    fade_out: float = None,
-    delay_in: float = None,
-    delay_out: float = None,
-    snap_delay: float = None,
+    fade_in: Optional[float] = None,
+    fade_out: Optional[float] = None,
+    delay_in: Optional[float] = None,
+    delay_out: Optional[float] = None,
+    snap_delay: Optional[float] = None,
+    part: int = 0,
+    name: Optional[str] = None,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
 ) -> str:
     """
-    Set timing properties on an existing cue.
+    Change times (and the name) of an existing cue. Returns the times as the console has them.
 
     Args:
         cue: Cue number
-        sequence: Sequence number (0 = selected sequence)
-        fade_in: In fade time (seconds)
-        fade_out: Out fade time (seconds)
-        delay_in: In delay time (seconds)
-        delay_out: Out delay time (seconds)
-        snap_delay: Snap delay for gobo/prism changes (seconds)
-
-    Example:
-        ma3_set_cue_timing(2, fade_in=5, fade_out=10)
-        ma3_set_cue_timing(3, sequence=1, delay_in=2)
+        sequence: 0 = selected sequence
+        fade_in, fade_out, delay_in, delay_out: Seconds
+        snap_delay: Delay for attributes that snap, such as gobos (seconds)
+        part: Cue part, 0 = the main part
+        name: New name for the cue or part
+        dry_run: Only tell what would happen
+        override: Change a cue that you did not read, or that changed since you read it
+        allow_live: Go on although the cue is running and may be fading right now
     """
-    results = []
-    
-    if sequence > 0:
-        cue_addr = f"Sequence {sequence} Cue {cue}"
-    else:
-        cue_addr = f"Cue {cue}"
-    
-    # Use Set command with Property syntax
-    # MA3 syntax: Set Cue X Property "CueFade" "value"
-    if fade_in is not None:
-        result = cmd(f'Set {cue_addr} Property "CueInFade" "{fade_in}"')
-        results.append(f"CueInFade={fade_in}: {result}")
-    
-    if fade_out is not None:
-        result = cmd(f'Set {cue_addr} Property "CueOutFade" "{fade_out}"')
-        results.append(f"CueOutFade={fade_out}: {result}")
-    
-    if delay_in is not None:
-        result = cmd(f'Set {cue_addr} Property "CueInDelay" "{delay_in}"')
-        results.append(f"CueInDelay={delay_in}: {result}")
-    
-    if delay_out is not None:
-        result = cmd(f'Set {cue_addr} Property "CueOutDelay" "{delay_out}"')
-        results.append(f"CueOutDelay={delay_out}: {result}")
-    
-    if snap_delay is not None:
-        result = cmd(f'Set {cue_addr} Property "SnapDelay" "{snap_delay}"')
-        results.append(f"SnapDelay={snap_delay}: {result}")
-    
-    return "; ".join(results) if results else "No timing changes specified"
+    k = _thousandths(cue)
+    return _show(_call("cue.props", changes=not dry_run, cue=k, sequence=sequence, part=part, name=name,
+                       timing=_timing(fade_in, fade_out, delay_in, delay_out, snap_delay), dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_set_cue_trigger(
     cue: float,
     trigger_type: str,
     trigger_time: float = 0,
     sequence: int = 0,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
 ) -> str:
     """
-    Set cue trigger mode for auto-follow or timed triggers.
+    Choose how a cue starts.
 
     Args:
         cue: Cue number
-        trigger_type: "Go" (manual), "Time" (auto after X sec), "Follow" (after prev done)
-        trigger_time: Time in seconds (only for "Time" trigger)
-        sequence: Sequence number (0 = selected sequence)
-
-    Example:
-        # Cue 2 auto-triggers 3 seconds after cue 1 starts
-        ma3_set_cue_trigger(2, "Time", 3)
-        
-        # Cue 3 auto-triggers when cue 2 finishes (Duration complete)
-        ma3_set_cue_trigger(3, "Follow")
+        trigger_type: "Go" (by hand), "Time" (some seconds after the previous cue started),
+            "Follow" (when the previous cue is finished), "Sound" or "BPM"
+        trigger_time: Seconds for "Time" and "Follow"
+        sequence: 0 = selected sequence
+        dry_run: Only tell what would happen
+        override: Change a cue that you did not read, or that changed since you read it
+        allow_live: Go on although the sequence is running and would then start this cue by
+            itself, or not start it any more
     """
-    if sequence > 0:
-        cue_addr = f"Sequence {sequence} Cue {cue}"
-    else:
-        cue_addr = f"Cue {cue}"
-    
-    # Validate trigger type
-    valid_types = ["Go", "Time", "Follow", "Sound", "BPM"]
-    if trigger_type not in valid_types:
-        return f"Invalid trigger type: {trigger_type}. Use: {', '.join(valid_types)}"
-    
-    # Set trigger type
-    result = cmd(f'Set {cue_addr} Property "TrigType" "{trigger_type}"')
-    
-    # Set trigger time if using Time trigger
-    if trigger_type == "Time" and trigger_time > 0:
-        cmd(f'Set {cue_addr} Property "TrigTime" "{trigger_time}"')
-        return f"Trigger={trigger_type}, Time={trigger_time}s: {result}"
-    
-    return f"Trigger={trigger_type}: {result}"
+    k, timed = _thousandths(cue), _timed(trigger_type)
+    # Changing the type resets the time, so 0 only has to be sent when a time makes sense.
+    trigger = {"type": trigger_type, "time": trigger_time if timed else None}
+    answer = _call("cue.props", changes=not dry_run, cue=k, sequence=sequence, trigger=trigger, dry_run=dry_run,
+                   seen=connection.seen(k), override=override, allow_live=allow_live)
+    if trigger_time and not timed:
+        answer.warnings.append(f'trigger_time was left out: only the triggers "Time" and "Follow" have one, not "{trigger_type}".')
+    return _show(answer)
 
 
-@mcp.tool()
-def ma3_delete_cue(cue: float, sequence: int = 0) -> str:
+@tool(changes=True, destructive=True)
+def ma3_delete_cue(
+    cue: float,
+    sequence: int = 0,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    backup: bool = True,
+) -> str:
     """
-    Delete a cue from a sequence.
+    Delete a cue. ma3_undo_change brings it back from the backup.
 
     Args:
         cue: Cue number
-        sequence: Sequence number (0 = selected sequence)
+        sequence: 0 = selected sequence
+        dry_run: Only show what the cue holds and which later cues would look different
+        override, allow_live, backup: see ma3_apply_preset_to_cue
     """
-    if sequence > 0:
-        return cmd(f"Delete Sequence {sequence} Cue {cue} /NC") or "Cue deleted"
-    return cmd(f"Delete Cue {cue} /NC") or "Cue deleted"
+    k = _thousandths(cue)
+    return _show(_call("cue.delete", changes=not dry_run, cue=k, sequence=sequence, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
 
 
-@mcp.tool()
+@tool()
+def ma3_get_change_log(limit: int = 20) -> str:
+    """
+    List what was changed through this server, newest first, with the change_id for
+    ma3_undo_change. Raw commands and changes made at the console are not in it. "showfile" is
+    only there for a change that was made in another show.
+
+    Args:
+        limit: Number of entries
+    """
+    answer = _call("log.read", limit=limit)
+    showfile = answer.result.pop("showfile", None)
+    entries = []
+    for change in answer.result["changes"]:
+        entry = {key: change.get(key) for key in ("id", "time", "client", "summary", "state", "undone_by")}
+        if change.get("show") != showfile:
+            entry["showfile"] = change.get("show")
+        backups = [t["backup"] for t in change.get("targets") or [] if t.get("backup")]
+        if backups:
+            entry["backup"] = {"sequence": backups[0]["sequence"], "cue": backups[0]["cue"] / 1000}
+        entries.append(entry)
+    answer.result["changes"] = entries
+    return _show(answer)
+
+
+@tool(changes=True, destructive=True)
+def ma3_undo_change(
+    change_id: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True
+) -> str:
+    """
+    Put a cue back to how it was before one of your changes.
+
+    Only what that change touched goes back: after a change of a time, the values stay as they
+    are. Stops when somebody changed the same things since then. "does" lists what it did. An
+    undo is a change too, so it can be undone with its own change_id.
+
+    Args:
+        change_id: From the result of the change, or from ma3_get_change_log
+        dry_run: Only tell what would be done
+        override: Go on although newer work on the cue is lost. Ask the operator first.
+        allow_live: Go on although a running sequence would change the stage now
+        backup: Copy the cue as it is now to the sequence "MCP Backup" first
+    """
+    return _show(_call("change.undo", changes=not dry_run, id=change_id, dry_run=dry_run, override=override,
+                       allow_live=allow_live, backup=backup))
+
+
+@tool(changes=True)
+def ma3_recover() -> str:
+    """
+    Clean up after an edit that was interrupted, for example because the console restarted.
+
+    Clears only what that edit left in the Preview programmer, and leaves Preview. Use it
+    when an error or ma3_status says so.
+    """
+    return _show(_call("recover", changes=True))
+
+
+# =============================================================================
+# Playback
+# =============================================================================
+
+
+@tool(changes=True, destructive=True)
 def ma3_goto_cue(cue: float, sequence: int = 0) -> str:
     """
-    Jump to a specific cue.
+    LIVE: jump to a cue. Changes the stage at once and needs the mode "full".
 
     Args:
         cue: Cue number
-        sequence: Sequence number (0 = selected sequence)
+        sequence: 0 = selected sequence
     """
-    if sequence > 0:
-        return cmd(f"Goto Cue {cue} Sequence {sequence}") or "Jumped to cue"
-    return cmd(f"Goto Cue {cue}") or "Jumped to cue"
+    return _show(_call("play.goto", changes=True, cue=_thousandths(cue), sequence=sequence))
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
 def ma3_playback(action: str, sequence: int = 1) -> str:
     """
-    Control sequence playback by sequence number.
+    LIVE: run a sequence. Changes the stage at once and needs the mode "full".
 
     Args:
-        action: One of:
-            "go" or "next"  → advance to next cue (Go+)
-            "back" or "prev"→ go to previous cue (Go-)
-            "off"           → stop/release sequence
-            "top"           → jump to first cue
-            "pause"         → pause fading
-        sequence: Sequence number (default 1)
+        action: "go" or "next", "back" or "prev", "off", "top" (first cue), "pause"
+        sequence: Sequence number (default 1; 0 = selected sequence)
     """
-    actions = {
-        "go": "Go+", "next": "Go+",
-        "back": "Go-", "prev": "Go-",
-        "off": "Off", "top": "Top", "pause": "Pause"
-    }
-    action_cmd = actions.get(action.lower())
-    if not action_cmd:
-        return f"Unknown action: {action}. Use: go, back, off, top, pause"
-    return cmd(f"{action_cmd} Sequence {sequence}") or "Done"
+    return _show(_call("play.action", changes=True, action=action, sequence=sequence))
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
 def ma3_assign_to_executor(
-    object_type: str, object_number: int, page: int, executor: int, name: str = ""
+    object_type: str, object_number: int, page: int, executor: int, name: str = "", override: bool = False
 ) -> str:
     """
-    Assign an object to an executor.
+    Put an object on an executor. Stops when something else is on it already.
 
     Args:
-        object_type: "Sequence", "Macro", etc.
-        object_number: Object number
+        object_type: "Sequence", "Macro", ...
+        object_number: Number of the object
         page: Page number
-        executor: Executor number (e.g., 201)
-        name: Optional name/label for the executor button
-
-    Example:
-        ma3_assign_to_executor("Sequence", 1, 1, 201)
-        ma3_assign_to_executor("Sequence", 1, 1, 201, "Main Show")
+        executor: Executor number, for example 201
+        name: New name for the object. An executor has no label of its own: it shows the name of
+            what is on it, so this renames the sequence everywhere, also for the other users.
+        override: Replace what is on the executor
     """
-    result = cmd(f"Assign {object_type} {object_number} At Page {page}.{executor}")
-    if name:
-        cmd(f'Label Page {page}.{executor} "{name}"')
-    return result or "Assigned"
+    return _show(_call("exec.assign", changes=True, object_type=object_type, object_number=object_number, page=page,
+                       executor=executor, name=name or None, override=override))
 
 
-@mcp.tool()
+@tool(changes=True)
 def ma3_label_executor(page: int, executor: int, name: str) -> str:
     """
-    Set or change the label/name of an executor.
+    Rename what is on an executor. An executor has no label of its own: it shows the name of its
+    sequence or macro, so the new name appears everywhere, also for the other users.
 
     Args:
         page: Page number
-        executor: Executor number (e.g., 201)
-        name: The label text for the executor
-
-    Example:
-        ma3_label_executor(1, 201, "Main Show")
+        executor: Executor number, for example 201
+        name: The new name
     """
-    return cmd(f'Label Page {page}.{executor} "{name}"') or "Labeled"
+    return _show(_call("exec.label", changes=True, page=page, executor=executor, name=name))
 
 
-@mcp.tool()
+@tool()
 def ma3_list_executors(page: int = 1) -> str:
     """
-    List all executors on a page with their numbers, labels, and assigned objects.
-
-    Args:
-        page: Page number (default 1)
-
-    Use this to find executor numbers before calling ma3_executor_fader() or ma3_executor_go().
-    """
-    return send(f"listexec:{page}") or f"Could not list page {page}"
-
-
-@mcp.tool()
-def ma3_executor_fader(page: int, executor: int, value: float) -> str:
-    """
-    Set the master fader level of an executor.
-
-    Args:
-        page: Page number (e.g., 1)
-        executor: Executor number (e.g., 201) — use ma3_list_executors() to find numbers
-        value: Fader level 0-100 (0=off, 100=full)
-
-    Example:
-        ma3_executor_fader(1, 201, 100)  → Page 1 Executor 201 to 100%
-        ma3_executor_fader(1, 201, 0)    → fade out executor
-    """
-    return send(f"execfader:{page}.{executor} {value}") or "Failed"
-
-
-@mcp.tool()
-def ma3_executor_go(page: int, executor: int, action: str = "go") -> str:
-    """
-    Trigger a button action on an executor.
+    List the executors of a page: number, label, what is on them, and whether it is running.
 
     Args:
         page: Page number
-        executor: Executor number — use ma3_list_executors() to find numbers
-        action: Button action — one of:
-            "go"     → advance to next cue (default)
-            "off"    → release/stop executor
-            "top"    → go to first cue
-            "pause"  → pause fading
-            "toggle" → toggle on/off
-            "on"     → activate executor
-            "flash"  → flash (on while held, then off)
-
-    Example:
-        ma3_executor_go(1, 201, "go")    → next cue on executor 201
-        ma3_executor_go(1, 201, "off")   → stop executor 201
     """
-    return send(f"execgo:{page}.{executor} {action}") or "Failed"
+    return _show(_call("exec.list", page=page))
 
 
-@mcp.tool()
+@tool(changes=True, destructive=True)
+def ma3_executor_fader(page: int, executor: int, value: float) -> str:
+    """
+    LIVE: move the master fader of an executor. Needs the mode "full".
+
+    Args:
+        page: Page number
+        executor: Executor number, for example 201
+        value: 0-100
+    """
+    return _show(_call("exec.fader", changes=True, page=page, executor=executor, value=value))
+
+
+@tool(changes=True, destructive=True)
+def ma3_executor_go(page: int, executor: int, action: str = "go") -> str:
+    """
+    LIVE: press a button of an executor. Changes the stage at once and needs the mode "full".
+
+    Args:
+        page: Page number
+        executor: Executor number, for example 201
+        action: "go", "back", "off", "top", "pause", "toggle", "on" or "flash"
+    """
+    return _show(_call("exec.go", changes=True, page=page, executor=executor, action=action))
+
+
+@tool()
 def ma3_get_current_cue(sequence: int = 0) -> str:
     """
-    Get the current cue position (which cue is active) in a sequence.
+    Which cue is a sequence in? When it is not running, last_cue is the one it was in.
 
     Args:
-        sequence: Sequence number (0 = currently selected sequence)
-
-    Returns:
-        Current cue number and name, or error if sequence not running.
+        sequence: 0 = selected sequence
     """
-    return send(f"getcue:{sequence}") or "Could not get cue"
+    return _show(_call("seq.current", sequence=sequence))
 
 
-@mcp.tool()
-def ma3_get_sequence_status(sequence: int = 1) -> str:
+@tool()
+def ma3_get_sequence_status(sequence: int = 0) -> str:
     """
-    Get detailed playback status of a sequence (playing/stopped, active cue, fader level).
+    Playback state of a sequence: running or not, current cue, fader level.
 
     Args:
-        sequence: Sequence number (default 1)
-
-    Use ma3_get_sequence_overview() to see all cues in a sequence instead.
+        sequence: 0 = selected sequence
     """
-    return send(f"seqstatus:{sequence}") or f"Could not get sequence {sequence}"
+    return _show(_call("seq.status", sequence=sequence))
+
 
 # =============================================================================
 # Object Queries
 # =============================================================================
 
 
-@mcp.tool()
+@tool()
 def ma3_query(address: str) -> str:
     """
-    Query basic info (name, class, child count) for any MA3 object by address.
+    Name, class and number of children of any object.
 
     Args:
-        address: Object address, e.g.:
-            "Sequence 1"       → sequence info
-            "Page 1.201"       → executor info
-            "Group 5"          → group info
-            "Sequence 1 Cue 3" → cue info
-
-    For all property values use ma3_get_all_properties(). For cue list use ma3_get_sequence_overview().
+        address: "Sequence 1", "Sequence 1 Cue 3", "Page 1.201", "Group 5", ...
     """
-    return send(f"?{address}") or f"Object not found: {address}"
+    return _show(_call("obj.query", address=address))
 
 
-@mcp.tool()
+@tool()
 def ma3_get_property(address: str, property_name: str) -> str:
     """
-    Get a property value from an MA3 object.
-    
-    NOTE: For cue timing properties, use address format "Sequence X Cue Y"
-    and property names like "CueInFade", "CueOutFade", "CueInDelay", "TrigType", etc.
+    Value of one property, as the console shows it.
 
     Args:
-        address: Object address (e.g., "Sequence 1 Cue 2", "Group 1")
-        property_name: Property name (e.g., "name", "CueInFade", "TrigType")
-        
-    Example:
-        ma3_get_property("Sequence 1 Cue 2", "CueInFade")
-        ma3_get_property("Sequence 1 Cue 2", "TrigType")
+        address: For example "Sequence 1 Cue 2"
+        property_name: For example "Name", "CueInFade" or "TrigType"
     """
-    # Try direct get first (works for simple properties)
-    result = send(f"get:{address}.{property_name}")
-    if result and result != "null" and not result.startswith("ERR"):
-        return result
-    
-    # For nil results, try the alternative format for nested objects like cues
-    # Use Property keyword format which is more reliable for cue properties
-    result = send(f"get:{address} {property_name}")
-    return result or f"Property not found: {property_name}"
+    return _show(_call("obj.get", address=address, property=property_name), address=address, property=property_name)
 
 
-@mcp.tool()
+@tool()
 def ma3_get_all_properties(address: str) -> str:
     """
-    Get ALL properties of an MA3 object as JSON.
-    
-    Useful for discovering available properties on cues, sequences, etc.
+    All properties of an object. The times and the name of a cue are in "part_0".
 
     Args:
-        address: Object address (e.g., "Sequence 1 Cue 2")
-        
-    Returns:
-        JSON with all property names and values
-        
-    Example:
-        ma3_get_all_properties("Sequence 1 Cue 2")  # See all cue properties
+        address: For example "Sequence 1 Cue 2"
     """
-    return send(f"props:{address}") or f"Could not get properties for {address}"
+    return _show(_call("obj.props", address=address))
 
 
-@mcp.tool()
+@tool()
 def ma3_list_children(address: str) -> str:
     """
-    List the direct children of an MA3 object.
+    List the direct children of an object, to explore the show.
 
     Args:
-        address: Object address (e.g., "Sequence 1", "Page 1")
-
-    Returns JSON array of child objects with their names and numbers.
-    Useful for exploring the MA3 object tree.
+        address: For example "Sequence 1" or "Page 1"
     """
-    return send(f"children:{address}") or f"No children for {address}"
+    return _show(_call("obj.children", address=address))
 
 
 # =============================================================================
@@ -798,117 +1063,71 @@ def ma3_list_children(address: str) -> str:
 # =============================================================================
 
 
-@mcp.tool()
-def ma3_list_programmer_detailed() -> str:
+@tool()
+def ma3_get_cue_values(cue: float, sequence: int = 0, part: Optional[int] = None, tracked: bool = False) -> str:
     """
-    Get DETAILED programmer contents with all attribute values.
-    
-    Unlike ma3_list_programmer(), this shows the actual values for each
-    attribute, not just which fixtures have values in the programmer.
-    
-    Returns:
-        JSON with fixtures and their attribute values:
-        {
-            "fixtures": [
-                {"name": "MAC Aura 1", "fid": 1, "attributes": {"Dimmer": 100, "Pan": 50}}
-            ],
-            "total_fixtures": 5,
-            "total_attributes": 15
-        }
-    
-    Use this to verify what's in the programmer BEFORE calling ma3_store_cue().
-    """
-    return send("progdetail:") or "Programmer is empty"
+    Read the fixture values that are stored in a cue. Do this before you change it.
 
+    Fixtures with the same values are put together:
+    {"fixtures": "1 Thru 10", "preset": "4.1 Red", "attributes": {"ColorRGB_R": 100, ...}}
 
-@mcp.tool()
-def ma3_get_cue_contents(
-    cue: float,
-    sequence: int = 1,
-    part: int = None
-) -> str:
-    """
-    Get information about a stored cue.
-    
-    Shows cue name, timing, trigger type, and part information.
-    
     Args:
         cue: Cue number
-        sequence: Sequence number (default 1)
-        part: Specific part number (optional)
-    
-    Returns:
-        JSON with cue info:
-        {
-            "cue": 1,
-            "name": "Opening Look",
-            "fade_in": "3",
-            "fade_out": "5",
-            "trigger_type": "Go",
-            "has_parts": true,
-            "part_count": 3
-        }
-    
-    NOTE: For detailed fixture values, use the Track Sheet in MA3.
+        sequence: 0 = selected sequence
+        part: Only this part
+        tracked: Also list values that come from earlier cues, with from_cue
     """
-    query = str(cue)
-    query += f" {sequence}"
-    if part is not None:
-        query += f" {part}"
-    return send(f"cuecontents:{query}") or f"Cue {cue} not found"
+    k = _thousandths(cue)
+    answer = _call("cue.values", cue=k, sequence=sequence, part=part, tracked=tracked)
+    earlier = answer.result.pop("tracked", None)
+    more = {"tracked_values": group_rows(earlier)} if earlier is not None else {}
+    return _show(answer, **more)
 
 
-@mcp.tool()
+@tool()
+def ma3_get_cue_contents(cue: float, sequence: int = 0, part: Optional[int] = None) -> str:
+    """
+    Name, times, trigger, command and parts of a cue, and how many values each part holds.
+
+    ma3_get_cue_values shows the values themselves. Before you change them, read them there.
+
+    Args:
+        cue: Cue number
+        sequence: 0 = selected sequence
+        part: Only this part
+    """
+    return _show(_call("cue.contents", cue=_thousandths(cue), sequence=sequence, part=part))
+
+
+@tool()
 def ma3_get_fixture_status(fixture_id: int) -> str:
     """
-    Get current status for a specific fixture.
-    
-    Shows parameter values from programmer and current output.
-    
+    One fixture: selected or not, its values in the live programmer, and its DMX output.
+
     Args:
-        fixture_id: Fixture ID number
-    
-    Returns:
-        JSON with fixture status:
-        {
-            "fixture_id": 1,
-            "name": "MAC Aura 1",
-            "patch": "1.001",
-            "selected": true,
-            "in_programmer": true,
-            "programmer_values": {"Dimmer": 100, "Pan": 50},
-            "output_values": {"Dimmer": 100, "Pan": 50}
-        }
-    
-    Use this to verify what values a fixture has in programmer and output.
+        fixture_id: The fixture ID (FID)
     """
-    return send(f"fixstatus:{fixture_id}") or f"Fixture {fixture_id} not found"
+    return _show(_call("fix.status", fixture=fixture_id))
 
 
-@mcp.tool()
-def ma3_get_sequence_overview(sequence: int = 1) -> str:
+@tool()
+def ma3_get_sequence_overview(
+    sequence: int = 0, from_cue: Optional[float] = None, to_cue: Optional[float] = None
+) -> str:
     """
-    Get an overview of all cues in a sequence.
-    
-    Shows all cues with their names, timing, and trigger info.
-    
+    List the cues of a sequence: number, name, times, trigger, and whether they hold values.
+
+    "release" marks a cue that ends the tracking: nothing from earlier cues goes on there.
+
     Args:
-        sequence: Sequence number (default 1)
-    
-    Returns:
-        JSON with sequence overview:
-        {
-            "sequence": 1,
-            "name": "Main",
-            "is_playing": false,
-            "cue_count": 10,
-            "cues": [
-                {"cue": 1, "name": "Intro", "fade_in": "3", "trigger": "Go"},
-                {"cue": 2, "name": "Verse", "fade_in": "2", "trigger": "Follow"}
-            ]
-        }
+        sequence: 0 = selected sequence
+        from_cue: First cue to list, for example 10
+        to_cue: Last cue to list, for example 20
     """
-    return send(f"seqoverview:{sequence}") or f"Sequence {sequence} not found"
+    first, last = _thousandths(from_cue) if from_cue else None, _thousandths(to_cue) if to_cue else None
+    answer = _call("seq.overview", sequence=sequence, **{"from": first, "to": last})
+    connection.forget_missing(answer.result["sequence"], {c["k"] for c in answer.result["cues"]}, first or 0, last or math.inf)
+    return _show(answer)
 
 
 # =============================================================================
