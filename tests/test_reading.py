@@ -1,7 +1,7 @@
 """Tools that only read."""
 
 import pytest
-from conftest import call, error
+from conftest import call, error, play
 from fake_ma3 import Value
 
 from ma3_mcp import server
@@ -65,13 +65,24 @@ def test_attributes(console):
 
 
 def test_one_fixture(console):
-    console.operator.cmd("Fixture 2 At 55")
+    play(console, "Goto Sequence 1 Cue 1")
     r = call(server.ma3_get_fixture_status, 2)
     assert (r["name"], r["selected"], r["in_programmer"]) == ("Spot 2", False, False)
-    assert r["output_values"]["Dimmer"] == 55
+    assert r["output_values"]["Dimmer"] == 80 and "warnings" not in r
     r = call(server.ma3_get_attribute, 2, "Dimmer")
-    assert (r["dmx_output_percent"], r["in_programmer"]) == (55, False)
+    assert (r["dmx_output_percent"], r["in_programmer"]) == (80, False)
     assert call(server.ma3_get_fixture_value, 2, "Dimmer") == {"fixture": 2, "attribute": "Dimmer", "in_programmer": False}
+
+
+def test_a_fixture_that_the_operator_works_with(console):
+    console.operator.cmd("Fixture 2 At 55")
+    r = call(server.ma3_get_fixture_status, 2)
+    assert (r["selected"], r["in_programmer"], r["programmer_values"]) == (False, True, {"Dimmer": 55})
+    assert r["output_values"]["Dimmer"] == 55 and r["warnings"] == ["Some of the programmer values belong to another user: LD."]
+    r = call(server.ma3_get_attribute, 2, "Dimmer")
+    assert (r["dmx_output_percent"], r["in_programmer"]) == (55, True)
+    r = call(server.ma3_get_fixture_value, 2, "Dimmer")
+    assert (r["in_programmer"], r["value"], r["owner"], r["user"]) == (True, 55, "not ours", "LD")
 
 
 @pytest.mark.parametrize("tool, args", [
@@ -114,10 +125,11 @@ def test_where_a_preset_is_used(console):
 def phaser(console):
     """Sequence 5 has a phaser that goes from preset to preset, and one with a relative preset on top of a value."""
     red, blue = console._find("Preset 4.1"), console._find("Preset 4.2")
-    wobble = console.add_preset("21.7", "Wobble", {"relative": 12})
+    wobble = console.add_preset("21.7", "Wobble", {"Tilt relative": 12})
     values = console.sequence(5).cue(1).part(0).values
     values[console.ui(3, "ColorRGB_R")] = Value(100, None, False, (100, 0), step_presets=(red, blue))
-    values[console.ui(4, "Tilt")] = Value(50, console._find("Preset 2.1"), False, relative=wobble)
+    values[console.ui(4, "Tilt")] = Value(50, console._find("Preset 2.1"), False)
+    values[console.ui(4, "Tilt relative")] = Value(12, wobble, False)
     return console
 
 
@@ -150,7 +162,7 @@ def test_values_of_a_cue_with_different_looks(console):
     cue.add_part(1).values = {console.ui("201.2", "ColorRGB_R"): Value(12.345, None, False)}
     r = call(server.ma3_get_cue_values, 3)
     assert r["parts"][0]["values"] == [{"fixtures": "1 Thru 3 + 5 Thru 10", "attributes": {"Dimmer": 100}}, {"fixtures": "4", "attributes": {"Dimmer": 20}}]
-    assert r["parts"][1]["values"] == [{"fixtures": "201.2", "attributes": {"ColorRGB_R": 12.345}}]
+    assert r["parts"][1]["values"] == [{"fixtures": "201.2", "attributes": {"ColorRGB_R": 12.35}}]
     r = call(server.ma3_get_cue_values, 3, part=1)
     assert [p["part"] for p in r["parts"]] == [1]
     assert error(server.ma3_get_cue_values, 3, part=5).code == "not_found"
@@ -170,7 +182,7 @@ def test_where_tracking_ends(console):
     r = call(server.ma3_get_cue_values, 4.5, tracked=True)
     assert [(v["from_cue"], v["fixtures"]) for v in r["tracked_values"]] == [(3, "1 Thru 10")]
     main.cue(3).release = False
-    main._props["tracking"] = "No"
+    main.tracking = "No"
     assert call(server.ma3_get_cue_values, 4.5, tracked=True)["tracked_values"] == []
 
 
@@ -180,7 +192,7 @@ def test_tracking_distance(console, distance, tracks):
     console.sequence(1).cue(2).part(0).tracking_distance = distance
     r = call(server.ma3_get_cue_values, 4.5, tracked=True)
     assert any(look["from_cue"] == 2 for look in r["tracked_values"]) is tracks and "warnings" not in r
-    assert call(server.ma3_get_cue_contents, 2)["tracking_distance"] == distance
+    assert call(server.ma3_get_cue_contents, 2)["tracking_distance"] == distance.replace("Δ", "Δ ")
 
 
 def test_the_value_before_comes_back_after_the_tracking_distance(console):
@@ -193,7 +205,7 @@ def test_a_tracking_distance_that_makes_no_sense(console):
     console.sequence(1).cue(2).part(0).tracking_distance = "Auto"
     r = call(server.ma3_get_cue_values, 4.5, tracked=True)
     assert "Cue 2 has a tracking distance that I cannot read" in r["warnings"][0]
-    assert not any(look["from_cue"] == 2 for look in r["tracked_values"])
+    assert any(look["from_cue"] == 2 for look in r["tracked_values"])
     assert "warnings" not in call(server.ma3_get_cue_values, 2, tracked=True)
 
 
@@ -241,12 +253,12 @@ def test_what_ends_the_tracking_is_shown(console):
     r = call(server.ma3_get_sequence_overview)
     # Cue 1 only releases because it is the first one. That is the normal case.
     assert "release" not in str(r) and "tracking" not in r
-    main.cue(3).release = main.cue(3).breaks = main.cue(3).asserts = True
-    main._props["tracking"] = "No"
+    main.cue(3).release, main.cue(3).breaks, main.cue(3).asserts = True, console.everything, "X-Assert"
+    main.tracking = "No"
     r = call(server.ma3_get_sequence_overview)
     assert [c.get("release") for c in r["cues"]] == [None, None, "Yes", None] and r["tracking"] is False
     r = call(server.ma3_get_cue_contents, 3)
-    assert (r["release"], r["break"], r["assert"]) == ("Yes", "Yes", "Yes")
+    assert (r["release"], r["break"], r["assert"]) == ("Yes", "Filter 1 'All'", "X-Assert")
 
 
 def test_a_cue_without_values(console):

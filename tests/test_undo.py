@@ -1,7 +1,7 @@
 """Taking changes back, and what happens to newer work then."""
 
 import pytest
-from conftest import call, edit_as_operator, error, look_of, spots, state, when_reading
+from conftest import by_agent, call, edit_as_operator, error, in_the_next_frame, play, spots, state, when_reading
 from fake_ma3 import Value
 
 from ma3_mcp import ma3_comm, server
@@ -21,19 +21,16 @@ CHANGES = {
 }
 
 
-@pytest.mark.parametrize("keeps_props, keeps_flags", [(True, True), (False, True), (False, False)],
-                         ids=["copy-keeps-times", "copy-brings-all", "copy-brings-times"])
 @pytest.mark.parametrize("change", CHANGES)
-def test_undo_puts_everything_back(console, change, keeps_props, keeps_flags):
-    console.quirks.copy_keeps_props, console.quirks.copy_keeps_flags = keeps_props, keeps_flags
+def test_undo_puts_everything_back(console, change):
     main = console.sequence(1)
     main.cue(2).trigger, main.cue(2).trigger_time = "Time", 75
     main.cue(2).part(0).command = 'Go+ Macro "Haze"'
     main.cue(2).part(0).times["cueindelay"] = 95.5
-    main.cue(2).release = main.cue(2).breaks = True
+    main.cue(2).release, main.cue(2).breaks, main.cue(2).note = True, console.everything, "Wait for the actor"
     part = main.add_cue(6, {(1, "Dimmer"): 10}, "Two parts", CueInFade=3700).add_part(1)
     part.values, part.name, part.tracking_distance = {console.ui(2, "Dimmer"): Value(25, None, False)}, "Slow", "Δ+2.5"
-    main.cue(6).asserts = True
+    main.cue(6).asserts, main.cue(6).allow_duplicates = "X-Assert", True
     for cue in (2, 3, 6):
         call(server.ma3_get_cue_values, cue)
     before = state(console)
@@ -49,41 +46,28 @@ def test_undo_puts_everything_back(console, change, keeps_props, keeps_flags):
         call(server.ma3_set_cue_timing, 6 if "part" in change and "delete" in change else 2, fade_in=1)
 
 
-@pytest.mark.parametrize("word", ["No", "None", "", "something else"])
-def test_undo_of_a_copy_that_brings_a_release_along(console, word):
-    """The operator took the release away since the backup was made. It is not known how to unset it with a command."""
-    main = console.sequence(1)
-    main.cue(2).release = True
-    call(server.ma3_get_cue_values, 2)
-    first = call(server.ma3_delete_cue, 2)["change_id"]
-    second = call(server.ma3_undo_change, first)["change_id"]
-    main.cue(2).release = False
-    call(server.ma3_get_cue_values, 2)
-    without = state(console)
-    third = call(server.ma3_delete_cue, 2)
-    # As if the copy had been made while the release was still there.
-    main_backup = console.sequence(9900).cue(third["backup"]["cue"])
-    main_backup.release = True
-    console.quirks.unset_flag = word
-    u = call(server.ma3_undo_change, third["change_id"])
-    if word == "something else":
-        assert u["warnings"] == ["Not everything about cue 2 could be put back. Please check: release."]
-    else:
-        assert "warnings" not in u and state(console) == without
-    assert second != first
-
-
-@pytest.mark.parametrize("word", ["None", "CueTiming", "something else"])
-def test_undo_of_an_out_time_that_was_not_set_before(console, word):
-    """The manual calls it "None", the console shows "CueTiming". It is not known which of them it takes."""
-    console.quirks.unset_word = word
+def test_undo_of_an_out_time_that_was_not_set_before(console):
+    """The out times follow the in times again then. The console calls that "CueTiming"."""
+    part = console.sequence(1).cue(3).part(0)
+    call(server.ma3_get_cue_values, 3)
+    call(server.ma3_set_cue_timing, 3, fade_in=3)
     before = state(console)
-    r = call(server.ma3_set_cue_timing, 3, fade_out=4, delay_out=1, override=True)
-    u = call(server.ma3_undo_change, r["change_id"])
-    if word == "something else":
-        assert u["warnings"] == ["Not everything about cue 3 could be put back. Please check: delay_out, fade_out."]
-    else:
-        assert "warnings" not in u and state(console) == before
+    r = call(server.ma3_set_cue_timing, 3, fade_out=4, delay_out=1)
+    assert part.times["cueoutfade"] == 4
+    assert "warnings" not in call(server.ma3_undo_change, r["change_id"])
+    assert state(console) == before and part.Get("CueOutFade", 1) == "CueTiming"
+
+
+@pytest.mark.parametrize("flag, value, other", [("release", True, False), ("asserts", "X-Assert", ""), ("allow_duplicates", True, False)])
+def test_undo_leaves_the_flags_that_the_operator_changed(console, flag, value, other):
+    """The backup is from before that. Of a cue that still exists, only its values come back from there."""
+    cue = console.sequence(1).cue(2)
+    setattr(cue, flag, value)
+    call(server.ma3_get_cue_values, 2)
+    r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2)["cues"][0]
+    setattr(cue, flag, other)
+    assert "warnings" not in call(server.ma3_undo_change, r["change_id"])
+    assert getattr(cue, flag) == other and console.cue_values(1, 2)[(1, "ColorRGB_R")] == 100
 
 
 @pytest.mark.parametrize("command", ["Go+ Macro 5", 'Go+ Macro "Haze"', "Go+ Macro $last", 'SetUserVariable "a" "$b"'])
@@ -113,8 +97,7 @@ def test_undo_does_not_touch_newer_work(console):
 def test_undo_while_the_sequence_runs(console):
     call(server.ma3_get_cue_values, 2)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2)
-    console.operator.cmd("Goto Sequence 1 Cue 2")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 2")
     e = error(server.ma3_undo_change, r["cues"][0]["change_id"])
     assert (e.code, e.ran) == ("would_change_stage", "no")
     assert console.stage_changes == []
@@ -127,15 +110,13 @@ def test_undo_that_would_start_the_next_cue(console):
         call(server.ma3_get_cue_values, cue)
     changes = [call(server.ma3_set_cue_trigger, 2, "Go")["change_id"], call(server.ma3_delete_cue, 2)["change_id"],
                call(server.ma3_apply_preset_to_cue, "4.1", "1", 1.5)["cues"][0]["change_id"]]
-    console.operator.cmd("Goto Sequence 1 Cue 1")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 1")
     e = error(server.ma3_undo_change, changes[2])
     assert e.code == "would_change_stage" and "cue 3 would be next, and it starts by itself (trigger Follow)" in str(e)
-    console.operator.cmd("Off Sequence 1")
+    play(console, "Off Sequence 1")
     call(server.ma3_undo_change, changes[2])
     call(server.ma3_undo_change, changes[1])
-    console.operator.cmd("Goto Sequence 1 Cue 1")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 1")
     e = error(server.ma3_undo_change, changes[0])
     assert (e.code, e.ran) == ("would_change_stage", "no") and "cue 2 is next and would start by itself (trigger Follow)" in str(e)
     assert console.stage_changes == []
@@ -145,7 +126,7 @@ def test_undo_of_a_delete_that_would_start_the_cue(console):
     console.sequence(1).cue(2).trigger = "Time"
     call(server.ma3_get_cue_values, 2)
     r = call(server.ma3_delete_cue, 2)
-    console.operator.cmd("Goto Sequence 1 Cue 1")
+    play(console, "Goto Sequence 1 Cue 1")
     e = error(server.ma3_undo_change, r["change_id"])
     assert (e.code, e.ran) == ("would_change_stage", "no") and "cue 2 would be next, and it starts by itself (trigger Time)" in str(e)
     assert console.sequence(1).cue(2) is None
@@ -155,80 +136,68 @@ def test_undo_that_brings_the_first_cue_back(console):
     """Cue 1 was deleted, and the show started with cue 2. The dimmers of cue 1 would track into it."""
     call(server.ma3_get_cue_values, 1)
     r = call(server.ma3_delete_cue, 1)
-    console.operator.cmd("Goto Sequence 1 Cue 2")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 2")
     assert "where this would change 10 values by tracking" in call(server.ma3_undo_change, r["change_id"], dry_run=True)["live_effect"]
     e = error(server.ma3_undo_change, r["change_id"])
     assert (e.code, e.ran) == ("would_change_stage", "no")
     assert console.sequence(1).cue(1) is None and console.stage_changes == []
 
 
-@pytest.mark.parametrize("keeps_flags", [True, False], ids=["the copy releases", "the release comes later"])
-def test_undo_that_brings_a_release_back(console, keeps_flags):
+def test_undo_that_brings_a_release_back(console):
     """Everything that tracks into the running cue 3 would go away with it."""
-    console.quirks.copy_keeps_flags = keeps_flags
     console.sequence(1).add_cue(2.5, {(1, "Dimmer"): 40}, "Clean").release = True
     call(server.ma3_get_cue_values, 2.5)
     r = call(server.ma3_delete_cue, 2.5)
-    console.operator.cmd("Goto Sequence 1 Cue 3")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 3")
     e = error(server.ma3_undo_change, r["change_id"])
     assert (e.code, e.ran) == ("would_change_stage", "no") and "would change 30 values by tracking" in str(e)
     assert console.stage_changes == [] and console.sequence(1).cue(2.5) is None
 
 
-@pytest.mark.parametrize("flag, attribute, would", [
-    ("release", "Dimmer", "could change 30 values"), ("release", "Tilt", "would change 1 value (perhaps 31)"), ("distance", "Tilt", "could change 1 value")])
-def test_undo_that_may_lose_a_release_for_a_moment(console, flag, attribute, would):
+@pytest.mark.parametrize("flag", ["release", "distance"])
+def test_undo_in_a_cue_that_keeps_others_out(console, flag):
     """
-    A copy may come without the release or the tracking distance. They would be set right behind it, but
-    until then something else tracks into the running cue 3.
+    The colors of cue 2 do not get past a release, and the value of cue 2.5 ends where it is. The cue keeps
+    both of that while its old values are copied into it, so the running cue 3 stays as it is.
     """
-    console.quirks.copy_keeps_flags = False
-    cue = console.sequence(1).add_cue(2.5, {(1, attribute): 40}, "Clean")
+    cue = console.sequence(1).add_cue(2.5, {(1, "Tilt"): 40}, "Clean")
     if flag == "release":
         cue.release = True
+        console.sequence(1).cue(3).part(0).values[console.ui(1, "Tilt")] = Value(50, None, False)
     else:
         cue.part(0).tracking_distance = "2.5"
     call(server.ma3_get_cue_values, 2.5)
-    r = call(server.ma3_set_cue_values, "1", {attribute: 50}, 2.5, mode="overwrite")["cues"][0]
-    console.operator.cmd("Goto Sequence 1 Cue 3")
-    console.stage_changes.clear()
-    before = state(console)
-    said = call(server.ma3_undo_change, r["change_id"], dry_run=True)["live_effect"]
-    e = error(server.ma3_undo_change, r["change_id"])
-    assert (e.code, e.ran) == ("would_change_stage", "no") and said in str(e) and f"where this {would} by tracking" in said
-    assert state(console) == before and console.stage_changes == []
+    r = call(server.ma3_set_cue_values, "1", {"Tilt": 60}, 2.5, mode="overwrite")["cues"][0]
+    play(console, "Goto Sequence 1 Cue 3")
+    assert "live_effect" not in call(server.ma3_undo_change, r["change_id"], dry_run=True)
+    call(server.ma3_undo_change, r["change_id"])
+    assert console.cue_values(1, 2.5) == {(1, "Tilt"): 40} and console.stage_changes == []
 
 
-@pytest.mark.parametrize("runs", [3, 4.5])
+@pytest.mark.parametrize("runs", [1, 3, 4.5])
 def test_undo_with_cue_only_while_a_later_cue_runs(console, runs):
     """
     Cue 3 holds the old colors for the cues behind it. They look the same before and after the undo,
     but not when cue 3 lost these colors and cue 2 does not have its own back yet.
     """
     call(server.ma3_get_cue_values, 2)
+    before = state(console)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
-    console.operator.cmd(f"Goto Sequence 1 Cue {runs}")
-    console.stage_changes.clear()
-    if runs == 4.5:
-        call(server.ma3_undo_change, r["change_id"])
-        assert console.cue_values(1, 2) == spots(range(1, 11), {"ColorRGB_R": 100, "ColorRGB_G": 0, "ColorRGB_B": 0})
-    else:  # cue 3 itself is running, and values are taken out of it
-        assert error(server.ma3_undo_change, r["change_id"]).code == "would_change_stage"
-        call(server.ma3_undo_change, r["change_id"], allow_live=True)
-    assert console.stage_changes == []
+    play(console, f"Goto Sequence 1 Cue {runs}")
+    u = call(server.ma3_undo_change, r["change_id"])
+    assert u["taken_back"] == [{"cue": 3, "values": 3, "backup": {"sequence": 9900, "cue": 4}}]
+    assert state(console) == before and console.stage_changes == []
 
 
 def test_go_in_the_middle_of_an_undo_with_cue_only(console):
+    """Cue 3 comes up between the two steps. It looks the same before and after the second one."""
     call(server.ma3_get_cue_values, 2)
+    before = state(console)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
-    console.operator.cmd("Goto Sequence 1 Cue 1")
-    look = look_of(console, 3)
+    play(console, "Goto Sequence 1 Cue 1")
     console.after("^Copy Sequence 9900 ", lambda: console.operator.cmd("Goto Sequence 1 Cue 3"))
-    e = error(server.ma3_undo_change, r["change_id"])
-    assert e.code == "would_change_stage" and "The undo is not complete" in str(e)
-    assert look_of(console, 3) == look
+    call(server.ma3_undo_change, r["change_id"])
+    assert state(console) == before and by_agent(console) == []
 
 
 @pytest.mark.parametrize("runs", [2, 3, 4.5])
@@ -238,53 +207,77 @@ def test_undo_of_an_undo_with_cue_only_while_the_sequence_runs(console, runs):
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
     after = state(console)
     u = call(server.ma3_undo_change, r["change_id"])
-    console.operator.cmd(f"Goto Sequence 1 Cue {runs}")
-    console.stage_changes.clear()
-    if runs == 4.5:
-        call(server.ma3_undo_change, u["change_id"])
-        assert state(console) == after
-    else:
+    play(console, f"Goto Sequence 1 Cue {runs}")
+    if runs == 2:
         assert error(server.ma3_undo_change, u["change_id"]).code == "would_change_stage"
-        call(server.ma3_undo_change, u["change_id"], allow_live=True)
+    call(server.ma3_undo_change, u["change_id"], allow_live=runs == 2)
+    assert state(console) == after
     assert len(console.stage_changes) == (1 if runs == 2 else 0)
 
 
-@pytest.mark.parametrize("action, code", [
-    (lambda c: edit_as_operator(c, 3), "changed"), (lambda c: c.operator.cmd("Goto Sequence 1 Cue 3"), "would_change_stage"),
-], ids=["stores", "goes"])
-def test_the_operator_does_something_with_the_second_cue_of_an_undo(console, action, code):
-    """Right before the first step. Then this one must not be done either."""
+def test_the_operator_stores_into_the_second_cue_of_an_undo(console):
+    """Between the two steps. Only what MA3 had written into cue 3 is taken out of it."""
     call(server.ma3_get_cue_values, 2)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
-    after = state(console)
-    console.after("^Copy Sequence 1 Cue 3 At Sequence 9900 ", lambda: action(console))
-    e = error(server.ma3_undo_change, r["change_id"])
-    assert (e.code, e.ran) == (code, "no") and "not complete" not in str(e)
-    assert state(console)[2000] == after[2000]
-    assert (console.cue_values(1, 3).get((9, "Dimmer")) == 33) == (code == "changed")
+    console.after("^Copy Sequence 9900 ", lambda: edit_as_operator(console, 3, what="Fixture 9 At Preset 4.2"))
+    call(server.ma3_undo_change, r["change_id"])
+    colors = {(fid, a): v for (fid, a), v in console.cue_values(1, 3).items() if a != "Dimmer"}
+    assert colors == spots([9], {"ColorRGB_R": 0, "ColorRGB_G": 0, "ColorRGB_B": 100})
 
 
-def test_undo_with_cue_only_that_needs_preview_while_it_is_in_use(console):
-    """Cue 3 was empty before. That can only be brought back in Preview, so cue 2 must not be put back either."""
-    console.quirks.shared_preview = True
-    console.sequence(1).cue(3).part(0).values = {}
+@pytest.fixture
+def unfinished(console):
+    """
+    The values that MA3 wrote into cue 3 can only be taken out in Preview, and the operator has values on the
+    same channels there. The cues look right all the same. Gives the numbers of the change and of the undo,
+    and the state before.
+    """
     call(server.ma3_get_cue_values, 2)
+    before = state(console)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
-    after = state(console)
-    for text in ("Preview On", "Fixture 8 At 12"):
+    for text in ("Preview On", "Fixture 1 At Preset 4.1"):
         console.operator.cmd(text)
-    e = error(server.ma3_undo_change, r["change_id"])
-    assert (e.code, e.ran) == ("preview_in_use", "no") and state(console) == after
+    u = call(server.ma3_undo_change, r["change_id"])
+    assert "Values that MA3 wrote into other cues because of this change are still there: Another user is working in Preview" in u["warnings"][0]
+    assert u["warnings"][0].endswith(f' The undo itself was made. To take them out as well, call ma3_undo_change("{r["change_id"]}") again when that is solved.')
+    assert state(console)[2000] == before[2000] and console.cue_values(1, 3)[(1, "ColorRGB_R")] == 100
+    assert console.operator.previewed == spots([1], {"ColorRGB_R": 100, "ColorRGB_G": 0, "ColorRGB_B": 0})
+    entry = call(server.ma3_get_change_log)["changes"][0]
+    assert entry["unfinished"] == f"Values that MA3 wrote are still in cue 3. Undo {r['change_id']} again."
+    console.operator.cmd("ClearAll")
+    return r["change_id"], u["change_id"], before
+
+
+def test_the_rest_of_an_undo(console, unfinished):
+    change, undo, before = unfinished
+    dry = call(server.ma3_undo_change, change, dry_run=True)
+    assert (dry["does"], dry["would_take_back"]) == ([], [{"cue": 3, "values": 3}])
+    assert console.cue_values(1, 3)[(1, "ColorRGB_R")] == 100
+    u = call(server.ma3_undo_change, change)
+    assert state(console) == before and u["change_id"] == undo and u["taken_back"][0]["cue"] == 3 and "warnings" not in u
+    assert "unfinished" not in call(server.ma3_get_change_log)["changes"][0]
+    assert error(server.ma3_undo_change, change).code == "already_undone"
+    call(server.ma3_undo_change, undo)  # everything comes back, also what was taken out later
+    assert console.cue_values(1, 3)[(1, "ColorRGB_R")] == 100 and console.cue_values(1, 2)[(1, "ColorRGB_B")] == 100
+
+
+def test_the_rest_of_an_undo_that_is_undone(console, unfinished):
+    """What could not be taken out is noted for the next undo too."""
+    _, undo, before = unfinished
+    again = call(server.ma3_undo_change, undo)
+    call(server.ma3_undo_change, again["change_id"])
+    assert state(console) == before
 
 
 def test_the_operator_takes_a_value_out_of_the_next_cue(console):
     """While cue 2 is stored with cue_only, which writes into cue 3. The undo must not bring that value back."""
     call(server.ma3_get_cue_values, 2)
+    before = state(console)
     console.after("^Store Sequence 1 Cue 2 ", lambda: console.sequence(1).cue(3).part(0).values.pop(console.ui(9, "Dimmer")))
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
-    e = error(server.ma3_undo_change, r["change_id"])
-    assert (e.code, e.ran) == ("changed", "no") and "cue 3" in str(e)
-    assert (9, "Dimmer") not in console.cue_values(1, 3)
+    call(server.ma3_undo_change, r["change_id"])
+    assert state(console)[2000] == before[2000]
+    assert console.cue_values(1, 3) == spots([1, 2, 3, 4, 5, 6, 7, 8, 10], {"Dimmer": 100})
 
 
 def test_the_operator_sets_a_trigger_while_a_part_is_taken_out(console):
@@ -294,18 +287,6 @@ def test_the_operator_sets_a_trigger_while_a_part_is_taken_out(console):
     console.after("^Delete Sequence 1 Cue 2 Part 1 ", lambda: console.operator.cmd('Set Sequence 1 Cue 2 Property "TrigType" "Follow"'))
     call(server.ma3_undo_change, r["change_id"])
     assert console.sequence(1).cue(2).trigger == "Follow" and console.sequence(1).cue(2).part(1) is None
-
-
-def in_the_next_frame(console, pattern, action):
-    """Does something once, in the frame after the next matching command of the plugin."""
-    console.commands.clear()
-
-    def look():
-        if console.sent(pattern):
-            console.on_frame.remove(look)
-            action()
-
-    console.on_frame.append(look)
 
 
 @pytest.mark.parametrize("change, command", [
@@ -372,23 +353,27 @@ def test_undo_in_a_cue_with_a_release_while_a_later_one_runs(console):
     console.sequence(1).cue(3).release = True
     call(server.ma3_get_cue_values, 3)
     r = call(server.ma3_set_cue_values, "1", {"Pan": 40}, 3, part=1)["cues"][0]
-    console.operator.cmd("Goto Sequence 1 Cue 4.5")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 4.5")
     call(server.ma3_undo_change, r["change_id"])
     assert console.stage_changes == [] and console.sequence(1).cue(3).part(1) is None
 
 
-def test_undo_with_cue_only_that_stored_a_foreign_value(console):
-    """The value of the operator went into cue 2, and what it replaced there into cue 3. Both go away again."""
-    console.quirks.store_foreign = True
+def test_undo_with_cue_only_that_stored_too_much(console):
+    """
+    Somebody who works as the same user sets another value right before the store. It went into cue 2, and
+    what it replaced there into cue 3. Both go away again.
+    """
     call(server.ma3_get_cue_values, 2)
     before = state(console)
-    console.operator.cmd("Fixture 9 At 33")
-    console.operator.cmd('Attribute "ColorRGB_R" At 20')
+
+    def more():
+        for text in ("Fixture 9", 'Attribute "ColorRGB_R" At Absolute Percent 20'):
+            console.agent.cmd(text)
+
+    console.before("^Store Sequence 1 Cue 2 ", more)
     e = error(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)
     assert e.code == "stored_wrong" and console.cue_values(1, 3)[(9, "ColorRGB_R")] == 100
     assert f'ma3_undo_change("{e.change_id}", override=True)' in str(e)
-    console.quirks.store_foreign = False
     call(server.ma3_undo_change, e.change_id, override=True)
     assert state(console) == before
 
@@ -415,8 +400,7 @@ def test_undo_with_cue_only_that_did_not_change_the_next_cue(console):
     r = call(server.ma3_set_cue_values, "1", {"Dimmer": 20}, 2, cue_only=True)["cues"][0]
     assert r["next_cue"] == {"cue": 3, "changed": False} and state(console)[3000] == before[3000]
     edit_as_operator(console, 3)
-    console.operator.cmd("Goto Sequence 1 Cue 3")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 3")
     call(server.ma3_undo_change, r["change_id"])
     assert console.cue_values(1, 3)[(9, "Dimmer")] == 33 and state(console)[2000] == before[2000]
     assert console.stage_changes == []
@@ -432,8 +416,7 @@ def test_undo_of_a_part_while_its_values_are_on_stage(console, runs):
     before = state(console)
     r = call(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 80}, 1, part=1, fade_in=10)["cues"][0]
     assert console.cue_values(1, 1) == {}
-    console.operator.cmd(f"Goto Sequence 1 Cue {runs}")
-    console.stage_changes.clear()
+    play(console, f"Goto Sequence 1 Cue {runs}")
     if runs == 1:  # it can be fading in right now
         assert error(server.ma3_undo_change, r["change_id"]).code == "would_change_stage"
     call(server.ma3_undo_change, r["change_id"], allow_live=runs == 1)
@@ -671,27 +654,27 @@ def test_the_operator_starts_the_cue_while_an_undo_is_prepared(console, change, 
     before = state(console)
     r = CHANGES[change]()
     r = r.get("change_id") or r["cues"][0]["change_id"]
-    console.operator.cmd("Goto Sequence 1 Cue 1")
+    play(console, "Goto Sequence 1 Cue 1")
     after, pressed = state(console), []
 
     def go():
         console.operator.cmd("Go+ Sequence 1")
-        console.stage_changes.clear()
         pressed.append(True)
 
     when_reading(console, go, cue=2, nth=nth)
     try:
-        call(server.ma3_undo_change, r)
+        u = call(server.ma3_undo_change, r)
     except MA3Error as e:
         assert pressed and e.code == "would_change_stage", str(e)
         if e.ran == "no":
             assert state(console) == after
         else:  # the values were back already, but changing the time could disturb the fade
             assert "The undo is not complete" in str(e) and change != "delete"
-        assert console.stage_changes == []
+        assert by_agent(console) == []
         call(server.ma3_undo_change, r, override=True, allow_live=True)
     else:
-        assert console.stage_changes == [] or not pressed
+        assert by_agent(console) == []
+        assert not pressed or "went to cue 2 in the same moment" in " ".join(u["warnings"])
     assert state(console) == before
 
 
@@ -700,14 +683,10 @@ def test_the_operator_starts_a_cue_while_an_undo_empties_it(console):
     call(server.ma3_get_cue_values, 7)
     r = call(server.ma3_set_cue_values, "1", {"Dimmer": 10}, 7)["cues"][0]
 
-    def go():
-        console.operator.cmd("Goto Sequence 1 Cue 7")
-        console.stage_changes.clear()
-
-    console.after("^Preview On", go)
+    console.after("^Preview On", lambda: console.operator.cmd("Goto Sequence 1 Cue 7"))
     e = error(server.ma3_undo_change, r["change_id"])
     assert e.code == "would_change_stage"
-    assert console.stage_changes == [] and console.cue_values(1, 7) == {(1, "Dimmer"): 10}
+    assert by_agent(console) == [] and console.cue_values(1, 7) == {(1, "Dimmer"): 10}
     assert console.agent.env.name == "Normal"
 
 
@@ -734,7 +713,7 @@ def test_dry_run_of_an_undo_that_would_stop(console):
     call(server.ma3_get_cue_values, 2)
     r = CHANGES["merge"]()["cues"][0]["change_id"]
     edit_as_operator(console)
-    console.operator.cmd("Goto Sequence 1 Cue 2")
+    play(console, "Goto Sequence 1 Cue 2")
     plan = call(server.ma3_undo_change, r, dry_run=True)
     assert "would lose newer work" in plan["would_stop"]
     plan = call(server.ma3_undo_change, r, dry_run=True, override=True)
@@ -809,13 +788,12 @@ def test_parts_of_a_new_cue_with_another_cue_in_between(console, exists):
 
 
 def test_a_part_that_would_change_the_stage_leaves_the_first_one_as_a_change(console):
-    """Part 1 would also write into cue 3 (cue_only), which is running. It is not stored, so the change is only about cue 2.5."""
-    console.operator.cmd("Goto Sequence 1 Cue 3")
-    console.wait(lambda: console.sequence(1).seen_running)
+    """The pan value in part 1 would track into cue 3, which is running. It is not stored, so the change is only about part 0."""
+    play(console, "Goto Sequence 1 Cue 3")
     before = state(console)
     e = error(server.ma3_program_cues, [
         {"cue": 2.5, "looks": [{"fixtures": "1", "values": {"Dimmer": 20}}]},
-        {"cue": 2.5, "part": 1, "looks": [{"fixtures": "2", "values": {"Pan": 20}}], "cue_only": True},
+        {"cue": 2.5, "part": 1, "looks": [{"fixtures": "2", "values": {"Pan": 20}}]},
     ])
     assert e.code == "would_change_stage" and "The 1 before it were stored" in str(e), e
     assert call(server.ma3_get_change_log)["changes"][0]["summary"] == "Stored Dimmer 20 on 1 in sequence 1 cue 2.5"
@@ -891,11 +869,11 @@ def test_an_undo_that_stops_in_the_middle(console):
     call(server.ma3_get_cue_values, 2)
     before = state(console)
     r = CHANGES["merge"]()["cues"][0]["change_id"]
-    console.after(r"^Copy Sequence 9900 Cue \d+ At Sequence 1 Cue 2", lambda: console.operator.cmd('SetGlobalVariable "MCP_MODE" "read"'))
+    console.after(r"^Copy Sequence 9900 Cue \d+ Part 0 At Sequence 1 Cue 2", lambda: console.operator.cmd('SetGlobalVariable "MCP_MODE" "read"'))
     e = error(server.ma3_undo_change, r)
     assert (e.code, e.ran) == ("locked", "yes") and e.change_id
     assert f"The undo is not complete. Look at the cue. To go on, repeat it with override=True; to go back, undo change {e.change_id}." in str(e)
-    assert console.cue_values(1, 2) != {} and console.sequence(1).cue(2).name == "Changed"
+    assert console.cue_values(1, 2) != {} and console.sequence(1).cue(2).name.startswith("Seq 1 Cue 2  ")  # as in the backup
     console.operator.cmd('SetGlobalVariable "MCP_MODE" "program"')
     call(server.ma3_undo_change, r, override=True)
     assert state(console) == before
@@ -922,14 +900,14 @@ def test_an_undo_when_no_copy_can_be_made(console):
     """Nobody else's work is at stake, so taking our own change back must not fail because of that."""
     text = "Cue 10 was not copied before the undo, so the undo itself cannot be undone. "
     r = CHANGES["new cue"]()["cues"][0]["change_id"]
-    console.quirks.shared_preview = True
     for command in ("Preview On", "Fixture 9 At 33", "Preview Off"):  # so the backup sequence cannot be created
-        console.operator.cmd(command)
+        console.agent.cmd(command)
     u = call(server.ma3_undo_change, r)
     assert console.sequence(1).cue(10) is None and console.sequence(9900) is None
-    assert u["warnings"] == [text + "There are values of somebody else in Preview."]
+    assert u["warnings"] == [text + "There are values in the Preview programmer that are not from me."]
+    assert console.agent.previewed == {(9, "Dimmer"): 33}
     for command in ("Preview On", "ClearAll", "Preview Off"):
-        console.operator.cmd(command)
+        console.agent.cmd(command)
 
     r = CHANGES["new cue"]()["cues"][0]["change_id"]
     console.quirks.copy_drops = True

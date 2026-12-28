@@ -1,7 +1,7 @@
 """The live programmer: what is in it, whose it is, and storing it."""
 
 import pytest
-from conftest import call, change_log, error, state
+from conftest import by_agent, call, change_log, error, in_the_next_frame, state
 
 from ma3_mcp import server
 
@@ -50,49 +50,125 @@ def test_an_empty_programmer_is_empty(console):
 def test_cells_are_listed(console):
     call(server.ma3_set_attribute_single, 201, "ColorRGB_R", 40)
     r = call(server.ma3_list_programmer_detailed)
-    # The console switches the other colors on by itself.
-    assert rows(r) == [("201.1 Thru 201.4", "ours", {"ColorRGB_R": 40, "ColorRGB_G": 100, "ColorRGB_B": 100})]
+    assert rows(r) == [("201.1 Thru 4", "ours", {"ColorRGB_R": 40})]
     assert call(server.ma3_list_programmer)["fixture_count"] == 4
 
 
-def test_values_of_the_operator_are_told_apart(console):
-    """GetProgPhaser showed values of the other user, and they survived our ClearAll."""
-    console.quirks.leak = "under"
-    console.operator.cmd("Fixture 101 Thru 104 At 30")
+@pytest.mark.parametrize("what, shown", [("At 30", 30), ('Attribute "Dimmer" At Relative 30', {"relative": 30})])
+def test_values_of_the_operator_are_told_apart(console, what, shown):
+    """The console shows the values of all users, and those of the others survive our ClearAll."""
+    console.operator.cmd("Fixture 101 Thru 104")
+    console.operator.cmd(what)
     call(server.ma3_select, "1 Thru 2")
     call(server.ma3_set_attribute, "Dimmer", 50)
-
-    # Before we ever cleared, nobody can say whose the others are.
     r = call(server.ma3_list_programmer_detailed)
-    assert rows(r) == [("1 + 2", "ours", {"Dimmer": 50}), ("101 Thru 104", "unknown", {"Dimmer": 30})]
-    assert "does not tell whose value it is" in r["note"]
+    theirs = ("101 Thru 104", "not ours", {"Dimmer": shown})
+    assert rows(r) == [("1 + 2", "ours", {"Dimmer": 50}), theirs]
+    assert [v.get("user") for v in r["values"]] == [None, "LD"]
+    assert call(server.ma3_list_programmer)["owners"] == {"ours": 2, "not_ours": 4, "unknown": 0}
+    r = call(server.ma3_get_fixture_value, 101, "Dimmer")
+    assert (r["owner"], r["user"]) == ("not ours", "LD")
 
-    # What is still there after our ClearAll is not ours.
-    r = call(server.ma3_clear_programmer)
-    assert r["still_visible"] == 4
-    assert console.operator.live == {(f, "Dimmer"): 30 for f in range(101, 105)}
+    before = console.operator.live
+    assert call(server.ma3_clear_programmer)["still_visible"] == 4
+    assert console.operator.live == before and console.agent.live == {}
+    assert rows(call(server.ma3_list_programmer_detailed)) == [theirs]
+
+
+def test_when_nothing_tells_whose_values_these_are(console):
+    """In Blind, for example, the output comes from a cue and not from the programmer."""
+    console.operator.cmd("Fixture 101 At 30")
+    console.quirks.no_sources = True
+    call(server.ma3_set_attribute_single, 1, "Dimmer", 50)
     r = call(server.ma3_list_programmer_detailed)
-    assert rows(r) == [("101 Thru 104", "not ours", {"Dimmer": 30})]
-
-    # When the operator changes a value, it could be anybody's again.
-    console.operator.cmd("Fixture 101 At 60")
-    r = call(server.ma3_list_programmer_detailed)
-    assert ("101", "unknown", {"Dimmer": 60}) in rows(r)
+    assert rows(r) == [("1", "ours", {"Dimmer": 50}), ("101", "unknown", {"Dimmer": 30})]
+    assert "MA3 only tells whose value it is while that value is on stage" in r["note"]
 
 
-def test_a_value_of_the_operator_on_our_channel_is_not_called_ours(console):
-    console.quirks.leak = "over"
-    call(server.ma3_select, "1")
+def test_the_operator_sets_a_channel_that_was_ours(console):
+    """MA3 keeps only one value for each channel. Ours does not come back, also not when they clear theirs."""
+    call(server.ma3_select, "1 + 2")
     call(server.ma3_set_attribute, "Dimmer", 50)
     console.operator.cmd("Fixture 1 At 70")
     r = call(server.ma3_list_programmer_detailed)
-    assert rows(r) == [("1", "unknown", {"Dimmer": 70})]
+    assert rows(r) == [("1", "not ours", {"Dimmer": 70}), ("2", "ours", {"Dimmer": 50})]
+    assert r["warnings"] == ["One value that you set is gone, because LD set or cleared the same channels after you. "
+                             "MA3 keeps only one value for each channel, the one that was set last."]
+    e = error(server.ma3_store_cue, 20)
+    assert (e.code, e.ran) == ("lost", "no") and "One value that you set is gone, because LD" in str(e)
+    console.operator.cmd("ClearAll")
+    assert "One value that you set is gone, because somebody else set or cleared" in call(server.ma3_list_programmer)["warnings"][0]
+    r = call(server.ma3_store_cue, 20, override=True)
+    assert r["values"] == 1 and "One value that you set is gone" in r["warnings"][0]
+    assert console.cue_values(1, 20) == {(2, "Dimmer"): 50}
+    call(server.ma3_clear_programmer)
+    assert "warnings" not in call(server.ma3_list_programmer)
+
+
+def test_the_operator_sets_a_channel_right_before_the_store(console):
+    look()
+    in_the_next_frame(console, "^(Copy|Label) ", lambda: console.operator.cmd("Fixture 2 At 70"))
+    e = error(server.ma3_store_cue, 3, overwrite=True, override=True)
+    assert (e.code, e.ran, e.retry_safe) == ("lost", "no", True)
+    assert "Somebody else set a value on the same channels just now, for example Dimmer of fixture 2" in str(e)
+    assert console.sent("^Store Sequence 1 ") == []
+
+
+@pytest.mark.parametrize("tool, args, fixture", [
+    (server.ma3_set_attribute, ("Dimmer", 50), 2), (server.ma3_set_attribute_single, (2, "Dimmer", 50), 2),
+    (server.ma3_set_color, (1, 2, 3), 3), (server.ma3_set_position, (20, 80), 3),
+])
+def test_a_channel_that_the_operator_uses(console, tool, args, fixture):
+    """Ours would take theirs away for good. So that needs their permission."""
+    for text in ("Fixture 2 At 30", "Fixture 3 At Preset 2.1", "At Preset 4.1"):
+        console.operator.cmd(text)
+    before, output = console.operator.live, console.stage()
+    console.stage_changes.clear()
+    call(server.ma3_select, "1 Thru 3")
+    e = error(tool, *args)
+    assert (e.code, e.ran) == ("in_use", "no") and f"of fixture {fixture}" in str(e) and str(e).startswith("LD has ")
+    assert (console.operator.live, console.agent.live, console.stage()) == (before, {}, output) and console.stage_changes == []
+    r = call(tool, *args, override=True)
+    assert "so these are gone now. Tell the operator." in " ".join(r["warnings"])
+    assert console.operator.live != before and by_agent(console) != []
+
+
+def test_a_relative_value_of_the_operator(console):
+    """MA3 would add it to ours, so not even override helps."""
+    console.operator.cmd("Fixture 2")
+    console.operator.cmd('Attribute "Dimmer" At Relative 10')
+    e = error(server.ma3_set_attribute_single, 2, "Dimmer", 50, override=True)
+    assert (e.code, e.ran) == ("in_use", "no") and "Some of these are relative" in str(e)
+    assert console.operator.live == {(2, "Dimmer relative"): 10}
+
+
+@pytest.mark.parametrize("command", ["Fixture 1 Thru 4 At 25", "At 25", "At Preset 4.1", 'Attribute "Pan" At 25'])
+def test_a_raw_command_on_a_fixture_that_the_operator_uses(console, command):
+    """What a command sets is up to the console, so any value on these fixtures is a reason to stop."""
+    console.operator.cmd("Fixture 3 At 30")
+    call(server.ma3_select, "1 Thru 4")
+    e = error(server.ma3_command, command)
+    assert (e.code, e.ran) == ("in_use", "no") and "LD has a value on these fixtures in the programmer, for example Dimmer of fixture 3" in str(e)
+    assert console.operator.live == {(3, "Dimmer"): 30} and console.agent.live == {}
+    console.operator.cmd("ClearAll")
+    call(server.ma3_command, command)
+    assert len(console.agent.live) >= 4
 
 
 def test_a_value_set_with_a_raw_command_is_ours(console):
     call(server.ma3_command, "Fixture 1 Thru 4 At 25")
     r = call(server.ma3_list_programmer_detailed)
     assert rows(r) == [("1 Thru 4", "ours", {"Dimmer": 25})]
+
+
+def test_only_the_attribute_that_was_named_is_set(console):
+    """MA3 activates Tilt together with Pan when a command does it, and a store would take that along."""
+    call(server.ma3_select, "1 + 201")
+    r = call(server.ma3_set_attribute, "Pan", 20)
+    assert r["untouched"] == ["Tilt"] and console.agent.live == {(1, "Pan"): 20}
+    r = call(server.ma3_set_attribute, "ColorRGB_R", 40)
+    assert r["untouched"] == ["ColorRGB_B", "ColorRGB_G"] and r["fixtures_set"] == 2
+    assert "untouched" not in call(server.ma3_set_position, 30, 40)
 
 
 # ---- selecting and setting ----------------------------------------------------------
@@ -147,7 +223,8 @@ def test_selecting_after_values_were_set(console):
     call(server.ma3_set_attribute, "Dimmer", 50)
     assert call(server.ma3_select, "3 + 5 + 201.1 + Group 2")["count"] == 7
     call(server.ma3_set_attribute, "Dimmer", 20)
-    assert console.agent.live == {(1, "Dimmer"): 50, **{(f, "Dimmer"): 20 for f in (3, 5, 101, 102, 103, 104)}}
+    # A cell without a dimmer of its own gets that of its fixture.
+    assert console.agent.live == {(1, "Dimmer"): 50, **{(f, "Dimmer"): 20 for f in (3, 5, 101, 102, 103, 104, 201)}}
     console.quirks.plus_replaces = True
     e = error(server.ma3_select, "6 + 7")
     assert e.code == "not_applied" and "Fixture 7" in str(e)
@@ -181,12 +258,12 @@ def test_setting_one_fixture(console):
 
 
 def test_a_value_on_top_of_a_phaser(console):
-    """The console puts the value into the first step of the phaser, so the fixture goes on moving."""
+    """A command puts the value into the first step of the phaser, so the fixture would go on moving. This replaces it."""
     console.add_preset("21.5", "Rainbow", {"ColorRGB_R": (0, 100)})
     call(server.ma3_command, "Fixture 201")
     call(server.ma3_command, "At Preset 21.5")
-    e = error(server.ma3_set_attribute_single, 201, "ColorRGB_R", 40)
-    assert (e.code, e.ran) == ("not_applied", "yes") and "phaser" in str(e)
+    call(server.ma3_set_attribute_single, 201, "ColorRGB_R", 40)
+    assert console.agent.live == {(f"201.{cell}", "ColorRGB_R"): 40 for cell in (1, 2, 3, 4)}
 
 
 @pytest.mark.parametrize("args, code", [
@@ -224,10 +301,8 @@ def test_store(console):
     assert "ma3_clear_programmer" in " ".join(r["warnings"])
 
 
-@pytest.mark.parametrize("mask", [64, 0])
-def test_a_second_store_is_refused(console, mask):
+def test_a_second_store_is_refused(console):
     """After a store the values are not active any more. MA3 would say OK and write an empty cue."""
-    console.quirks.phaser_mask = mask
     look()
     call(server.ma3_store_cue, 20)
     e = error(server.ma3_store_cue, 21)
@@ -264,30 +339,18 @@ def test_storing_an_empty_programmer_is_refused(console):
     assert console.sent("^Store") == []
 
 
-def test_storing_only_values_of_the_operator_is_refused(console):
-    console.quirks.leak = "under"
-    console.operator.cmd("Fixture 101 At 30")
-    call(server.ma3_clear_programmer)
-    e = error(server.ma3_store_cue, 20)
-    assert (e.code, e.ran) == ("programmer_empty", "no")
-    assert "another user" in str(e)
-
-
 def test_an_overwrite_with_only_values_of_somebody_else(console):
-    """Our programmer is empty, but the console shows a value that the operator just set. MA3 would empty the cue."""
-    console.quirks.leak = "under"
-    call(server.ma3_clear_programmer)
+    """Our programmer is empty, but the console shows a value of the operator. MA3 would empty the cue."""
     console.operator.cmd("Fixture 101 At 30")
     before = state(console)
     e = error(server.ma3_store_cue, 3, overwrite=True, override=True)
-    assert (e.code, e.ran) == ("programmer_empty", "no") and "none of the 1 visible values was set through this server" in str(e)
+    assert (e.code, e.ran) == ("programmer_empty", "no") and "the value that is visible belongs to LD" in str(e)
     assert state(console) == before
 
 
 @pytest.mark.parametrize("cue, overwrite", [(3, True), (3, False), (21, False)])
 def test_a_second_store_while_somebody_else_has_values(console, cue, overwrite):
     """The value of the operator is active, but ours are not any more, and only ours would be stored."""
-    console.quirks.leak = "under"
     look()
     call(server.ma3_store_cue, 20)
     console.operator.cmd("Fixture 101 At 30")
@@ -317,21 +380,30 @@ def test_a_store_that_saves_nothing_is_reported(console):
     assert console.sequence(1).cue(20) is None
 
 
-def test_a_store_with_values_of_the_operator_is_reported(console):
-    console.quirks.store_foreign = True
-    console.operator.cmd("Fixture 101 At 30")
+def test_a_store_with_other_values_is_reported(console):
+    """Somebody at this station sets one more value as the user of the agent, right before the store."""
     look()
+    console.before("^Store Sequence 1 Cue 20 ", lambda: console.agent.cmd("Fixture 101 At 30"))
     e = error(server.ma3_store_cue, 20)
     assert e.code == "stored_wrong"
     assert "1 values are in it that do not belong to this edit" in str(e)
 
 
-def test_visible_values_of_the_operator_do_not_disturb_a_store(console):
-    console.quirks.leak = "under"
+def test_values_of_the_operator_do_not_disturb_a_store(console):
     console.operator.cmd("Fixture 101 At 30")
     look()
     r = call(server.ma3_store_cue, 20)
-    assert r["values"] == 3 and r["not_stored"] == 1
+    assert r["values"] == 3 and "not_stored" not in r and len(r["warnings"]) == 1
+    assert console.cue_values(1, 20) == {(f, "Dimmer"): 50 for f in (1, 2, 3)}
+
+
+def test_a_store_when_nothing_tells_whose_values_these_are(console):
+    """Then only what was set through this server has to be in the cue."""
+    console.operator.cmd("Fixture 101 At 30")
+    console.quirks.no_sources = True
+    look()
+    r = call(server.ma3_store_cue, 20)
+    assert r["values"] == 3 and r["not_stored"] == 1 and "They probably belong to another user" in " ".join(r["warnings"])
     assert console.cue_values(1, 20) == {(f, "Dimmer"): 50 for f in (1, 2, 3)}
 
 

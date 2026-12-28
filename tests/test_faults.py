@@ -207,7 +207,7 @@ SIMILAR = ("preset into a new cue", "preset into a cue", "values into a cue", "a
 @pytest.mark.parametrize("name", [name for name in EDITS if name not in SIMILAR])
 def test_the_console_ends_the_plugin(attempt, name):
     """What is left in Preview can be cleared, and what was changed can be undone."""
-    good = attempt(name)
+    good, unclear = attempt(name), []
     for nth, command in enumerate(good.commands, 1):
         bad = attempt(name, "killed", nth)
         console = bad.console
@@ -220,7 +220,16 @@ def test_the_console_ends_the_plugin(attempt, name):
         if "needs_recovery" in call(server.ma3_status):
             call(server.ma3_recover)
         assert (console.agent.previewed, console.agent.env.name) == ({}, "Normal"), command
+        warnings = []
         for change in bad.changes():
             if change not in bad.known:
-                call(server.ma3_undo_change, change, override=True)
-        assert bad.look()[0] == bad.before[0], command
+                warnings += call(server.ma3_undo_change, change, override=True).get("warnings", [])
+        before, now = bad.before[0], bad.look()[0]
+        if name in ("cue only", "undo of cue only") and now != before:
+            # The one frame in which MA3 has changed cue 3 as well, and nothing about that is noted yet.
+            assert "Please look at cue 3: it is not as it was before" in " ".join(warnings), command
+            unclear.append(command)
+            for cues, *_ in (before, now):
+                cues[1][1].pop(3000)
+        assert now == before, command
+    assert len(unclear) <= 1

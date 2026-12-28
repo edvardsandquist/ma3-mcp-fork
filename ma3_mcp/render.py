@@ -9,7 +9,7 @@ _INTERNAL = {"k", "print", "prints", "sf", "patch_index", "ui_index", "linked"}
 _CUE_NUMBERS = {"cue", "current_cue", "last_cue", "from_cue"}
 _FIXTURE_LISTS = {"fixtures", "fixtures_without_values"}
 # Fields of a value that are shown once for all attributes of a look.
-_COMMON = ("preset", "relative_preset", "from_cue", "recipe", "owner", "active", "fade", "delay")
+_COMMON = ("preset", "relative_preset", "from_cue", "recipe", "owner", "user", "active", "fade", "delay")
 # What a person wants to read first. The plugin sends the fields in alphabetical order.
 _FIRST = ("connected", "sequence", "sequence_name", "cue", "part", "preset", "fid", "no", "id", "name", "action", "trigger",
           "fade_in", "fade_out", "delay_in", "delay_out")
@@ -32,6 +32,7 @@ def number(text: Any) -> Any:
 def fixture_ranges(labels: Iterable[Label]) -> str:
     """
     A selection that MA3 and the tools understand: [1, 2, 3, 7, "201.1"] -> "1 Thru 3 + 7 + 201.1".
+    For a range of cells MA3 only takes the last number: "201.1 Thru 3".
     """
     names: list[str] = []
     numbers: dict[tuple[int, ...], list[int]] = {}  # (201,): [1, 2] for the cells 201.1 and 201.2
@@ -52,9 +53,22 @@ def fixture_ranges(labels: Iterable[Label]) -> str:
             if run and n is not None and n == run[-1] + 1:
                 run.append(n)
                 continue
-            parts += [f"{text(run[0])} Thru {text(run[-1])}"] if len(run) > 2 else [text(r) for r in run]
+            parts += [f"{text(run[0])} Thru {run[-1]}"] if len(run) > 2 else [text(r) for r in run]
             run = [n] if n is not None else []
     return " + ".join(parts + names)
+
+
+def _content(row: dict[str, Any]) -> Any:
+    """
+    What a channel has: 50, "release" (what tracks in from earlier cues ends here), or more than
+    that, for example {"value": 50, "relative": 5} or {"steps": [...], "speed": 60}.
+    """
+    value = "release" if row.get("release") else row.get("value")
+    relative = "release" if row.get("relative_release") else row.get("relative")
+    more = {key: v for key, v in (("steps", row.get("steps")), ("speed", row.get("speed")), ("relative", relative)) if v is not None}
+    if not more:
+        return value
+    return {**({"value": value} if value is not None else {}), **more}
 
 
 def group_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -71,14 +85,9 @@ def group_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             del common["active"]  # the normal case
         if "from_cue" in common:
             common["from_cue"] = number(common["from_cue"])
-        value: Any = row.get("value")
-        if "steps" in row:
-            value = {"steps": row["steps"], **({"speed": row["speed"]} if "speed" in row else {})}
-        elif "relative" in row:
-            value = {"value": value, "relative": row["relative"]}
         key = (str(row.get("fixture")), json.dumps(common, sort_keys=True))
         look = looks.setdefault(key, {"label": row.get("fixture", row.get("name")), "common": common, "attributes": {}})
-        look["attributes"][row["attribute"]] = value
+        look["attributes"][row["attribute"]] = _content(row)
 
     groups: dict[str, dict[str, Any]] = {}
     for look in looks.values():

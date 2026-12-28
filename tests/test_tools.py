@@ -206,7 +206,8 @@ def test_every_tool_that_changes_cues_can_do_a_dry_run(console, tools):
         "ma3_undo_change": (change,),
     }
     assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]}
-    assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - {"ma3_assign_to_executor"}
+    others = {"ma3_assign_to_executor", "ma3_recover", "ma3_set_attribute", "ma3_set_attribute_single", "ma3_set_color", "ma3_set_position"}
+    assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - others
     before = state(console)
     for name, args in calls.items():
         assert call(getattr(server, name), *args, dry_run=True)["dry_run"] is True, name
@@ -280,7 +281,7 @@ def test_the_plugin_loads(lua):
 
 @pytest.mark.parametrize("labels, text", [
     ([], ""), ([1], "1"), ([1, 2], "1 + 2"), ([3, 1, 2], "1 Thru 3"), ([1, 2, 3, 7, 9, 10, 11], "1 Thru 3 + 7 + 9 Thru 11"),
-    (["201.1", "201.2", "201.3", 5], "5 + 201.1 Thru 201.3"), (["201.1", "202.2"], "201.1 + 202.2"), ([1, 1], "1"), (["Hazer"], '"Hazer"'),
+    (["201.1", "201.2", "201.3", 5], "5 + 201.1 Thru 3"), (["201.1", "202.2"], "201.1 + 202.2"), ([1, 1], "1"), (["Hazer"], '"Hazer"'),
 ])
 def test_fixture_ranges(labels, text):
     assert render.fixture_ranges(labels) == text

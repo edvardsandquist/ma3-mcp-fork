@@ -742,16 +742,19 @@ do
         return false
     end
 
+    -- Puts all commands from here on into one step for Oops.
     function Ctx:openUndo(label)
-        if self.undo then return end
+        if self.undo or not label then return end
         local ok, h = pcall(function() return CreateUndo(label) end)
-        if ok then self.undo, G.undo = h, h end
+        if ok then self.undo, self.undoLabel, G.undo = h, label, h end
     end
 
+    -- Returns the label, to open another step like it.
     function Ctx:closeUndo()
-        if not self.undo then return end
+        if not self.undo then return nil end
         pcall(function() CloseUndo(self.undo) end)
         self.undo, G.undo = nil, nil
+        return self.undoLabel
     end
 
     -- Runs one console command. Raises when the console does not say OK.
@@ -804,7 +807,7 @@ do
         return nil
     end
 
-    -- A property as the console shows it, for example "3.00".
+    -- A property as the console shows it where it can be edited, for example "3.00".
     function Obj.text(h, name)
         local ok, v = pcall(function() return h:Get(name, Enums.Roles.Edit) end)
         if not ok or v == nil then v = Obj.get(h, name) end
@@ -813,56 +816,23 @@ do
         return trim(v)
     end
 
-    -- Frames per second, when the user profile shows parts of a second as frames.
-    local function frameRate()
-        local ok, profile = pcall(CurrentProfile)
-        local text = ok and Obj.is(profile) and Obj.text(profile, "FrameReadout") or ""
-        local fps = tonumber(text:match("%d+"))
-        return fps and fps > 0 and fps or nil
+    -- A property as the console shows it to look at. Some say more there: Cue 2 'Intro'.
+    function Obj.shown(h, name)
+        local ok, v = pcall(function() return h:Get(name, Enums.Roles.Display) end)
+        return ok and v ~= nil and trim(v) or ""
     end
 
-    -- Seconds from a time as the console writes it, or nil when it is none ("None", "CueTiming").
-    -- How it looks is a setting of the user profile: 90 seconds are "1m30.00" or "1:30.00", a day
-    -- and more "1d2h3m4" or "1.02:03:04", and half a second more is ":12" at 25 frames per second.
-    function Obj.seconds(text)
-        local s = lower(trim(text))
-        if s:match("^%d+%.?%d*$") then return tonumber(s) end
-        local total = 0
-        local fps = s:find(":", 1, true) and frameRate()
-        if fps then
-            local before, frames = s:match("^(.*):(%d+)$")
-            if before then s, total = before, tonumber(frames) / fps end
-        end
-        local days, rest = s:match("^(%d+)%.(%d+:%d+:.*)$")
-        if days then s, total = rest, total + tonumber(days) * 86400 end
-        local units
-        for _, unit in ipairs({ { "d", 86400 }, { "h", 3600 }, { "m", 60 } }) do
-            local n, after = s:match("^(%d+)" .. unit[1] .. "(.*)$")
-            if n then s, total, units = after, total + tonumber(n) * unit[2], true end
-        end
-        if s == "" then return units and total or nil end
-        local parts = {}
-        for part in (s:gsub("s$", "") .. ":"):gmatch("([^:]*):") do
-            if not part:match("^%d+%.?%d*$") then return nil end
-            parts[#parts + 1] = tonumber(part)
-        end
-        if #parts > 3 then return nil end
-        for i, n in ipairs(parts) do total = total + n * 60 ^ (#parts - i) end
-        return total
-    end
-
-    -- A time property in seconds, or its text when it is no time.
+    -- A time property in seconds, or a text when it follows another time ("CueTiming"). How the
+    -- console writes times is a setting of each user, but this is the same number for all of them.
     function Obj.time(h, name)
-        local s = Obj.text(h, name)
-        if s == nil or s == "" then return nil end
-        return Obj.seconds(s) or s
+        local v = Obj.get(h, name)
+        if v == nil or trim(v) == "" then return nil end
+        return tonumber(v) or trim(v)
     end
 
-    -- Whether two times are the same as far as the console shows them.
     function Obj.sameTime(a, b)
         if type(a) ~= "number" or type(b) ~= "number" then return a == b end
-        local fps = frameRate()
-        return math.abs(a - b) <= (fps and 1 / fps or 0.02)
+        return math.abs(a - b) <= 0.005
     end
 
     function Obj.name(h)
@@ -902,28 +872,18 @@ do
         return t
     end
 
-    -- Never pass a range of pages or executors: that hangs onPC 2.5.1 for good.
-    function Obj.list(address)
-        local ok, t = pcall(function() return ObjectList(address) end)
-        return ok and type(t) == "table" and t or {}
+    function Obj.first(h)
+        local ok, c = pcall(function() return h:Ptr(1) end)
+        return ok and Obj.is(c) and c or nil
     end
 
-    -- One object by its address as typed on the command line. Thru has short forms ("T"), so
-    -- outside of quotes only plain words, numbers and dots get through.
-    local RANGE = { t = true, th = true, thr = true, thru = true }
-    function Obj.one(address)
-        if type(address) ~= "string" or trim(address) == "" then fail("bad_argument", "An object address is needed, for example \"Sequence 1\".") end
-        local bare = address:gsub('"[^"]*"', " "):gsub("'[^']*'", " ")
-        local range = address:find("[;*" .. CONTROL .. "]") or bare:find("[^A-Za-z0-9 ._]")
-        for word in bare:gmatch("[A-Za-z]+") do range = range or RANGE[lower(word)] end
-        if range then
-            fail("bad_argument", "Give the address of one object, without Thru, + or *, and put names in quotes, for example Sequence \"Main Show\". A range can hang the console.")
-        end
-        local ok, h = pcall(function() return GetObject(address) end)
-        if ok and h then return h end
-        h = Obj.list(address)[1]
-        if h then return h end
-        fail("not_found", "There is no object at \"" .. address .. "\".")
+    -- The first object at an address, or nil. Some questions freeze all of Lua in onPC 2.5.1 for
+    -- good: a range of pages or executors, and a cell of a fixture that does not exist ("Fixture
+    -- 99.1"; "Executor 99.1" does the same). So never pass an address on that came from outside:
+    -- see Fixture.at and objectAt.
+    function Obj.at(address)
+        local ok, t = pcall(function() return ObjectList(address) end)
+        return ok and type(t) == "table" and t[1] or nil
     end
 
     -- Handles stay behind when somebody deletes the object.
@@ -1015,38 +975,47 @@ end
 
 local Fixture = {}
 do
+    -- The number under which the console knows a fixture or a cell, nil for what is none.
+    local function patchIndex(h)
+        local n = tonumber(Obj.field(h, "SubfixtureIndex"))
+        return n and n < 0xFFFFFFFF and math.floor(n) or nil
+    end
+
+    local function handle(sf)
+        local ok, h = pcall(function() return GetSubfixture(sf) end)
+        return ok and h or nil
+    end
+
     -- What a (sub)fixture is: { fid = 201, cell = 3, name = "..." }
     function Fixture.info(ctx, sf)
         ctx.fixtures = ctx.fixtures or {}
         local f = ctx.fixtures[sf]
         if f then return f end
-        f = { sf = sf }
+        f = { sf = sf, above = {} }
         ctx.fixtures[sf] = f
-        local ok, h = pcall(function() return GetSubfixture(sf) end)
-        if not ok or not h then return f end
+        local h = handle(sf)
+        if not h then return f end
         f.name = Obj.name(h)
         f.fid = tonumber(Obj.field(h, "fid"))
         f.patch = Obj.field(h, "patch")
         if f.patch ~= nil then f.patch = trim(f.patch) if f.patch == "" then f.patch = nil end end
         f.cid = tonumber(Obj.field(h, "cid"))
-        -- The fixtures above it. A cell belongs to one, and a fixture can be inside a grouping
-        -- fixture and still have an ID of its own.
+        -- The address for the command line: "Fixture 201", "Fixture 201.1.3" or "Channel 5".
+        local ok, address = pcall(function() return h:ToAddr() end)
+        f.address = ok and address ~= nil and trim(address) or nil
+        -- What is above it, the nearest first. A cell belongs to a fixture, and a fixture can be
+        -- inside a grouping fixture and still have an ID of its own.
         f.above = {}
-        local p, cell = h, tostring(Obj.no(h) or "?")
-        for _ = 1, 8 do
-            p = Obj.parent(p)
-            if not p then break end
+        local p, cell = Obj.parent(h), tostring(Obj.no(h) or "?")
+        while p and patchIndex(p) and #f.above < 8 do
+            f.above[#f.above + 1] = patchIndex(p)
             local fid = tonumber(Obj.field(p, "fid"))
-            if fid then
-                f.above[#f.above + 1] = fid
-            elseif #f.above == 0 then
-                cell = tostring(Obj.no(p) or "?") .. "." .. cell
-            end
+            if fid then f.parentFid = f.parentFid or fid
+            elseif not f.parentFid then cell = tostring(Obj.no(p) or "?") .. "." .. cell end
+            p = Obj.parent(p)
         end
-        if not f.fid and f.above[1] then
-            f.parentFid = f.above[1]
-            f.cell = cell:find(".", 1, true) and cell or tonumber(cell) or cell
-        end
+        if f.fid then f.parentFid = nil end
+        if f.parentFid then f.cell = cell:find(".", 1, true) and cell or tonumber(cell) or cell end
         return f
     end
 
@@ -1062,35 +1031,63 @@ do
         return ok and tonumber(n) or 0
     end
 
-    -- Patch index of a fixture ID.
-    function Fixture.find(ctx, fid)
-        for i = 0, Fixture.count() - 1 do
-            local ok, h = pcall(function() return GetSubfixture(i) end)
-            if ok and h and tonumber(Obj.field(h, "fid")) == fid then return i, h end
-            ctx:work(1)
+    -- The fixture or cell as it is written in results, 201 or "201.1.3", or nil. The cells are looked
+    -- up one level after the other: asking for one that does not exist freezes the console, see Obj.at.
+    function Fixture.at(label)
+        local fid, cells = tostring(label):match("^(%d+)([%d%.]*)$")
+        local h = fid and Obj.at("Fixture " .. fid)
+        for no in (cells or ""):gmatch("%d+") do
+            local found
+            for _, c in ipairs(h and Obj.children(h) or {}) do
+                if Obj.no(c) == tonumber(no) then found = c break end
+            end
+            h = found
         end
-        fail("not_found", "There is no fixture " .. tostring(fid) .. " in the patch.")
+        return h
     end
 
-    -- Patch indices of fixtures and everything below them: their cells, and the fixtures inside
-    -- a grouping fixture. A selected fixture is listed alone, while its values sit down there.
-    function Fixture.family(ctx, set)
-        if not ctx.below then
-            local below = {}
-            for i = 0, Fixture.count() - 1 do
-                for _, fid in ipairs(Fixture.info(ctx, i).above or {}) do
-                    below[fid] = below[fid] or {}
-                    table.insert(below[fid], i)
-                end
-                ctx:work(2)
-            end
-            ctx.below = below
+    -- Patch index of a fixture ID.
+    function Fixture.find(fid)
+        local h = Fixture.at(fid)
+        local sf = h and patchIndex(h)
+        if not sf then fail("not_found", "There is no fixture " .. tostring(fid) .. " in the patch.") end
+        return sf
+    end
+
+    -- Patch indices of what is right below a fixture: its cells, or the fixtures inside a grouping
+    -- fixture.
+    function Fixture.children(ctx, sf)
+        ctx.children = ctx.children or {}
+        local list = ctx.children[sf]
+        if not list then
+            list = {}
+            local h = handle(sf)
+            for _, c in ipairs(h and Obj.children(h) or {}) do list[#list + 1] = patchIndex(c) end
+            ctx.children[sf] = list
         end
+        return list
+    end
+
+    -- Patch indices of these fixtures and everything below them. A selected fixture is listed
+    -- alone, while its values can sit down there.
+    function Fixture.family(ctx, set)
         local out = {}
-        for sf in pairs(set) do
+        local function add(sf)
+            if out[sf] then return end
             out[sf] = true
-            local fid = Fixture.info(ctx, sf).fid
-            for _, member in ipairs(fid and ctx.below[fid] or {}) do out[member] = true end
+            for _, child in ipairs(Fixture.children(ctx, sf)) do add(child) end
+            ctx:work(1)
+        end
+        for sf in pairs(set) do add(sf) end
+        return out
+    end
+
+    -- The same with everything above them: wherever a command for these fixtures can set something,
+    -- see Channel.reached.
+    function Fixture.reach(ctx, set)
+        local out = Fixture.family(ctx, set)
+        for sf in pairs(set) do
+            for _, above in ipairs(Fixture.info(ctx, sf).above) do out[above] = true end
         end
         return out
     end
@@ -1123,14 +1120,17 @@ do
         return list
     end
 
-    -- { ui, sf, fixture, attribute } for a channel index.
+    -- { ui, sf, fixture, attribute, index } for a channel index. Takes the place of a value too,
+    -- see Value.
     function Channel.info(ctx, ui)
+        ui = math.floor(ui)
         local c = ctx.channels[ui]
         if c then return c end
         c = { ui = ui }
         ctx.channels[ui] = c
         local ok, u = pcall(function() return GetUIChannel(ui) end)
-        c.sf = ok and type(u) == "table" and tonumber(u.sf_index) or map(ctx)[ui]
+        u = ok and type(u) == "table" and u or {}
+        c.sf, c.index = tonumber(u.sf_index) or map(ctx)[ui], tonumber(u.attr_index)
         if c.sf then
             local f = Fixture.info(ctx, c.sf)
             c.fixture, c.name = Fixture.label(f), f.name
@@ -1138,6 +1138,77 @@ do
         local okA, a = pcall(function() return GetAttributeByUIChannel(ui) end)
         c.attribute = okA and a and Obj.name(a) or ("Channel " .. ui)
         return c
+    end
+
+    -- The channel of an attribute that a (sub)fixture has itself, or nil.   index: of the attribute
+    function Channel.of(sf, index)
+        local ok, ui = pcall(function() return GetUIChannelIndex(sf, index) end)
+        ui = ok and tonumber(ui) or nil
+        return ui and ui >= 0 and ui or nil
+    end
+
+    -- The channels that a command for an attribute sets when this (sub)fixture is selected: its own
+    -- one, otherwise those of the cells below it, otherwise the one of what is above it.
+    function Channel.reached(ctx, sf, index)
+        local own, out = Channel.of(sf, index), {}
+        if own then return { own } end
+        local function below(parent)
+            for _, child in ipairs(Fixture.children(ctx, parent)) do
+                local ui = Channel.of(child, index)
+                if ui then out[#out + 1] = ui else below(child) end
+            end
+        end
+        below(sf)
+        for _, above in ipairs(#out == 0 and Fixture.info(ctx, sf).above or {}) do
+            local ui = Channel.of(above, index)
+            if ui then return { ui } end
+        end
+        return out
+    end
+
+    -- The activation group of a channel, nil for none. A command that sets one attribute of such a
+    -- group on a fixture also activates the others, for example Tilt with Pan. The second result is the
+    -- deactivation group: of those that share one, a fixture can only use one at a time.
+    function Channel.group(ctx, ui)
+        local c = Channel.info(ctx, ui)
+        ctx.groups = ctx.groups or {}
+        local g = ctx.groups[c.attribute]
+        if not g then
+            local ok, a = pcall(function() return GetAttributeByUIChannel(c.ui) end)
+            local own = ok and a and Obj.get(a, "ActivationGroup")
+            local among = Obj.is(own) and Obj.get(own, "DeactivationGroup")
+            g = { own = Obj.is(own) and Obj.addr(own) or nil, among = Obj.is(among) and Obj.addr(among) or nil }
+            ctx.groups[c.attribute] = g
+        end
+        return g.own, g.among
+    end
+
+    -- Those of these channels that a store takes out of the same part of a cue without a word, because
+    -- the new values are another way to say the same thing: XYZ instead of pan and tilt, HSB instead
+    -- of RGB.   rows, stored: tables with channels as keys
+    function Channel.displaced(ctx, rows, stored)
+        local now, out = {}, {}
+        local function each(set, look)
+            for ui in pairs(set) do
+                local own, among = Channel.group(ctx, ui)
+                if among then look(ui, tostring(Channel.info(ctx, ui).sf) .. " " .. among, own) end
+                ctx:work(1)
+            end
+        end
+        each(stored, function(_, key, own) now[key] = own end)
+        if next(now) ~= nil then each(rows, function(ui, key, own) if now[key] and now[key] ~= own then out[ui] = true end end) end
+        return out
+    end
+
+    -- What the output of a channel comes from at this moment: a programmer or a part of a cue. The
+    -- absolute and the relative value come from different places, see Value. nil for a default value,
+    -- and when the console does not tell.
+    function Channel.source(ui)
+        local ok, source = pcall(function()
+            local info = GetRTChannel(GetUIChannel(math.floor(ui)).rt_index).info
+            return ui % 1 == 0 and info.cue_part or ui % 1 ~= 0 and info.effect or nil
+        end)
+        return ok and Obj.is(source) and source or nil
     end
 
     function Channel.count()
@@ -1152,73 +1223,81 @@ end
 -- VALUES
 -- =============================================================================
 
--- One channel as it is in the programmer, in a cue or in a preset:
---   { steps = { { abs = 50, rel = nil }, ... }, link = "Preset address", active = true, ... }
--- The absolute and the relative part can come from different presets: absLink and relLink; link
--- is the first of them. A phaser made of several presets has one in each step instead.
+-- The console keeps two values for every channel, an absolute and a relative one. Each of them is
+-- stored, released and tracked on its own. So a table of values has two places for a channel:
+-- [channel] holds the absolute value and [channel + 0.5] the relative one. "ui" stands for such a
+-- place. One value, as it is in the programmer or in a cue:
+--   { steps = { { level = 50, ... }, ... }, link = "Preset address", active = true, ... }
+--   release: it ends what tracks in from earlier cues, so there are no steps
+-- A phaser made of several presets has one in each step instead of the link.
 local Value = {}
 do
-    local STEP = { "absolute", "relative", "accel", "decel", "trans", "width" }
     local SHAPE = { "accel", "decel", "trans", "width" }
-    local WHOLE = { "fade", "delay", "speed", "phase", "measure" }
+    local LAYERS = {
+        { at = 0, bit = 2, flag = "has_absolute", level = "absolute", release = "abs_release", remove = "abs_remove", preset = "abs_preset" },
+        { at = 0.5, bit = 4, flag = "has_relative", level = "relative", release = "rel_release", remove = "rel_remove", preset = "rel_preset" },
+    }
+    Value.RELATIVE = 0.5
+
+    -- The place of the relative value of a channel for its absolute one, and the other way round.
+    function Value.otherHalf(ui) return ui % 1 == 0 and ui + Value.RELATIVE or math.floor(ui) end
 
     local function num(v)
         if v == nil then return nil end
         return tonumber(v)
     end
 
-    function Value.read(d)
-        local v = { steps = {} }
-        for i = 1, 256 do
-            local s = d[i]
-            if type(s) ~= "table" then break end
-            local step = { abs = num(s.absolute), rel = num(s.relative) }
-            for _, k in ipairs(STEP) do step[k] = num(s[k]) end
-            if Obj.is(s.integrated) then step.integrated, step.preset = Obj.addr(s.integrated), s.integrated end
-            v.steps[i] = step
+    -- A preset, or nil: a phaser made of several of them comes with a handle that is not valid.
+    local function presetOf(h) return Obj.is(h) and Obj.alive(h) and h or nil end
+
+    -- Adds what the console says about a channel to a table of values.
+    function Value.read(rows, channel, d)
+        -- Whether a store would take this value of the programmer: a bit for each of the two. After
+        -- a store both are off. The other masks do not tell that.
+        local mask = num(d.mask_active_value)
+        local stored = type(d.dict_flags) == "table" and d.dict_flags or nil -- only in a cue
+        for _, layer in ipairs(LAYERS) do
+            local active = mask == nil or math.floor(mask) & layer.bit ~= 0
+            local shown = true
+            if stored then
+                -- A cue still lists a value that was stored to another of its parts later on.
+                shown = stored[layer.flag] ~= 0 and stored[layer.flag] ~= false
+            elseif not active and layer.at == 0 then
+                -- The programmer shows the output as the absolute value next to a relative one, and
+                -- when only a fade or delay was set.
+                shown = mask == 0 and math.floor(num(d.mask_active_phaser) or 0) & ~64 == 0
+            end
+            local v, byHand = { steps = {}, active = active, cooked = (num(d.mask_cooked) or 0) ~= 0 }, false
+            for i = 1, 256 do
+                local s = d[i]
+                if type(s) ~= "table" then break end
+                byHand = byHand or (not stored and math.floor(num(s.mask_individual) or 0) & layer.bit ~= 0)
+                if s[layer.release] or s[layer.remove] then
+                    v.release, v.remove = true, s[layer.remove] and true or nil
+                elseif num(s[layer.level]) then
+                    local step = { level = num(s[layer.level]) }
+                    for _, k in ipairs(SHAPE) do step[k] = num(s[k]) end
+                    local preset = math.floor(num(s.mask_integrated) or 0) & layer.bit ~= 0 and presetOf(s.integrated)
+                    if preset then step.integrated, step.preset = Obj.addr(preset), preset end
+                    v.steps[#v.steps + 1] = step
+                end
+            end
+            if shown and (v.release or #v.steps > 0) then
+                v.fade, v.delay = num(d.fade), num(d.delay)
+                if #v.steps > 1 then v.speed, v.phase, v.measure = num(d.speed), num(d.phase), num(d.measure) end
+                -- In the programmer a value goes on showing the preset that was applied last, also after
+                -- somebody changed it. A store drops that, so it does not count.
+                v.preset = not byHand and presetOf(d[layer.preset]) or (#v.steps == 1 and v.steps[1].preset or nil)
+                v.link = v.preset and Obj.addr(v.preset)
+                rows[channel + layer.at] = v
+            end
         end
-        if #v.steps == 0 and (d.absolute ~= nil or d.relative ~= nil) then
-            v.steps[1] = { abs = num(d.absolute), rel = num(d.relative), absolute = num(d.absolute), relative = num(d.relative) }
-        end
-        for _, k in ipairs(WHOLE) do v[k] = num(d[k]) end
-        local absolute = Obj.is(d.abs_preset) and d.abs_preset or (#v.steps == 1 and v.steps[1].preset) or nil
-        local relative = Obj.is(d.rel_preset) and d.rel_preset or nil
-        v.absLink, v.relLink = absolute and Obj.addr(absolute), relative and Obj.addr(relative)
-        v.link, v.linkHandle, v.relHandle = v.absLink or v.relLink, absolute or relative, relative
-        v.cooked = num(d.mask_cooked) ~= nil and num(d.mask_cooked) ~= 0
-        -- Whether a store would take this programmer value. After a store the first mask is 0. The
-        -- second one has a bit for each part of a phaser; bit 64 is on for every value (its place
-        -- in the grid), so that bit alone says nothing. Neither does mask_individual.
-        local value, phaser = num(d.mask_active_value), num(d.mask_active_phaser)
-        v.active = (value == nil and phaser == nil) or (value or 0) ~= 0 or (math.floor(phaser or 0) & ~64) ~= 0
-        return v
     end
-
-    function Value.empty(v) return #v.steps == 0 end
-
-    -- The same value without the link to a preset. In the programmer a value keeps showing the
-    -- preset that was applied last, also after somebody changed it by hand. A store drops that.
-    function Value.unlinked(v)
-        local copy = {}
-        for k, x in pairs(v) do copy[k] = x end
-        copy.link, copy.linkHandle, copy.absLink, copy.relLink, copy.relHandle = nil, nil, nil, nil, nil
-        copy.steps = {}
-        for i, s in ipairs(v.steps) do
-            copy.steps[i] = {}
-            for k, x in pairs(s) do copy.steps[i][k] = x end
-            copy.steps[i].integrated, copy.steps[i].preset = nil, nil
-        end
-        return copy
-    end
-
-    -- Whether the value follows this preset, with its absolute or its relative part.
-    function Value.follows(v, address) return v.absLink == address or v.relLink == address end
 
     -- Every preset the value comes from: { [address] = handle }
     function Value.presets(v)
         local out = {}
-        if v.link then out[v.link] = v.linkHandle end
-        if v.relLink then out[v.relLink] = v.relHandle end
+        if v.link then out[v.link] = v.preset end
         for _, s in ipairs(v.steps) do
             if s.integrated then out[s.integrated] = s.preset end
         end
@@ -1233,24 +1312,13 @@ do
     -- Everything about the value as text, for fingerprints. What comes from a preset counts as
     -- that preset and not as its numbers: a cue is not another one when somebody updates a preset.
     function Value.canon(v)
-        local out, last = {}, nil
-        for i, s in ipairs(v.steps) do
-            if not v.absLink then
-                local content = s.integrated or f(s.absolute)
-                if not v.relLink then
-                    out[#out + 1] = content
-                    for _, k in ipairs(SHAPE) do out[#out + 1] = f(s[k]) end
-                elseif content ~= last then
-                    -- How many steps there are is up to the preset with the relative part.
-                    out[#out + 1], last = content, content
-                end
-            end
-            if not v.relLink and s.relative and s.relative ~= 0 then out[#out + 1] = "r" .. i .. ":" .. f(s.relative) end
+        local out = { v.release and "release" or v.link or "-", v.cooked and "c" or "-", f(v.fade), f(v.delay) }
+        for _, s in ipairs(not v.link and v.steps or {}) do
+            out[#out + 1] = s.integrated or f(s.level)
+            -- A single step has the shape of a phaser in the other layer.
+            for _, k in ipairs(#v.steps > 1 and SHAPE or {}) do out[#out + 1] = f(s[k]) end
         end
-        for _, k in ipairs(WHOLE) do out[#out + 1] = f(v[k]) end
-        out[#out + 1] = v.absLink or "-"
-        out[#out + 1] = v.relLink or "-"
-        out[#out + 1] = v.cooked and "c" or "-"
+        for _, k in ipairs(#v.steps > 1 and { "speed", "phase", "measure" } or {}) do out[#out + 1] = f(v[k]) end
         return table.concat(out, " ")
     end
 
@@ -1262,10 +1330,9 @@ do
 
     -- The same content, wherever it comes from. The link to a preset is compared separately.
     function Value.same(a, b)
-        if #a.steps ~= #b.steps then return false end
+        if a.release ~= b.release or #a.steps ~= #b.steps then return false end
         for i, s in ipairs(a.steps) do
-            local t = b.steps[i]
-            if not near(s.abs, t.abs) or not near(s.rel or 0, t.rel or 0) then return false end
+            if not near(s.level, b.steps[i].level) then return false end
         end
         return true
     end
@@ -1273,11 +1340,10 @@ do
     -- Whether two values look the same on stage. For a phaser that also takes its speed and shape.
     function Value.looksSame(a, b)
         if not Value.same(a, b) then return false end
-        if #a.steps < 2 then return true end
         for _, key in ipairs({ "speed", "phase", "measure" }) do
             if not near(a[key], b[key]) then return false end
         end
-        for i, s in ipairs(a.steps) do
+        for i, s in ipairs(#a.steps > 1 and a.steps or {}) do
             for _, key in ipairs(SHAPE) do
                 if not near(s[key], b.steps[i][key]) then return false end
             end
@@ -1285,25 +1351,21 @@ do
         return true
     end
 
-    -- Also from the same preset. b can be nil.
-    function Value.alike(a, b) return b ~= nil and a.link == b.link and Value.same(a, b) end
+    -- The same content from the same preset, and just as active. b can be nil.
+    function Value.identical(a, b) return b ~= nil and a.link == b.link and a.active == b.active and Value.same(a, b) end
 
     -- The same for two values that are stored in cues. Their presets have to be the same, not the
     -- numbers in them. b can be nil.
     function Value.stored(a, b)
-        if b == nil or a.absLink ~= b.absLink or a.relLink ~= b.relLink then return false end
-        if not a.link and #a.steps ~= #b.steps then return false end
-        for i = 1, math.max(#a.steps, #b.steps) do
-            local s, t = a.steps[i] or {}, b.steps[i] or {}
-            if not a.absLink then
-                if s.integrated ~= t.integrated or not (s.integrated or near(s.abs, t.abs)) then return false end
-            end
-            if not a.relLink and not near(s.rel or 0, t.rel or 0) then return false end
+        if b == nil or a.link ~= b.link or a.release ~= b.release then return false end
+        if a.link then return true end
+        if #a.steps ~= #b.steps then return false end
+        for i, s in ipairs(a.steps) do
+            local t = b.steps[i]
+            if s.integrated ~= t.integrated or not (s.integrated or near(s.level, t.level)) then return false end
         end
         return true
     end
-
-    function Value.identical(a, b) return Value.alike(a, b) and a.active == b.active end
 end
 
 local function sortedKeys(t)
@@ -1394,6 +1456,16 @@ local Selection = {}
 do
     local HELP = ' Examples: "1", "1 Thru 10 + 15", "Group 17 + Group 19 Thru 24", "Group \\"All Mac\\"".'
 
+    -- A range as the console takes it. Between two cells of one fixture it only knows the short form:
+    -- 201.1 Thru 3, and 201 Thru 210.1 is the first cell of several fixtures.
+    local function range(from, to)
+        local first, other, last = from:match("^(.*%.)%d+$"), to:match("^(.*%.)(%d+)$")
+        if not first or not other then return from .. " Thru " .. to end
+        if first == other then return from .. " Thru " .. last end
+        if from:match("^%d+(.*)$") == to:match("^%d+(.*)$") then return from:match("^%d+") .. " Thru " .. to end
+        fail("bad_argument", "Cannot read \"" .. from .. " Thru " .. to .. "\" as a range of cells. 201.1 Thru 3 are the first three cells of fixture 201, 201 Thru 210.1 is the first cell of each of these fixtures.")
+    end
+
     -- Splits a selection into terms. Only plain selections get through, so nothing else can
     -- be run by way of a fixture list.
     function Selection.parse(text)
@@ -1429,9 +1501,10 @@ do
             local term = { op = p.op, kind = kind }
             local from, to = rest:match("^(%d[%d%.]*) +[Tt][Hh][Rr][Uu] *([%d%.]*)$")
             if from then
-                term.from, term.to, term.range = from, to, true
+                term.range = true
+                term.text = trim(kind .. " " .. range(from, to))
             elseif rest:match("^%d[%d%.]*$") then
-                term.from = rest
+                term.number, term.text = rest, kind .. " " .. rest
             else
                 local name = rest:match('^"([^"]+)"$')
                 if not name and kind == "Group" and rest ~= "" and not rest:find('"', 1, true)
@@ -1439,14 +1512,7 @@ do
                     name = rest
                 end
                 if not name then fail("bad_argument", "Cannot read \"" .. p.text .. "\" as a fixture selection." .. HELP) end
-                term.name = name
-            end
-            if term.name then
-                term.text = kind .. ' "' .. term.name .. '"'
-            elseif term.range then
-                term.text = trim(kind .. " " .. term.from .. " Thru " .. term.to)
-            else
-                term.text = kind .. " " .. term.from
+                term.text = kind .. ' "' .. name .. '"'
             end
             terms[#terms + 1] = term
         end
@@ -1454,12 +1520,13 @@ do
         return terms
     end
 
-    -- Fixtures and groups that are named one by one have to exist.
+    -- Fixtures and groups that are named one by one have to exist. Fixture numbers are looked up
+    -- in another way, because asking for a cell that does not exist freezes the console, see Obj.at.
     function Selection.verify(terms)
         for _, t in ipairs(terms) do
-            if not t.range and #Obj.list(t.text) == 0 then
-                fail("not_found", t.text .. " does not exist.")
-            end
+            local there = t.range
+            if not there and t.kind == "Fixture" and t.number then there = Fixture.at(t.number) else there = there or Obj.at(t.text) end
+            if not there then fail("not_found", t.text .. " does not exist.") end
         end
     end
 
@@ -1475,24 +1542,18 @@ do
         return out
     end
 
-    -- Whether all of these patch indices are selected. The cells of a selected fixture count too,
-    -- even when only the fixture is listed.
-    function Selection.holds(ctx, wanted)
-        local now, fids = {}, {}
-        for _, sf in ipairs(Selection.list()) do
-            now[sf] = true
-            local fid = Fixture.info(ctx, sf).fid
-            if fid then fids[fid] = true end
-        end
-        for _, sf in ipairs(wanted) do
-            if not now[sf] and not fids[Fixture.info(ctx, sf).parentFid or false] then return false end
-        end
+    -- Whether all of these patch indices are selected.
+    local function holds(wanted)
+        local now = {}
+        for _, sf in ipairs(Selection.list()) do now[sf] = true end
+        for _, sf in ipairs(wanted) do if not now[sf] then return false end end
         return true
     end
 
-    -- Selects one after the other: the console refuses one list that mixes fixtures and cells.
-    -- The leading + matters. Without it the console adds to the selection only while the
-    -- programmer has no active values, and starts a new selection as soon as it has some.
+    -- Selects one after the other. Within one list the console takes the dots of a cell for all of the
+    -- numbers: "Fixture 1 + 201.3" is cell 3 of both. The leading + matters. Without it the console
+    -- adds to the selection only while the programmer has no active values, and starts a new selection
+    -- as soon as it has some.
     --   look(text, before): called after each of them, with what was selected before it
     function Selection.each(ctx, texts, look)
         Selection.clear(ctx)
@@ -1524,7 +1585,7 @@ do
             texts = { table.concat(texts, " ") }
         end
         Selection.each(ctx, texts, function(text, before)
-            if not Selection.holds(ctx, before) then
+            if not holds(before) then
                 fail("not_applied", "MA3 did not add " .. text .. " to the selection, it replaced what was selected. No values were set for these fixtures. "
                     .. "Use one group for them, or one look or call for each part.")
             elseif #texts > 1 and #Selection.list() == #before then
@@ -1532,6 +1593,27 @@ do
             end
         end)
         return Selection.list()
+    end
+
+    -- Selects exactly these patch indices.
+    function Selection.exactly(ctx, set)
+        local n = countKeys(set)
+        local function done()
+            local now = Selection.list()
+            for _, sf in ipairs(now) do if not set[sf] then return false end end
+            return #now == n
+        end
+        if done() then return end
+        local texts, line = {}, nil
+        for _, sf in ipairs(sortedKeys(set)) do
+            local address = Fixture.info(ctx, sf).address
+            if not address then fail("unreadable", "The console does not tell the address of fixture " .. tostring(Fixture.label(Fixture.info(ctx, sf))) .. ".") end
+            line = line and line .. " + " .. address or address
+            if #line > 2000 then texts[#texts + 1], line = line, nil end
+        end
+        texts[#texts + 1] = line
+        Selection.each(ctx, texts)
+        if not ctx:waitFor(0.5, done) then fail("not_applied", "MA3 said OK, but it did not select these fixtures: " .. table.concat(texts, " + ") .. ".") end
     end
 end
 
@@ -1542,44 +1624,98 @@ end
 
 local Prog = {}
 do
-    -- Every value GetProgPhaser shows, on all channels, whether selected or not.
-    -- It can include values of other users; see Prog.owner.
+    -- "Normal", or "Preview". Both have a programmer of their own.
+    function Prog.environment()
+        local ok, v = pcall(function() return CurrentEnvironment().name end)
+        return ok and v ~= nil and trim(v) or nil
+    end
+
+    -- Adds what the programmer shows for a channel to a table of values, by whichever user; see
+    -- Prog.owner. The users have programmers of their own, but the console keeps only one value for a
+    -- channel: whoever sets it last takes it away from the others for good, also when it was cleared
+    -- again. Returns what the console says about it.
+    function Prog.read(rows, channel)
+        local ok, d = pcall(GetProgPhaser, channel, false)
+        if not ok or type(d) ~= "table" then return nil end
+        Value.read(rows, channel, d)
+        return d
+    end
+
+    -- Every value the programmer shows, on all channels, whether selected or not.
     function Prog.scan(ctx)
         local rows, active, n = {}, 0, Channel.count()
-        for ui = 0, n do -- one more than needed, in case a console counts from 1
-            local ok, d = pcall(GetProgPhaser, ui, false)
-            if ok and type(d) == "table" then
-                local v = Value.read(d)
-                if not Value.empty(v) then
-                    rows[ui] = v
-                    if v.active then active = active + 1 end
-                end
-            end
+        for channel = 0, n do -- one more than needed, in case a console counts from 1
+            Prog.read(rows, channel)
             ctx:work(1)
         end
+        for _, v in pairs(rows) do if v.active then active = active + 1 end end
         return { rows = rows, count = countKeys(rows), active = active, channels = n }
     end
 
-    -- Channels whose value is not exactly the same in the second scan.
+    -- The channels in "now" whose value is not exactly the same in "before", as a table of values.
     function Prog.difference(now, before)
         local out = {}
-        for ui, v in pairs(now.rows) do
-            local b = before.rows[ui]
-            if not b or not Value.identical(v, b) then out[ui] = v end
+        for ui, v in pairs(now) do
+            if not Value.identical(v, before[ui]) then out[ui] = v end
         end
         return out
     end
 
-    -- Whose value is it? The console does not tell, so this only claims what it can show:
-    --   ours     set through this server since the last clear, and unchanged
-    --   not ours still there right after our own ClearAll, and unchanged
-    --   unknown  everything else
-    function Prog.owner(ui, v)
+    -- The users with a profile, as a text.
+    local function usersOf(ctx, profile)
+        if not ctx.usersOf then
+            ctx.usersOf = {}
+            for _, u in ipairs(Profile.users() or {}) do
+                local others = ctx.usersOf[u.profile or ""]
+                ctx.usersOf[u.profile or ""] = (others and others .. ", " or "") .. tostring(u.name)
+            end
+        end
+        return ctx.usersOf[profile] or "the user profile " .. profile
+    end
+
+    -- Whose value is it that the programmer shows? The console only tells whose programmer drives
+    -- the output of a channel. So it does not tell anything about values that have no output: in
+    -- Preview, in Blind, and under a playback with a higher priority. Such a value counts as ours
+    -- when it was set through this server and is still the same.
+    -- Returns "ours", "not ours" with the names of the users, or "unknown".
+    function Prog.owner(ctx, ui, v)
+        local source = Prog.environment() == "Normal" and Channel.source(ui)
+        if source and Obj.class(source) == "Programmer" then
+            local profile = source
+            while profile and Obj.class(profile) ~= "UserProfile" do profile = Obj.parent(profile) end
+            local name = profile and Obj.name(profile)
+            local ok, mine = pcall(function() return CurrentProfile().name end)
+            if name and ok and name == mine then return "ours" end
+            if name then return "not ours", usersOf(ctx, name) end
+        end
         local mine = G.ours and G.ours[ui]
-        if mine and Value.same(mine, v) then return "ours" end
-        local left = G.leftAfterClear and G.leftAfterClear[ui]
-        if left and Value.same(left, v) then return "not ours" end
-        return "unknown"
+        return mine and Value.same(mine, v) and "ours" or "unknown"
+    end
+
+    -- Calls run(names) for the attributes of these channels, each time with exactly the fixtures
+    -- selected that have the channel. Attributes of the same fixtures come together: '"Pan" + "Tilt"'.
+    --   channels: a table with channels as keys
+    function Prog.each(ctx, channels, run)
+        local fixtures, groups = {}, {}
+        for ui in pairs(channels) do
+            local c = Channel.info(ctx, ui)
+            fixtures[c.attribute] = fixtures[c.attribute] or {}
+            fixtures[c.attribute][c.sf] = true
+        end
+        for _, attribute in ipairs(sortedKeys(fixtures)) do
+            local key = table.concat(sortedKeys(fixtures[attribute]), " ")
+            groups[key] = groups[key] or { set = fixtures[attribute], names = {} }
+            table.insert(groups[key].names, '"' .. attribute .. '"')
+        end
+        for _, key in ipairs(sortedKeys(groups)) do
+            Selection.exactly(ctx, groups[key].set)
+            run(table.concat(groups[key].names, " + "))
+        end
+    end
+
+    -- Takes these channels out of the programmer of this user. The selection is another one afterwards.
+    function Prog.takeOff(ctx, channels)
+        Prog.each(ctx, channels, function(names) ctx:cmd("Off Attribute " .. names) end)
     end
 
     -- Only one MCP client at a time can use the live programmer, because select, set and
@@ -1609,7 +1745,7 @@ end
 -- SEQUENCES AND CUES
 -- =============================================================================
 
-local Seq = {}
+local Seq, Cue = {}, {}
 do
     function Seq.pool(ctx)
         -- Kept for the whole request: inside Preview the console works with another data pool.
@@ -1685,7 +1821,7 @@ do
     -- sequence then switches itself off after its last cue and does not go back to the first one.
     local SELF = { time = true, follow = true, sound = true, bpm = true }
     local function switchesOff(seq)
-        local h = seq.h and Obj.children(seq.h)[1]
+        local h = seq.h and Obj.first(seq.h)
         local kind = h and Obj.name(h) == "OffCue" and Obj.text(h, "TrigType")
         if not kind or not SELF[lower(kind)] then return nil end
         return { k = Seq.OFF, type = kind, time = Obj.time(h, "TrigTime") or 0 }
@@ -1695,16 +1831,8 @@ do
     -- Whether the first cue comes after the last one.
     function Seq.wraps(seq) return setting(seq, "WrapAround") ~= false and not switchesOff(seq) end
 
-    -- Whether the first cue releases everything, whichever cue that is. nil when it is unknown.
-    function Seq.releasesFirst(seq)
-        local v = setting(seq, "ReleaseFirstCue")
-        if v ~= nil then return v end
-        local first = Seq.cues(seq)[1]
-        local text = first and Obj.text(first.h, "Release") or ""
-        if text:find("<", 1, true) then return true end -- "<Yes>" means that the sequence says so
-        if lower(text):find("yes", 1, true) then return nil end
-        return false
-    end
+    -- Whether the first cue releases everything, whichever cue that is.
+    function Seq.releasesFirst(seq) return setting(seq, "ReleaseFirstCue") ~= false end
 
     -- The first cue with a higher number than k: { k, h }, or nil.
     function Seq.following(seq, k)
@@ -1737,54 +1865,47 @@ do
         return after or switchesOff(seq) or (Seq.wraps(seq) and first or nil)
     end
 
-    local function active(seq)
-        local ok, v = pcall(function() return seq.h:HasActivePlayback() end)
+    -- Whether a sequence or an executor is running.
+    function Seq.runs(h)
+        local ok, v = pcall(function() return h:IsRunningPlayback() end)
+        if not ok then ok, v = pcall(function() return h:HasActivePlayback() end) end -- the name in older versions
         return ok and v == true
     end
 
-    -- Whether the sequence runs, and the number of its current cue.
+    -- Whether the sequence runs, and the number and name of its current cue.
     function Seq.playing(ctx, seq, quick)
         if not seq.h then return false end
-        -- Right after a Go the console says "no" for a moment, so ask again.
-        if not active(seq) then
+        -- A Go shows up one or two frames later, so ask again.
+        if not Seq.runs(seq.h) then
             if quick then return false end
             ctx:pause(0.1)
-            if not active(seq) then return false end
+            if not Seq.runs(seq.h) then return false end
         end
         local cue = Seq.lastCue(seq.h)
-        return true, cue and math.floor(Obj.no(cue) + 0.5) or nil, cue and Obj.name(cue) or nil
+        return true, cue and math.floor(Obj.no(cue) + 0.5) or nil, cue and Cue.name(cue) or nil
     end
 
-    -- Where the sequence is, as a text to compare. The cue changes at once with a Go, before the
-    -- console says that the sequence is running.
+    -- Where the sequence is, as a text to compare.
     function Seq.position(seq)
         if not seq.h then return "" end
         local cue = Seq.lastCue(seq.h)
-        return tostring(active(seq)) .. " " .. tostring(cue and Obj.no(cue))
+        return tostring(Seq.runs(seq.h)) .. " " .. tostring(cue and Obj.no(cue))
     end
 
-    -- Other sequences that have cues with the same numbers, names and triggers. Perhaps they share
-    -- them with this one.
-    function Seq.lookalikes(ctx, seq)
-        local out, mine, n = {}, Seq.cues(seq), #Obj.children(seq.h)
-        for _, h in ipairs(#mine > 0 and Obj.children(Seq.pool(ctx)) or {}) do
-            local s = { no = Obj.no(h), h = h }
-            if s.no ~= seq.no and #Obj.children(h) == n and Obj.name(h) ~= BACKUP_SEQUENCE_NAME then
-                local theirs = Seq.cues(s)
-                local same = #theirs == #mine
-                for i, c in ipairs(same and mine or {}) do
-                    local d = theirs[i]
-                    same = same and c.k == d.k and Obj.name(c.h) == Obj.name(d.h) and Obj.text(c.h, "TrigType") == Obj.text(d.h, "TrigType")
-                end
-                if same then out[#out + 1] = s end
-            end
+    -- The sequence, and all others with the same cues ("Assign Sequence 1 At Sequence 2"): an edit
+    -- of one changes them all. The console hands out the same cue objects for them.
+    function Seq.sharing(ctx, seq)
+        local out, first = { seq }, seq.h and Obj.first(seq.h)
+        local address = first and Obj.addr(first)
+        for _, h in ipairs(address and Obj.children(Seq.pool(ctx)) or {}) do
+            local theirs = Obj.no(h) ~= seq.no and Obj.first(h)
+            if theirs and Obj.addr(theirs) == address then out[#out + 1] = { no = Obj.no(h), h = h, name = Obj.name(h) } end
             ctx:work(1)
         end
         return out
     end
 end
 
-local Cue = {}
 do
     Cue.TIMES = {
         { "fade_in", "CueInFade" }, { "fade_out", "CueOutFade" },
@@ -1792,8 +1913,9 @@ do
         { "snap_delay", "SnapDelay" },
     }
     -- What says how values track. Release: nothing from earlier cues tracks into this one. Break:
-    -- later changes of earlier cues do not get past it.
-    Cue.FLAGS = { { "release", "Release" }, { "break", "Break" }, { "assert", "Assert" } }
+    -- later changes of earlier cues do not get past it. Allow duplicates: several parts can hold
+    -- the same attribute of a fixture.
+    Cue.FLAGS = { { "release", "Release" }, { "break", "Break" }, { "assert", "Assert" }, { "allow_duplicates", "AllowDuplicates" } }
 
     function Cue.address(seq, k, part)
         local s = "Sequence " .. seq.no .. " Cue " .. cueText(k)
@@ -1831,32 +1953,45 @@ do
         return nil
     end
 
-    -- A property that is only set for some cues: its text, or nil when it is not set. "<Yes>" is not
-    -- set either: that comes from the sequence and goes to another cue when the first one changes.
-    local UNSET = { [""] = true, no = true, none = true, off = true, ["false"] = true, ["0"] = true }
+    -- The name of a cue or a part, nil when it has none. The console then calls it "Cue 2" or
+    -- "Part 0". Somebody can also have typed that, and it shows the difference: Cue 2 'Cue 2'.
+    function Cue.name(h)
+        local name = Obj.name(h)
+        if name == "[]" then return nil end -- for a moment after a name was taken away, see Edit.text
+        if not name or not (name:match("^Cue [%d.]+$") or name:match("^Part %d+$")) then return name end
+        return Obj.shown(h, "Name"):find("'", 1, true) and name or nil
+    end
+
+    -- The name that somebody gave to a cue or part, "" when nobody did. A cue without one goes by the
+    -- presets that are in it, "[Full/Red]", and the console changes that together with its values. It
+    -- takes every name in brackets for such a one.
+    function Cue.given(name) return name and not name:match("^%[.*%]$") and name or "" end
+
+    -- A property that is only set for some cues, as its text, or nil when it is not set. What a cue only
+    -- shows because it is the first one of the sequence (Release) is not set.
     function Cue.flag(h, name)
-        local text = trim(Obj.text(h, name) or "")
-        if UNSET[lower(text)] or text:find("<", 1, true) or text:match("^#[Ff]+$") or tonumber(text) == 0 then return nil end
-        return text
+        local text
+        if name == "Break" then text = Obj.shown(h, name) else text = Obj.text(h, name) end -- "Filter 1 'All'"
+        return text ~= "" and text or nil
     end
 
     -- Name, trigger, and the timing and command of each part, and how the values track.
     function Cue.props(h)
         local t = {
-            name = Obj.name(h),
+            name = Cue.name(h),
             trigger_type = Obj.text(h, "TrigType"),
             trigger_time = Obj.time(h, "TrigTime"),
             parts = Json.array({}),
         }
         for _, pair in ipairs(Cue.FLAGS) do t[pair[1]] = Cue.flag(h, pair[2]) end
         for _, p in ipairs(Cue.parts(h)) do
-            local q = { part = p.no, name = Obj.name(p.h), tracking_distance = Cue.flag(p.h, "TrackingDistance") }
+            local q = { part = p.no, name = Cue.name(p.h), tracking_distance = Cue.flag(p.h, "TrackingDistance") }
             for _, pair in ipairs(Cue.TIMES) do
                 local v = Obj.time(p.h, pair[2])
                 if type(v) == "number" then
                     q[pair[1]] = v
                 elseif v then
-                    -- Text means that it follows another time: an out fade of "None" is the in fade.
+                    -- It follows another time: an out fade of "CueTiming" is the in fade.
                     q.linked = q.linked or {}
                     q.linked[pair[1]] = v
                 end
@@ -1884,10 +2019,7 @@ do
             end
             if ok and type(data) == "table" then
                 for key, d in pairs(data) do
-                    if type(key) == "number" and type(d) == "table" then
-                        local v = Value.read(d)
-                        if not Value.empty(v) then t.rows[tonumber(d.ui_channel_index) or key] = v end
-                    end
+                    if type(key) == "number" and type(d) == "table" then Value.read(t.rows, tonumber(d.ui_channel_index) or key, d) end
                 end
             end
             t.count = countKeys(t.rows)
@@ -1921,8 +2053,16 @@ do
 
     -- Two fingerprints of a cue: one for names, timing, trigger and commands, one for values.
     function Cue.propsPrint(props)
-        local hash = Hash.new()
-        Hash.add(hash, Json.encode(props))
+        local function given(t)
+            local out = {}
+            for key, v in pairs(t) do out[key] = v end
+            out.name = Cue.given(t.name)
+            return out
+        end
+        local all, hash = given(props), Hash.new()
+        all.parts = Json.array({})
+        for i, p in ipairs(props.parts) do all.parts[i] = given(p) end
+        Hash.add(hash, Json.encode(all))
         return Hash.text(hash)
     end
 
@@ -1961,6 +2101,9 @@ do
         end
         return {}
     end
+
+    -- The number of the first part of a cue. That is 0, unless somebody deleted that part.
+    function Cue.first(snap) return snap and snap.parts[1] and snap.parts[1].no or 0 end
 
     -- Stops when the cue is not what the client last read.
     --   snap: the cue now, nil when there is none
@@ -2022,14 +2165,25 @@ end
 -- A cue looks like its own values and those that track into it from earlier cues. A Book is a
 -- sequence written down for that question, with a page for each cue: as it is, or as an edit
 -- would leave it. Comparing two of them tells which cues an edit changes.
---   page: { k, release, breaks, parts = { { no, rows, upto } } }, cues and parts in ascending order
---     release: nothing from earlier cues tracks into this one
---     breaks:  edits of earlier cues do not get past this one, see Book.apply
---     upto:    number of the last cue that the values of the part track into, nil for no limit
+--   page: { k, release, breaks, duplicates, parts = { { no, rows, upto } } }, cues and parts in
+--         ascending order
+--     release:    nothing from earlier cues tracks into this one
+--     breaks:     edits of earlier cues do not get past this one, see Book.apply. As the console
+--                 shows it: "Filter 1 'All'"
+--     duplicates: several parts can hold the same channel. The highest one counts
+--     upto:       number of the last cue that the values of the part track into, nil for no limit
 -- Pages are read when they are needed, and never changed: an edit puts a new page into a new book.
 -- So a page or a value that is in both books is known to be the same.
+--
+-- Some questions have a "way", a table with
+--   plain: tracking distances do not count
+--   round: the sequence went from its last cue to the first one, which did not release
+--   part:  only the parts with this number count
 local Book = {}
 do
+    local PLAIN, ROUND = { plain = true }, { round = true }
+    local RELEASE = { steps = {}, release = true }
+
     -- Stands for something that nobody knows. It looks different from everything but itself.
     function Book.unknown() return { steps = {}, unknown = true } end
 
@@ -2041,41 +2195,44 @@ do
     end
     Book.same = same
 
-    -- Tracking Distance of a part of cue k: a cue number, or "Δ+2.5" for so much more than its own
-    -- number. Up to and with that cue its values track. A text that cannot be read counts as "only
-    -- its own cue"; the second result is that text.
+    -- Tracking Distance of a part of cue k: a cue number, or "Δ +2.5" for so much more than its own
+    -- number. Up to and with that cue its values track, and then the value from before them comes
+    -- back. The second result is a text that cannot be read.
     local function limit(text, k)
         if not text then return nil end
         local before, n = trim(text):match("^(.-)(%d+%.?%d*)$")
-        local far = n and math.floor(tonumber(n) * 1000 + 0.5)
-        if before == "" then return far end
-        if far and before:find("+", 1, true) then return k + far end
-        return k, text
+        if not n then return nil, text end
+        return math.floor(tonumber(n) * 1000 + 0.5) + (before:find("[^+ ]") and k or 0)
     end
 
     -- A page from parts as Cue.values returns them.
-    --   flags: { release, breaks, [part number] = tracking distance }; nil: as it is in the show
+    --   flags: { release, breaks, duplicates, [part number] = tracking distance }
     function Book.page(k, values, flags)
-        local page = { k = k, parts = {}, release = flags and flags.release or false, breaks = flags and flags.breaks or false }
+        local page = { k = k, parts = {}, release = flags.release or false, breaks = flags.breaks, duplicates = flags.duplicates or false }
+        local first -- where the part ends that ends first
         for i, p in ipairs(values) do
             local rows = p.rows
             -- Which channels it has is unknown, so there is one that no other cue has.
             if not p.readable then rows = { [-(k * 1000 + p.no + 1)] = Book.unknown() } end
-            local distance
-            if flags then distance = flags[p.no] else distance = p.h and Cue.flag(p.h, "TrackingDistance") end
-            local upto, strange = limit(distance, k)
+            local upto, strange = limit(flags[p.no], k)
             page.parts[i] = { no = p.no, rows = rows, count = countKeys(rows), upto = upto, strange = strange, readable = p.readable }
+            if upto and upto >= k then first = math.min(upto, first or upto) end
         end
+        -- A number in front of the cue counts for nothing. MA3 lets such a part end with the one that ends first.
+        for _, p in ipairs(page.parts) do if p.upto and p.upto < k then p.upto = first end end
         return page
     end
 
-    -- The parts of a page. book.notes tells what came up: { limits, strange, unreadable }
+    -- The parts of a page. book.notes tells what came up: { strange, unreadable }
     local function partsOf(ctx, book, page)
-        if not page.parts then page.parts = Book.page(page.k, Cue.values(ctx, page.h)).parts end
+        if not page.parts then
+            local values, flags = Cue.values(ctx, page.h), {}
+            for _, p in ipairs(values) do flags[p.no] = Cue.flag(p.h, "TrackingDistance") end
+            page.parts = Book.page(page.k, values, flags).parts
+        end
         if not page.noted then
             page.noted = true
             for _, p in ipairs(page.parts) do
-                if p.upto then book.notes.limits = book.notes.limits or page.k end
                 if p.strange then book.notes.strange = page.k end
                 if not p.readable then book.notes.unreadable = page.k end
             end
@@ -2086,11 +2243,8 @@ do
     function Book.open(ctx, seq)
         local book = { tracks = Seq.tracks(seq), wraps = Seq.wraps(seq), first = Seq.releasesFirst(seq), pages = {}, notes = {} }
         for i, c in ipairs(Seq.cues(seq)) do
-            local release, breaks = Cue.flag(c.h, "Release") ~= nil, Cue.flag(c.h, "Break") ~= nil
-            book.pages[i] = { k = c.k, h = c.h, release = release, breaks = breaks }
-            book.notes.breaks = book.notes.breaks or breaks
-            -- Perhaps this is only how the console shows what the sequence does with its first cue.
-            if i == 1 and release and book.first ~= false then book.borrowed = c.k end
+            book.pages[i] = { k = c.k, h = c.h, release = Cue.flag(c.h, "Release") ~= nil, breaks = Cue.flag(c.h, "Break"),
+                duplicates = Cue.flag(c.h, "AllowDuplicates") ~= nil }
             ctx:work(1)
         end
         return book
@@ -2111,7 +2265,7 @@ do
         return nil
     end
 
-    -- A new book with another page for cue k, or without one.   book.other: see Book.kept
+    -- A new book with another page for cue k, or without one.
     function Book.with(book, k, page)
         local pages = {}
         for _, old in ipairs(book.pages) do
@@ -2119,51 +2273,29 @@ do
             if old.k ~= k then pages[#pages + 1] = old end
         end
         if page then pages[#pages + 1] = page end
-        return { tracks = book.tracks, wraps = book.wraps, first = book.first, borrowed = book.borrowed, other = book.other,
-            notes = book.notes, pages = pages }
-    end
-
-    -- How the console may understand the sequence. The first way is the best guess. The others are
-    -- there when something is not certain, so that an edit can be checked for all of them:
-    --   own:    a "Yes" at the first cue is its own, so it stays when another cue becomes the first
-    --   round:  the sequence went from its last cue to the first one, which did not release
-    --   breaks: a tracking break stops everything. It can have a filter, which cannot be read
-    --   limits: tracking distances count as they were read
-    function Book.ways(book)
-        local out = { { own = true, round = false, breaks = true, limits = true } }
-        local function also(key, value)
-            for i = 1, #out do
-                local way = {}
-                for name, v in pairs(out[i]) do way[name] = v end
-                way[key] = value
-                out[#out + 1] = way
-            end
-        end
-        if book.borrowed then also("own", false) end
-        if book.wraps and book.tracks and book.first ~= true then also("round", true) end
-        if book.notes.breaks then also("breaks", false) end
-        -- The last one, because this turns up while pages are read. The others keep their place then.
-        if book.notes.limits then also("limits", false) end
-        return out
+        return { tracks = book.tracks, wraps = book.wraps, first = book.first, notes = book.notes, pages = pages }
     end
 
     -- Whether nothing from before this page tracks into it.
-    local function stops(book, page, way)
-        return not book.tracks or (page.release and (way.own or page.k ~= book.borrowed))
-    end
+    local function stops(book, page) return not book.tracks or page.release end
 
     local function push(state, ui, entry)
         -- Without a limit nothing below this value can be seen again.
         if not entry.upto or not state[ui] then state[ui] = { entry } else table.insert(state[ui], entry) end
     end
 
-    -- Adds the values of a page to a state: { [channel] = { { v, k, part, upto }, ... } }, the
-    -- newest one last.   channels: only these, nil for all
+    -- Whether a part counts for this way.
+    local function counts(p, way) return not way or not way.part or way.part == p.no end
+
+    -- Adds the values of a page to a state: { [channel] = { { v, k, part, rows, upto }, ... } }, the
+    -- newest one last.   channels: only these, nil for all;  rows: everything in that part
     local function add(ctx, book, page, state, channels, way)
         for _, p in ipairs(partsOf(ctx, book, page)) do
-            local n = 0
-            local function one(ui, v) push(state, ui, { v = v, k = page.k, part = p.no, upto = way.limits and p.upto or nil }) end
-            if channels then
+            local n, upto = 0, not (way and way.plain) and p.upto or nil
+            local function one(ui, v) push(state, ui, { v = v, k = page.k, part = p.no, rows = p.rows, upto = upto }) end
+            if not counts(p, way) then
+                n = 0
+            elseif channels then
                 for ui in pairs(channels) do
                     local v = p.rows[ui]
                     n = n + 1
@@ -2176,18 +2308,28 @@ do
         end
     end
 
-    -- The value that a channel has in cue k: { v, k, part }, or nil.
-    local function visible(list, k)
+    -- The value that a channel has in cue k: { v, k, part }, or nil. A release ends what was there.
+    --   raw:  a release that is still in force counts as a value
+    --   open: nothing was released before, see stateAt. When the distance of all values is over, the one
+    --         that was seen last stays then. What is left from the last round does not come back
+    local function visible(list, k, raw, open)
+        local found
         for i = list and #list or 0, 1, -1 do
             local e = list[i]
-            if e.k == k or not e.upto or e.upto >= k then return e end
+            if e.k == k or not e.upto or e.upto >= k then
+                if not (e.old and i < #list) then found = e end
+                break
+            elseif open and not (found and found.upto >= e.upto) then
+                found = e
+            end
         end
-        return nil
+        return found and (raw or not found.v.release) and found or nil
     end
 
-    -- The state in cue k. Only reads as many cues as it needs.
+    -- The state in cue k, and whether it is open: the first cue does not release, and no other one did
+    -- since. Only reads as many cues as it needs.
     local function stateAt(ctx, book, k, channels, way)
-        local pages, at = book.pages, 0
+        local pages, at, open, openBefore = book.pages, 0, not book.first, true
         while pages[at + 1] and pages[at + 1].k <= k do at = at + 1 end
         local path = {} -- the pages that count, from the newest to the oldest
         local need = nil
@@ -2200,7 +2342,7 @@ do
             if need then
                 for _, p in ipairs(partsOf(ctx, book, pages[i])) do
                     -- With a limit there can be something else behind it.
-                    if not (way.limits and p.upto) then
+                    if counts(p, way) and (way and way.plain or not p.upto) then
                         if countKeys(need) < p.count then
                             for ui in pairs(need) do if p.rows[ui] then need[ui] = nil end end
                         else
@@ -2209,40 +2351,35 @@ do
                     end
                 end
             end
-            return stops(book, pages[i], way) or (need ~= nil and next(need) == nil)
+            local stop = stops(book, pages[i])
+            if stop and old then openBefore = false elseif stop then open = false end
+            return stop or (need ~= nil and next(need) == nil)
         end
-        local ended = false
-        for i = at, 1, -1 do
-            if not (pages[i].k < k and not book.tracks) then ended = take(i, false) end
-            if ended or not book.tracks then ended = true break end
-        end
-        if not ended and way.round then
+        -- Without tracking only the cue itself counts.
+        local ended = not book.tracks and not (pages[at] and pages[at].k == k)
+        for i = at, 1, -1 do ended = ended or take(i, false) end
+        if not ended and way and way.round then
             for i = #pages, at + 1, -1 do if take(i, true) then break end end
         end
-        local state, last = {}, pages[#pages]
+        local state, passed = {}, {}
         for j = #path, 1, -1 do
-            local page = pages[path[j].i]
-            if not path[j].old then
-                add(ctx, book, page, state, channels, way)
-            else
-                -- Of the last round, what still counted in the last cue.
-                local passed = {}
-                add(ctx, book, page, passed, channels, way)
-                for ui, list in pairs(passed) do
-                    for _, e in ipairs(list) do
-                        if not e.upto or e.upto >= last.k then push(state, ui, { v = e.v, k = e.k, part = e.part }) end
-                    end
-                end
-            end
+            if path[j].old then add(ctx, book, pages[path[j].i], passed, channels, way) end
         end
-        return state
+        for ui, list in pairs(passed) do -- of the last round, what still counted in the last cue
+            local e = visible(list, pages[#pages].k, true, openBefore)
+            if e then state[ui] = { { v = e.v, k = e.k, part = e.part, rows = e.rows, old = true } } end
+        end
+        for j = #path, 1, -1 do
+            if not path[j].old then add(ctx, book, pages[path[j].i], state, channels, way) end
+        end
+        return state, open
     end
 
-    -- What cue k looks like: { [channel] = { v, k, part } } with the cue and part that a value comes
-    -- from.   channels: only these, nil for all
-    function Book.look(ctx, book, k, channels, way)
-        local out = {}
-        for ui, list in pairs(stateAt(ctx, book, k, channels, way or Book.ways(book)[1])) do out[ui] = visible(list, k) end
+    -- What cue k looks like: { [channel] = { v, k, part, rows } } with the cue and part that a value comes
+    -- from.   channels: only these, nil for all;  raw: with releases, see visible
+    function Book.look(ctx, book, k, channels, way, raw)
+        local out, state, open = {}, stateAt(ctx, book, k, channels, way)
+        for ui, list in pairs(state) do out[ui] = visible(list, k, raw, open) end
         return out
     end
 
@@ -2250,64 +2387,352 @@ do
         return { no = p.no, rows = rows, count = countKeys(rows), upto = p.upto, strange = p.strange, readable = p.readable ~= false }
     end
 
-    -- The page of cue k after a store to one of its parts.   rows: { [channel] = value }
-    function Book.stored(ctx, book, k, no, mode, rows)
-        local old = Book.find(book, k)
-        local page, there = { k = k, release = old ~= nil and old.release, breaks = old ~= nil and old.breaks, parts = {} }, false
-        for _, p in ipairs(old and partsOf(ctx, book, old) or {}) do
-            local new = {}
-            if p.no ~= no or mode ~= "overwrite" then
-                -- What is stored leaves the other parts.
-                for ui, v in pairs(p.rows) do if not rows[ui] then new[ui] = v end end
-            end
-            if p.no == no then
-                there = true
-                for ui, v in pairs(rows) do new[ui] = v end
-            elseif p.no > no and not there then
-                there = true
-                page.parts[#page.parts + 1] = newPart({ no = no }, rows)
-            end
-            page.parts[#page.parts + 1] = newPart(p, new)
-            ctx:work(p.count // 4)
-        end
-        if not there then page.parts[#page.parts + 1] = newPart({ no = no }, rows) end
-        return page
+    -- A page like another one, with other parts.
+    local function newPage(k, old, parts)
+        old = old or {}
+        return { k = k, release = old.release or false, breaks = old.breaks, duplicates = old.duplicates or false, parts = parts }
     end
 
-    -- How the console sees the cues when it stores something: nothing was played yet.
-    local function asStored(way)
-        local out = {}
-        for name, v in pairs(way) do out[name] = v end
-        out.round = false
+    -- The values of the first part of cue k, where the console puts what it writes by itself:
+    -- { [channel] = value }
+    function Book.rows(ctx, book, k)
+        local page = Book.find(book, k)
+        local p = page and partsOf(ctx, book, page)[1]
+        return p and p.rows or {}
+    end
+
+    -- The rows of another part of a cue after a store. Unless duplicates are allowed, the console takes out
+    -- what the part that was stored to has as well, stored now or before. The other half of a channel goes
+    -- along with one that is linked to a preset. The trap: when some channels leave the part completely,
+    -- single halves of others stay in it this time, and when it is a higher part they win on stage.
+    --   mine: what is in the part that was stored to now
+    local function besides(theirs, mine)
+        local gone, whole, out = {}, false, {}
+        for ui in pairs(theirs) do
+            local half = Value.otherHalf(ui)
+            if mine[ui] or (mine[half] and theirs[half] and theirs[half].link) then gone[ui] = true end
+        end
+        for ui in pairs(gone) do
+            local half = Value.otherHalf(ui)
+            whole = whole or not theirs[half] or gone[half] ~= nil
+        end
+        for ui, v in pairs(theirs) do
+            local half = Value.otherHalf(ui)
+            if not gone[ui] or (whole and theirs[half] and not gone[half]) then out[ui] = v end
+        end
         return out
     end
 
-    -- The page behind a store with Cue Only: the console writes into it what these channels
-    -- looked like there. For a channel without a value nobody knows what it writes: a default
-    -- value, or nothing. Neither when the store goes to another sequence with the same cues, where
-    -- they track in another way (book.other).
-    --   book: the sequence before the store;  page: this cue as it is by then
-    -- Returns the page, and whether something of it is a guess.
-    function Book.kept(ctx, book, page, rows, way)
-        local old = Book.look(ctx, book, page.k, rows, asStored(way))
-        local new = { k = page.k, release = page.release, breaks = page.breaks, parts = {} }
-        local missing, unknown, any = {}, Book.unknown(), false
-        for ui in pairs(rows) do missing[ui] = old[ui] and not book.other and old[ui].v or unknown end
-        if book.other then book.notes.guessed = true end
-        for _, p in ipairs(partsOf(ctx, book, page)) do
-            for ui in pairs(p.rows) do missing[ui] = nil end
+    -- A new book in which these channels are not in that part any more.   channels: a set
+    function Book.removed(ctx, book, k, channels)
+        local old, parts, mine = Book.find(book, k), {}, {}
+        for i, p in ipairs(old and partsOf(ctx, book, old) or {}) do
+            if i == 1 then for ui, v in pairs(p.rows) do if not channels[ui] then mine[ui] = v end end end
+            parts[i] = newPart(p, i == 1 and mine or old.duplicates and p.rows or besides(p.rows, mine))
+            ctx:work(p.count // 4)
         end
-        local guess = false
-        for i, p in ipairs(partsOf(ctx, book, page)) do
-            local all = p.rows
-            if i == 1 and next(missing) ~= nil then
-                all, any = {}, true
-                for ui, v in pairs(p.rows) do all[ui] = v end
-                for ui, v in pairs(missing) do all[ui], guess = v, guess or v == unknown end
+        if not old then return book end
+        local page = newPage(k, old, parts)
+        page.edited = parts[1] and parts[1].no
+        return Book.with(book, k, page)
+    end
+
+    -- The page of cue k after a store to one of its parts.   rows: { [channel] = value }
+    --   page.edited: number of the part that an edit is about, nil for the cue as a whole
+    --   page.taken:  what the store takes out of that part without a word, see noticed
+    function Book.stored(ctx, book, k, no, mode, rows)
+        local old, parts, taken, mine, at = Book.find(book, k), {}, {}, {}, nil
+        local now = old and partsOf(ctx, book, old) or {}
+        for i, p in ipairs(now) do
+            if p.no == no then
+                at = i
+                local gone = mode == "overwrite" and p.rows or Channel.displaced(ctx, p.rows, rows)
+                for ui, v in pairs(p.rows) do if not gone[ui] then mine[ui] = v elseif not rows[ui] then taken[ui] = true end end
             end
-            new.parts[i] = newPart(p, all)
         end
-        return any and new or page, guess
+        for ui, v in pairs(rows) do mine[ui] = v end
+        for i, p in ipairs(now) do
+            if i == at then
+                parts[#parts + 1] = newPart(p, mine)
+            else
+                if not at and p.no > no then
+                    at = 0
+                    parts[#parts + 1] = newPart({ no = no }, mine)
+                end
+                parts[#parts + 1] = old.duplicates and p or newPart(p, besides(p.rows, mine))
+            end
+            ctx:work(p.count // 4)
+        end
+        if not at then parts[#parts + 1] = newPart({ no = no }, mine) end
+        local page = newPage(k, old, parts)
+        page.edited, page.taken = no, taken
+        return page
+    end
+
+    -- The console takes care that some cues behind an edited one go on looking as they did: with Cue Only
+    -- the next cue, and always those with a tracking break. It writes values into them, see keep. The
+    -- rules are measured, with both halves of a channel (see Value) and two parts in all combinations.
+    -- They are no good when the halves of a channel are in different parts: then it sees only one of them.
+
+    -- Whether two values are the same for the console: the same number from another preset is not. Both can be nil.
+    local function equal(a, b)
+        if a == b then return true end
+        return a ~= nil and b ~= nil and not a.unknown and not b.unknown and Value.stored(a, b)
+    end
+
+    -- The channels that the console thinks of then, as a set: both halves of each one that is another one in
+    -- the edited part now, as far as the part has them now or had them before. What a store takes out of the
+    -- part without a word (page.taken) does not count.
+    function Book.noticed(ctx, before, after, k)
+        local own, changed, out = {}, {}, {}
+        local page = Book.find(after, k)
+        local taken, way = page and page.taken or {}, { part = page and page.edited }
+        for i, book in ipairs({ before, after }) do
+            own[i] = {}
+            local there = Book.find(book, k)
+            for _, p in ipairs(there and partsOf(ctx, book, there) or {}) do
+                if counts(p, way) then for ui, v in pairs(p.rows) do own[i][ui] = v end end -- the highest part counts
+                ctx:work(p.count // 4)
+            end
+        end
+        for ui, v in pairs(own[1]) do if not equal(v, own[2][ui]) then changed[math.floor(ui)] = true end end
+        for ui in pairs(own[2]) do if not own[1][ui] then changed[math.floor(ui)] = true end end
+        for _, rows in ipairs(own) do
+            for ui in pairs(rows) do if changed[math.floor(ui)] and (own[2][ui] or not taken[ui]) then out[ui] = true end end
+        end
+        return out
+    end
+
+    -- Both halves of these channels, as a set.
+    local function bothHalves(channels)
+        local out = {}
+        for ui in pairs(channels) do
+            local c = math.floor(ui)
+            out[c], out[c + Value.RELATIVE] = true, true
+        end
+        return out
+    end
+
+    -- What the console takes for the old look of a channel: { [channel] = value } for both of its halves. When
+    -- they come from different parts it only sees one of the two: the part that has the absolute value, or, for
+    -- a cue that has the other half already, the relative value.
+    --   old: the look, see Book.look;  c: the channel;  beside: whether it is for such a cue
+    local function seen(old, c, beside)
+        local r = c + Value.RELATIVE
+        local a, b = old[c], old[r]
+        if a and b and a.part ~= b.part then
+            return { [c] = not beside and a.v or nil, [r] = beside and b.v or not beside and a.rows[r] or nil }
+        end
+        return { [c] = a and a.v, [r] = b and b.v }
+    end
+
+    -- Those of the channels for which something else tracks into a cue now. The console compares what it took for
+    -- the old look with what the edited part alone makes of it.
+    local function differing(channels, old, new)
+        local out = {}
+        for ui in pairs(channels) do
+            local c = math.floor(ui)
+            local r, was = c + Value.RELATIVE, seen(old, c, false)
+            if not equal(was[c], new[c] and new[c].v) or not equal(was[r], new[r] and new[r].v) then out[ui] = true end
+        end
+        return out
+    end
+
+    -- The book with what the console writes into a page because of an edit, always into the first part:
+    --   * when neither half of a channel is there already: everything that tracked in before, and a release
+    --     for what is new
+    --   * when one half is there: the other one, if the edited part has or had that; a release when it is
+    --     new. But nothing when nothing at all tracked in before
+    --   channels: see differing;  old: see seen
+    --   tracked:  what tracked into the page before the edit, with releases, see Book.look
+    --   has:      what is there already: in this page, and in the cues that are in between, as a set
+    --   protects: function(channel) that tells whether the page protects it
+    local function keep(ctx, book, page, channels, old, tracked, has, protects)
+        local parts, rows, more = partsOf(ctx, book, page), {}, false
+        local own = parts[1] and parts[1].rows or {}
+        for c in pairs(bothHalves(channels)) do
+            local r = c + Value.RELATIVE
+            if c % 1 == 0 and not (has[c] and has[r]) and protects(c) then
+                local none, nothing = not (has[c] or has[r]), not (tracked[c] or tracked[r])
+                local was = seen(old, c, own[c] ~= nil or own[r] ~= nil)
+                for _, ui in ipairs({ c, r }) do
+                    if not has[ui] and ((none and was[ui]) or (channels[ui] and (none or not nothing))) then
+                        rows[ui], more = was[ui] or RELEASE, true
+                    end
+                end
+            end
+        end
+        if not more then return book end
+        for ui, v in pairs(own) do rows[ui] = v end
+        local list = { newPart(parts[1] or { no = 0 }, rows) }
+        for i = 2, #parts do list[i] = parts[i] end
+        return Book.with(book, page.k, newPage(page.k, page, list))
+    end
+
+    -- Adds what a page has itself to a set.   first: { [channel] = number of the first page that had one half }
+    local function addOwn(ctx, book, page, channels, set, first, way)
+        for _, p in ipairs(partsOf(ctx, book, page)) do
+            for ui in pairs(channels) do
+                if p.rows[ui] and counts(p, way) then
+                    set[ui] = true
+                    local c = math.floor(ui)
+                    if first then first[c] = first[c] or page.k end
+                end
+            end
+            ctx:work(p.count // 4)
+        end
+    end
+
+    local function complete(channels, has)
+        for ui in pairs(channels) do if not has[ui] then return false end end
+        return true
+    end
+
+    -- How far the console looks for an edit of cue k: up to the last cue with a tracking break, or up to a
+    -- Release cue in front of that. nil when no cue behind it has a tracking break.
+    local function reach(book, k)
+        local last, stop
+        for _, page in ipairs(book.tracks and book.pages or {}) do
+            if page.k > k then
+                if page.breaks then last = stop or page.k end
+                if page.release then stop = stop or page.k end
+            end
+        end
+        return last
+    end
+
+    -- The book after an edit of cue k with Cue Only: with what the console writes into the cue behind it.
+    function Book.cueOnly(ctx, before, after, k)
+        local page, edited = Book.after(after, k), Book.find(after, k)
+        if not page or stops(after, page) then return after end
+        local channels, has = Book.noticed(ctx, before, after, k), {}
+        if next(channels) == nil then return after end
+        local both, empty = bothHalves(channels), newPage(page.k, page, {})
+        -- What tracks in, without what it has itself.
+        local tracked = Book.look(ctx, Book.with(before, page.k, empty), page.k, both, nil, true)
+        channels = differing(channels, tracked, Book.look(ctx, Book.with(after, page.k, empty), page.k, both, { part = edited and edited.edited }, true))
+        addOwn(ctx, after, page, both, has)
+        return keep(ctx, after, page, channels, Book.look(ctx, before, page.k, both, nil, true), tracked, has, function() return true end)
+    end
+
+    -- What a tracking break protects: { attributes, fixtures }, both as sets and nil for all of them.
+    -- nil when that depends on rules that the console works out itself.
+    --   text: "Filter 1 'All'" or "World 2 'Stage'", see Cue.flag
+    local function protects(ctx, text)
+        local kind, no = tostring(text):match("^(%a+) (%d+)")
+        local pools, h = Obj.parent(Seq.pool(ctx)), nil
+        for _, o in ipairs(pools and Obj.children(Obj.field(pools, kind == "World" and "Worlds" or "Filters")) or {}) do
+            if Obj.no(o) == tonumber(no) then h = o break end
+        end
+        if not h or lower(Obj.text(h, "HasDynamicFilterRules") or "") == "yes" then return nil end
+        local out, attributes, fixtures = {}, Obj.get(h, "Attributes"), Obj.get(h, "SelectionData")
+        if type(attributes) == "table" and next(attributes) ~= nil then
+            out.attributes = {}
+            for _, a in ipairs(attributes) do if a.name then out.attributes[lower(a.name)] = true end end
+        end
+        if type(fixtures) == "table" and next(fixtures) ~= nil then
+            local set = {}
+            for _, f in ipairs(fixtures) do if tonumber(f.sf_index) then set[tonumber(f.sf_index)] = true end end
+            out.fixtures = Fixture.family(ctx, set)
+        end
+        return out
+    end
+
+    -- Whether the tracking break of a page protects this channel. When nobody can tell it does not
+    -- count, because then the edit goes further.
+    local function covered(ctx, book, page, ui)
+        ctx.breaks = ctx.breaks or {}
+        local what = ctx.breaks[page.breaks]
+        if what == nil then
+            what = protects(ctx, page.breaks) or false
+            ctx.breaks[page.breaks] = what
+        end
+        if not what then
+            book.notes.unclear = page.k
+            return false
+        end
+        if ui < 0 then return true end
+        local c = Channel.info(ctx, ui)
+        return (not what.attributes or what.attributes[lower(c.attribute)] or false) and (not what.fixtures or what.fixtures[c.sf] or false)
+    end
+
+    -- The book after one step of an edit, see Stage, with what the console writes into the cues behind it
+    -- when there is a tracking break. It does not think of tracking distances then.
+    --   * into each cue with a tracking break, as far as that covers the channel
+    --   * otherwise into the first cue that has one half of a channel, when no cue has the other one: the
+    --     other half, if the edited part has it. A Release cue can get that too, although nothing tracks in
+    -- After copying a part (step.silent) it writes nothing.
+    function Book.apply(ctx, book, step)
+        if not step.edit then return book end
+        local after = step.edit(book)
+        local last = not step.silent and reach(after, step.k)
+        local channels = last and Book.noticed(ctx, book, after, step.k) or {}
+        if next(channels) == nil then return after end
+        local both, has, first, mine = bothHalves(channels), {}, {}, {}
+        local pages, edited = after.pages, Book.find(after, step.k)
+        local way = { plain = true, part = edited and edited.edited }
+        local old = Book.look(ctx, book, step.k, both, PLAIN, true)
+        channels = differing(channels, old, Book.look(ctx, after, step.k, both, way, true))
+        if edited then addOwn(ctx, after, edited, channels, mine, nil, way) end
+        local function write(page, what, protects)
+            local now = keep(ctx, after, page, what, old, old, has, protects)
+            if now ~= after then Book.find(now, page.k).written = true end
+            after = now
+        end
+        for _, page in ipairs(pages) do
+            if page.k > step.k and page.k <= last then
+                addOwn(ctx, after, page, both, has, first)
+                if page.breaks and not page.release then
+                    write(page, channels, function(c) return covered(ctx, book, page, c) end)
+                    addOwn(ctx, after, Book.find(after, page.k), both, has)
+                end
+                if complete(channels, has) then return after end
+            end
+        end
+        local more = {}
+        for ui in pairs(mine) do
+            local n = not has[ui] and first[math.floor(ui)]
+            if n then
+                more[n] = more[n] or {}
+                more[n][ui] = true
+            end
+        end
+        for n, what in pairs(more) do write(Book.find(after, n), what, function() return true end) end
+        return after
+    end
+
+    -- Numbers of the cues into which the console can write something because of a tracking break when cue k
+    -- changes, see Book.apply.   channels: see Book.noticed
+    function Book.breaksBehind(ctx, book, k, channels)
+        local out, has, first, last = {}, {}, {}, reach(book, k)
+        local both, wanted = bothHalves(channels), {}
+        for _, page in ipairs(last and book.pages or {}) do
+            if page.k > k and page.k <= last then
+                addOwn(ctx, book, page, both, has, first)
+                if complete(channels, has) then break end
+                if page.breaks and not page.release then wanted[page.k] = true end
+            end
+        end
+        for ui in pairs(channels) do
+            local n = not has[ui] and first[math.floor(ui)]
+            if n then wanted[n] = true end
+        end
+        for _, page in ipairs(book.pages) do if wanted[page.k] then out[#out + 1] = page.k end end
+        return out
+    end
+
+    -- Whether a value that is in cue k now and was not before can come from the console: that only writes
+    -- releases, and values that this channel had in this cue or an earlier one.
+    function Book.had(ctx, before, k, ui, v)
+        if v.release then return true end
+        ctx:work(1)
+        for i = #before.pages, 1, -1 do
+            local page = before.pages[i]
+            for _, p in ipairs(page.k <= k and partsOf(ctx, before, page) or {}) do
+                if same(p.rows[ui], v) then return true end
+            end
+        end
+        return false
     end
 
     -- The pages of two books side by side: { { k, before, after }, ... }
@@ -2352,7 +2777,7 @@ do
         end
         -- With another last cue, other tracking distances reach the first one.
         local a, b = before.pages[#before.pages], after.pages[#after.pages]
-        local round = before.wraps and before.tracks and before.first ~= true and (a and a.k) ~= (b and b.k)
+        local round = before.wraps and before.tracks and not before.first and (a and a.k) ~= (b and b.k)
         if everything or round then
             for _, e in ipairs(pairsOf(before, after)) do
                 for _, p in ipairs(partsOf(ctx, before, e.before or e.after)) do
@@ -2377,69 +2802,42 @@ do
         return out, n
     end
 
-    -- The book after one step of an edit, see Stage. Cues behind it with a tracking break look as
-    -- before: the console writes the old values into them, as with Cue Only.
-    function Book.apply(ctx, book, step, way)
-        if not step.edit then return book end
-        local after = step.edit(book, way)
-        if not way.breaks or not book.notes.breaks then return after end
-        local channels, straight = Book.changed(ctx, book, after), asStored(way)
-        for _, page in ipairs(after.pages) do
-            if page.breaks and page.k > step.k then
-                local rows, n = channels, 1
-                -- What gets there is only known when this is the sequence that is edited.
-                if not book.other then rows, n = Book.differences(ctx, book, after, page.k, channels, straight) end
-                if n > 0 then
-                    local new, guess = Book.kept(ctx, book, page, rows, way)
-                    after, book.notes.guessed = Book.with(after, page.k, new), book.notes.guessed or guess
-                end
-            end
-        end
-        return after
-    end
-
-    -- Numbers of the cues with a tracking break that a change of these channels in cue k can reach.
-    function Book.breaksBehind(ctx, book, k, channels)
-        local out, open = {}, {}
-        for ui in pairs(channels) do open[ui] = true end
-        for _, page in ipairs(book.notes.breaks and book.tracks and book.pages or {}) do
-            if page.k > k then
-                if page.release and page.k ~= book.borrowed then break end
-                for _, p in ipairs(partsOf(ctx, book, page)) do
-                    for ui in pairs(not p.upto and open or {}) do if p.rows[ui] then open[ui] = nil end end
-                    ctx:work(p.count // 4 + 1)
-                end
-                if next(open) == nil then break end
-                if page.breaks then out[#out + 1] = page.k end
-            end
-        end
-        return out
+    -- How many values of cue k look different in the second book, and whether that takes until the
+    -- sequence has gone round once.
+    function Book.effect(ctx, before, after, k)
+        local channels = Book.changed(ctx, before, after)
+        local _, n = Book.differences(ctx, before, after, k, channels)
+        if n > 0 or not (before.wraps and before.tracks and not before.first) then return n, false end
+        _, n = Book.differences(ctx, before, after, k, channels, ROUND)
+        return n, n > 0
     end
 
     -- The cues behind cue k that look different afterwards, for an answer. nil when there are none.
+    -- Also returns the channels that are different somewhere, as a set.
     --   except: channels that do not count
     function Book.later(ctx, before, after, k, except)
         local changed, last = Book.changed(ctx, before, after)
         for ui in pairs(except or {}) do changed[ui] = nil end
-        if next(changed) == nil then return nil end
-        local way, out = Book.ways(before)[1], Json.array({})
-        local a, b = stateAt(ctx, before, k, changed, way), stateAt(ctx, after, k, changed, way)
+        if next(changed) == nil then return nil, {} end
+        local out, where = Json.array({}), {}
+        local a, openA = stateAt(ctx, before, k, changed)
+        local b, openB = stateAt(ctx, after, k, changed)
         for _, e in ipairs(pairsOf(before, after)) do
             if e.k > k then
                 if e.before then
-                    if stops(before, e.before, way) then a = {} end
-                    add(ctx, before, e.before, a, changed, way)
+                    if stops(before, e.before) then a, openA = {}, false end
+                    add(ctx, before, e.before, a, changed)
                 end
                 if e.after then
-                    if stops(after, e.after, way) then b = {} end
-                    add(ctx, after, e.after, b, changed, way)
+                    if stops(after, e.after) then b, openB = {}, false end
+                    add(ctx, after, e.after, b, changed)
                 end
                 local different = false
                 for ui in pairs(changed) do
-                    local x, y = visible(a[ui], e.k), visible(b[ui], e.k)
+                    local x, y = visible(a[ui], e.k, false, openA), visible(b[ui], e.k, false, openB)
                     if not same(x and x.v, y and y.v) then
-                        different = true
-                    elseif e.k >= last and (not x or not x.upto) and (not y or not y.upto) and #(a[ui] or {}) < 2 and #(b[ui] or {}) < 2 then
+                        different, where[ui] = true, true
+                    elseif e.k >= last and #(a[ui] or {}) < 2 and #(b[ui] or {}) < 2 and not (a[ui] and a[ui][1].upto) and not (b[ui] and b[ui][1].upto) then
                         changed[ui] = nil -- from here on it is the same in both
                     end
                 end
@@ -2447,7 +2845,7 @@ do
                 if next(changed) == nil then break end
             end
         end
-        return #out > 0 and out or nil
+        return #out > 0 and out or nil, where
     end
 end
 
@@ -2463,83 +2861,24 @@ end
 --            running one
 --   trigger: { type, time } that the cue has afterwards, false when it is deleted, nil when the
 --            trigger stays as it is
---   edit:    function(book, way) that returns the book afterwards, see Book. nil when the values are
+--   edit:    function(book) that returns the book afterwards, see Book. nil when the values are
 --            not known yet, or when they stay as they are
---   perhaps: nobody knows whether the console does this step
+--   silent:  the console writes nothing into other cues because of it, see Book.apply
 local Stage = {}
 do
     -- Units of work that one frame can take without anybody noticing, see Ctx:work.
     local ONE_LOOK = 3 * FRAME_UNITS
-    local MANY = 5000
 
-    -- Whether two sequences share their cues ("Assign Sequence 1 At Sequence 2"): then an edit of
-    -- one changes the other as well. The console has no property for that, so this compares the
-    -- values of two that look alike.
-    local function sharesCues(ctx, a, b)
-        local mine, theirs, n = Seq.cues(a), Seq.cues(b), 0
-        for i, c in ipairs(mine) do
-            -- Both at the same moment, or an edit in between would look like a difference.
-            local parts = theirs[i] and ctx:atOnce(function()
-                local own = Cue.values(ctx, c.h)
-                return Cue.sameValues(own, Cue.values(ctx, theirs[i].h)) and own
-            end)
-            if not parts then return false end
-            n = n + Cue.count(parts)
-            if n > MANY then break end
-            ctx:work(1)
-        end
-        return true
+    -- The sequence and all others with the same cues. They are looked up once per request.
+    local function sharing(ctx, seq)
+        if not seq.h then return { seq } end
+        ctx.sharing = ctx.sharing or {}
+        ctx.sharing[seq.no] = ctx.sharing[seq.no] or Seq.sharing(ctx, seq)
+        return ctx.sharing[seq.no]
     end
 
-    -- Sequences that perhaps share their cues with this one. They are looked up once per request:
-    -- later on an edit can be half done.
-    local function lookalikes(ctx, seq)
-        if not seq.h then return {} end
-        ctx.lookalikes = ctx.lookalikes or {}
-        ctx.lookalikes[seq.no] = ctx.lookalikes[seq.no] or Seq.lookalikes(ctx, seq)
-        return ctx.lookalikes[seq.no]
-    end
-
-    -- The sequence, and those that run now and share their cues with it.
-    local function sequences(ctx, seq)
-        local out = { seq }
-        ctx.shares = ctx.shares or {}
-        for _, other in ipairs(lookalikes(ctx, seq)) do
-            if Seq.playing(ctx, other, true) then
-                local key = seq.no .. " " .. other.no
-                if ctx.shares[key] == nil then ctx.shares[key] = sharesCues(ctx, seq, other) end
-                if ctx.shares[key] then out[#out + 1] = other end
-            end
-        end
-        return out
-    end
-
-    -- How many values of cue "at" these steps change on their way: at most, and for certain. The third
-    -- result is true when they only do that after the sequence went round once.
-    --   edited: the sequence that is edited, when it is another one with the same cues
-    --   done:   the steps that are made before them, in a dry run of several cues
-    local function reach(ctx, seq, edited, at, steps, done)
-        local start = Book.open(ctx, seq)
-        start.other = edited ~= nil and (Seq.tracks(edited) ~= start.tracks or Seq.releasesFirst(edited) ~= start.first)
-        local most, sure, straight = 0, math.huge, false
-        local i, way = 1, Book.ways(start)[1]
-        while way do
-            local before = start
-            for _, step in ipairs(done or {}) do before = Book.apply(ctx, before, step, way) end
-            local book, here, certain = before, 0, 0
-            for _, step in ipairs(steps) do
-                if step.edit then
-                    book = Book.apply(ctx, book, step, way)
-                    local _, n = Book.differences(ctx, before, book, at, (Book.changed(ctx, before, book)), way)
-                    here = math.max(here, n)
-                    if not step.perhaps then certain = math.max(certain, n) end
-                end
-            end
-            most, sure, straight = math.max(most, here), math.min(sure, certain), straight or (here > 0 and not way.round)
-            i = i + 1
-            way = Book.ways(start)[i]
-        end
-        return most, start.notes.guessed and 0 or sure, not straight
+    local function nameOf(seq, s)
+        return "Sequence " .. s.no .. (s.no ~= seq.no and ", which has the same cues as sequence " .. seq.no .. "," or "")
     end
 
     local function nextCue(c)
@@ -2568,14 +2907,14 @@ do
 
     -- What these steps would do to the stage right now, as a sentence, or nil.
     --   more.planned: triggers of other cues that will exist by then, see Seq.goesOn
-    --   more.done:    steps that will be done by then, see reach
+    --   more.done:    steps that will be done by then, in a dry run of several cues
     --   more.quick:   do not wait in case the sequence was started this very moment
     function Stage.effect(ctx, seq, steps, more)
         more = more or {}
-        for i, s in ipairs(sequences(ctx, seq)) do
+        for i, s in ipairs(sharing(ctx, seq)) do
             local playing, current = Seq.playing(ctx, s, more.quick or i > 1)
             if playing then
-                local head = "Sequence " .. s.no .. (i > 1 and ", which has the same cues as sequence " .. seq.no .. "," or "") .. " is running"
+                local head = nameOf(seq, s) .. " is running"
                 if not current then return head .. ", and its current cue cannot be read" end
                 head = head .. " in cue " .. cueText(current)
                 for _, step in ipairs(steps) do
@@ -2583,11 +2922,18 @@ do
                         return head .. (step.trigger == false and ", which is the cue you want to delete" or ", which is the cue you are changing")
                     end
                 end
-                local most, sure, round = reach(ctx, s, i > 1 and seq or nil, current, steps, more.done)
-                if most > 0 then
-                    local n = sure > 0 and sure or most
-                    return head .. ", where this " .. (sure > 0 and "would" or "could") .. " change " .. n .. (n == 1 and " value" or " values")
-                        .. (n < most and " (perhaps " .. most .. ")" or "") .. " by tracking" .. (round and " when the sequence has gone round once" or "")
+                local before = Book.open(ctx, s)
+                for _, step in ipairs(more.done or {}) do before = Book.apply(ctx, before, step) end
+                local after = before
+                for _, step in ipairs(steps) do
+                    if step.edit then
+                        after = Book.apply(ctx, after, step)
+                        local n, round = Book.effect(ctx, before, after, current)
+                        if n > 0 then
+                            return head .. ", where this " .. (after.notes.unclear and "could" or "would") .. " change " .. n .. (n == 1 and " value" or " values")
+                                .. " by tracking" .. (round and " when the sequence has gone round once" or "")
+                        end
+                    end
                 end
                 local planned = {}
                 for k, trigger in pairs(more.planned or {}) do planned[k] = trigger end
@@ -2610,10 +2956,20 @@ do
         end
     end
 
-    -- Where everything is that such a sentence depends on, as a text to compare.
+    -- In which cue each of the sequences is: { { seq, k }, ... }, k is false when it does not run.
+    local function places(ctx, seq)
+        local out = {}
+        for i, s in ipairs(sharing(ctx, seq)) do
+            local playing, k = Seq.playing(ctx, s, true)
+            out[i] = { seq = s, k = playing and (k or 0) }
+        end
+        return out
+    end
+
+    -- Everything that the sentence of Stage.effect depends on, as a text to compare.
     local function position(ctx, seq)
-        local out = { Seq.position(seq) }
-        for _, s in ipairs(lookalikes(ctx, seq)) do out[#out + 1] = s.no .. " " .. Seq.position(s) end
+        local out = {}
+        for i, place in ipairs(places(ctx, seq)) do out[i] = tostring(place.k) .. " " .. Seq.position(place.seq) end
         for _, c in ipairs(Seq.cues(seq)) do out[#out + 1] = tostring(c.k) end
         return table.concat(out, ",")
     end
@@ -2625,7 +2981,9 @@ do
     --            cue behind the first of them, or false for none, when that matters
     --   effect:  function(quick) that returns a sentence when this would change the stage now, see
     --            Stage.effect
-    function Stage.ready(ctx, seq, watched, effect, allowLive)
+    --   last:    function that stops when something else is not as it should be, or nil
+    -- Returns where the sequence is, for Stage.moved.
+    function Stage.ready(ctx, seq, watched, effect, allowLive, last)
         for _ = 1, 5 do
             local at, before = position(ctx, seq), ctx.total
             if effect and not allowLive then Stage.stopIfLive(effect()) end
@@ -2645,16 +3003,45 @@ do
                             .. " just now, while I was preparing this. Cue " .. cueText(watched[1].k) .. " was not touched.", { retry_safe = true })
                     end
                 end
-                if not effect or allowLive then return true end
+                if last then last() end
+                if not effect or allowLive then return places(ctx, seq) end
                 if position(ctx, seq) ~= at then return false end
                 -- Another cue can have changed since, and with it what tracks where.
                 if short then Stage.stopIfLive(effect(true)) end
-                return true
+                return places(ctx, seq)
             end)
-            if still then return end
+            if still then return still end
         end
         fail("changed", "Sequence " .. seq.no .. " went on every time I looked whether this would change the stage, so nothing was changed. "
             .. "Try again when it stays in a cue.", { retry_safe = true })
+    end
+
+    -- Tells when a sequence went into a cue that this edit changed, in the moment of the edit. A
+    -- start shows up a frame or two later, so nobody can see it before the edit. Nothing jumps then: the
+    -- cue comes up as the edit left it.
+    --   was:           from Stage.ready
+    --   before, after: the sequence, see Book. nil when the edit changes no values
+    --   touched:       number of a cue that was edited itself, or nil
+    --   trigger:       number of a cue that got another trigger, or nil
+    function Stage.moved(ctx, seq, was, before, after, touched, trigger)
+        for _ = 1, 3 do ctx:pause() end
+        for i, place in ipairs(places(ctx, seq)) do
+            local old = was[i]
+            if place.k and old and old.k ~= place.k then
+                local head = nameOf(seq, place.seq)
+                local new = trigger and Seq.goesOn(place.seq, place.k)
+                if place.k == 0 then
+                    ctx:warn(head .. " started or went on in the same moment, and I cannot read in which cue it is. Look at the stage.")
+                elseif place.k == touched or (before and Book.effect(ctx, before, after, place.k) > 0) then
+                    ctx:warn(head .. " went to cue " .. cueText(place.k) .. " in the same moment. What this edit changed is on stage there now. "
+                        .. "The cue came up like this, so nothing jumped, but tell the operator.")
+                end
+                if new and new.k == trigger and lower(new.type) ~= "go" then
+                    ctx:warn(head .. " went to cue " .. cueText(place.k) .. " in the same moment. " .. "Cue " .. cueText(trigger)
+                        .. " is next, and with the new trigger (" .. new.type .. ") it starts by itself. Tell the operator.")
+                end
+            end
+        end
     end
 end
 
@@ -2691,9 +3078,32 @@ do
         while #G.changes > KEEP_CHANGES do table.remove(G.changes, 1) end
     end
 
+    -- Notes the cues that the next command can make MA3 write into, see noteWritten, with what is in them
+    -- now. When the plugin is ended in the middle, that shows whether something happened to them.
+    --   cues: list of { k, snap }.   Returns whether there is something new in the entry
+    local function expect(entry, cues)
+        local new, known = false, {}
+        for _, e in ipairs(entry.expected or {}) do known[e.k] = true end
+        for _, b in ipairs(cues) do
+            if b.snap and not known[b.k] then
+                entry.expected = entry.expected or Json.array({})
+                table.insert(entry.expected, { k = b.k, print = b.snap.print.values })
+                new = true
+            end
+        end
+        return new
+    end
+
+    -- For the entry that this request is working on.
+    function Log.expect(ctx, cues)
+        if ctx.entry and expect(ctx.entry, cues) then write(ctx, ctx.entry) end
+    end
+
     -- An entry that has a number already goes on: another part of the same change follows.
-    function Log.begin(ctx, entry)
-        entry.state = "started"
+    --   cues: see expect
+    function Log.begin(ctx, entry, cues)
+        entry.state, ctx.entry = "started", entry
+        expect(entry, cues or {})
         if not entry.id then
             G.changeCount = (G.changeCount or 0) + 1
             entry.id = os.date("%y%m%d-%H%M%S") .. "-" .. G.changeCount
@@ -2707,7 +3117,7 @@ do
     end
 
     function Log.finish(ctx, entry, state)
-        entry.state = state or "done"
+        entry.state, entry.expected = state or "done", nil
         write(ctx, entry)
         remember(entry)
         G.lastChange = entry.time .. "  " .. tostring(entry.summary)
@@ -2723,34 +3133,55 @@ do
         error(err, 0)
     end
 
-    -- Newest first. Reads the file, so it also knows changes from before a restart.
-    function Log.all(ctx)
-        local byId, order = {}, {}
-        local function add(e)
-            if type(e) ~= "table" or not e.id then return end
-            if not byId[e.id] then order[#order + 1] = e.id end
-            byId[e.id] = e
+    -- The newest changes first: this many, or all back to the one with this id. Also returns how many there
+    -- are. Reads the file, so it also knows changes from before a restart. That file gets long, and it takes
+    -- a millisecond to decode a line. So this only decodes what it needs.
+    function Log.newest(ctx, limit, id)
+        local versions, order = {}, {}
+        local function add(key, version)
+            if not versions[key] then versions[key], order[#order + 1] = {}, key end
+            table.insert(versions[key], version)
         end
         for line in (Files.read(Files.changes) or ""):gmatch("[^\n]+") do
-            add((Json.decode(line)))
-            ctx:work(20)
+            local key = line:match('"id":"([^"]+)"')
+            if key then add(key, line) end
+            ctx:work(1)
         end
-        for _, e in ipairs(G.changes) do add(e) end
-        for _, id in ipairs(order) do byId[id].undone_by = nil end
-        for i = #order, 1, -1 do -- from the newest on: an undo counts as long as it is not undone itself
-            local e = byId[order[i]]
+        for _, e in ipairs(G.changes) do add(e.id, e) end
+        local out, byId = {}, {}
+        for i = #order, 1, -1 do
+            local list, e = versions[order[i]], nil
+            local wanted = not id or order[i] == id
+            for _, v in ipairs(list) do -- on the way back to a change only the undos matter
+                wanted = wanted or type(v) == "table" or v:find('"undo_of"', 1, true) ~= nil
+            end
+            if wanted then
+                for j = #list, 1, -1 do -- a line can be damaged
+                    e = list[j]
+                    if type(e) == "string" then
+                        ctx:work(20 + #e // 100)
+                        e = Json.decode(e)
+                    end
+                    if type(e) == "table" then break end
+                end
+            end
+            if type(e) == "table" then
+                e.undone_by = nil
+                out[#out + 1], byId[e.id] = e, e
+                if #out == limit or e.id == id then break end
+            end
+        end
+        for _, e in ipairs(out) do -- from the newest on: an undo counts as long as it is not undone itself
             local target = e.undo_of and byId[e.undo_of]
             if target and e.state == "done" and not e.undone_by then target.undone_by = e.id end
         end
-        local out = {}
-        for i = #order, 1, -1 do out[#out + 1] = byId[order[i]] end
-        return out
+        return out, #order
     end
 
     function Log.find(ctx, id)
-        for _, e in ipairs(Log.all(ctx)) do
-            if e.id == id then return e end
-        end
+        local list = Log.newest(ctx, nil, id)
+        local e = list[#list]
+        if e and e.id == id then return e end
         fail("not_found", "There is no change \"" .. tostring(id) .. "\" in the change log.")
     end
 end
@@ -2760,13 +3191,12 @@ end
 -- PREVIEW: PROGRAMMING THAT NOBODY SEES ON STAGE
 -- =============================================================================
 
--- In Preview the console uses a separate programmer without output. Preview belongs to the
--- user profile, so a colleague with a profile of their own is not affected.
---
--- Rules, because one page of the manual says that the whole session shares one Preview
--- programmer, and because the console can show values that belong to another user:
---   * start only when nothing unexpected is in the Preview programmer
---   * never clear anything that was not put there by this request
+-- In Preview the console uses another programmer, one without output. Every user profile has its
+-- own, so a colleague with another profile can work in Preview at the same time. But for each
+-- channel the console keeps only the value that was set last by anybody in Preview, and takes it
+-- away from the others without a word. So:
+--   * start with an empty programmer. What was in it before is not ours to clear
+--   * do not touch fixtures on which somebody else has values in Preview
 --   * never send a command when the console is not in Preview any more
 --   * always leave again, also after an error or when the operator stops the agent
 local Preview = {}
@@ -2777,12 +3207,7 @@ local ENDS = { locked = true, stopped = true, left_preview = true, wrong_user = 
 do
     local LEFT = "Somebody switched Preview off at this station while I was working in it, so I stopped before anything went to the stage."
 
-    function Preview.name()
-        local ok, v = pcall(function() return CurrentEnvironment().name end)
-        return ok and v ~= nil and trim(v) or nil
-    end
-
-    function Preview.active() return Preview.name() == "Preview" end
+    function Preview.active() return Prog.environment() == "Preview" end
 
     local function writeJournal(j) return Files.write(Files.journal, Json.encode(j)) end
 
@@ -2800,181 +3225,158 @@ do
     local function switch(ctx, on)
         local want = on and "Preview" or "Normal"
         ctx:cmd("Preview " .. (on and "On" or "Off"))
-        return ctx:waitFor(2, function() return Preview.name() == want end)
+        return ctx:waitFor(2, function() return Prog.environment() == want end)
     end
 
-    local alike = Value.alike
+    -- Somebody can switch Preview off at any time, and then ClearAll would empty the live programmer.
+    local function guard(ctx, message)
+        ctx.guard = function()
+            if not Preview.active() then fail("left_preview", message) end
+        end
+    end
 
-    -- Goes into Preview. live: what is visible outside. Returns what is visible inside, how many
-    -- of these values are not visible outside, and for how many of those there is another value
-    -- outside.
+    -- The channels of these values as the console shows them now.
+    local function reread(rows)
+        local now = {}
+        for ui in pairs(rows) do Prog.read(now, math.floor(ui)) end
+        return now
+    end
+
+    -- Goes into Preview and empties the programmer there. When there was something in it, it is put back
+    -- and this stops. What is visible after that belongs to other users: ClearAll does not touch it.
+    --   live: the values of this user outside of Preview
     local function enter(ctx, live)
         if not switch(ctx, true) then
             fail("preview_failed", "The console did not switch to Preview. Nothing was changed.")
         end
-        local function read()
-            local scan, strange, covered = Prog.scan(ctx), 0, 0
-            for ui, v in pairs(scan.rows) do
-                if not alike(v, live.rows[ui]) then
-                    strange = strange + 1
-                    if live.rows[ui] then covered = covered + 1 end
+        guard(ctx, LEFT)
+        local shown, known = Prog.scan(ctx).rows, true
+        for ui in pairs(shown) do known = known and ctx.othersInPreview ~= nil and ctx.othersInPreview[ui] ~= nil end
+        if known then
+            ctx:cmd("ClearAll")
+            return
+        end
+        -- Whose values are these? The ones that ClearAll takes away are ours. Nobody sees that they are
+        -- gone for a moment, because all of this happens in one frame.
+        local undo = ctx:closeUndo() -- Oops does not work while it is open
+        local mine, copies, back = {}, true, true
+        ctx:hold(function()
+            local before = reread(shown)
+            ctx:cmd("ClearAll")
+            local now = reread(shown)
+            for ui, v in pairs(before) do
+                if not Value.identical(v, now[ui]) then
+                    mine[ui] = v
+                    copies = copies and live[ui] ~= nil and Value.same(v, live[ui])
                 end
             end
-            return scan, strange, covered
-        end
-        local scan, strange, covered = read()
-        if strange == 0 and scan.count > 0 then
-            -- The same as outside. These are values of another user, or copies of the live
-            -- programmer ("Transfer Programmer"), and copies must not end up in the cue.
-            if not Preview.active() then fail("left_preview", LEFT) end
-            ctx:cmd("ClearAll")
-            ctx:pause()
-            scan, strange, covered = read()
-        end
-        return scan, strange, covered
+            if next(mine) ~= nil and not copies then
+                ctx:cmd("Oops /NoConfirmation")
+                now = reread(shown)
+                for ui, v in pairs(mine) do back = back and Value.identical(v, now[ui]) end
+            end
+            ctx.othersInPreview = now
+        end)
+        ctx:openUndo(undo)
+        -- With "Transfer Programmer" the console copies the live values into Preview. Those can go.
+        if next(mine) == nil or copies then return end
+        local n = countKeys(mine)
+        fail("preview_in_use", "In Preview, user " .. tostring(G.user) .. " has " .. (n == 1 and "a value in the programmer that is" or n .. " values in the programmer that are")
+            .. " not from me, so nothing was changed. "
+            .. (back and "They are still there. " or "I cleared them to find out whose they are, and Oops did not bring all of them back. ")
+            .. "Somebody who used this station may need them. When the operator agrees, ma3_recover(override=True) clears them.")
     end
 
-    -- See clean. The console is in Preview, and ctx.guard watches that it stays there.
-    local function takeOut(ctx, touched, known, mine)
-        local foreign, attributes, fixtures, before = 0, {}, {}, Prog.scan(ctx).rows
-        for ui, v in pairs(before) do
-            local c = Channel.info(ctx, ui)
-            if touched[c.sf] then
-                attributes[c.attribute], fixtures[c.sf] = true, true
-            elseif not alike(v, known[ui]) then
-                foreign = foreign + 1
-            end
-        end
-        if foreign == 0 then
-            ctx:cmd("ClearAll")
-        elseif next(fixtures) ~= nil then
-            -- Somebody else has values in here, so only take ours out.
-            local texts = {}
-            fixtures = sortedKeys(fixtures)
-            for _, sf in ipairs(fixtures) do
-                local f = Fixture.info(ctx, sf)
-                texts[#texts + 1] = "Fixture " .. (f.fid or tostring(f.parentFid) .. "." .. tostring(f.cell))
-            end
-            Selection.each(ctx, texts)
-            -- With nothing selected this would release the attributes on every fixture.
-            if #Selection.list() == 0 or not Selection.holds(ctx, fixtures) then
-                return "the fixtures could not be selected to clear them"
-            end
-            local names = {}
-            for _, a in ipairs(sortedKeys(attributes)) do
-                names[#names + 1] = '"' .. a .. '"'
-                if #names == 30 then
-                    ctx:cmd("Off Attribute " .. table.concat(names, " + "))
-                    names = {}
-                end
-            end
-            if #names > 0 then ctx:cmd("Off Attribute " .. table.concat(names, " + ")) end
-            ctx:cmd("ClearSelection")
-        end
-        ctx:pause()
+    -- Empties the programmer in Preview. Returns nil, or what went wrong.
+    --   mine: the values that were put in. A store has made them inactive in the meantime
+    local function clear(ctx, mine)
+        ctx:cmd("ClearAll")
         local left = 0
-        mine = mine or before
-        for ui, v in pairs(Prog.scan(ctx).rows) do
-            if touched[Channel.info(ctx, ui).sf] and not alike(v, known[ui]) then
-                local m = mine[ui]
-                -- ClearAll empties our programmer, so after it only an exact match is suspicious.
-                if (m and Value.same(m, v)) or (not m and foreign > 0) then left = left + 1 end
-            end
-        end
-        if left > 0 then return left .. " values could not be cleared from the Preview programmer", left end
-        return nil
+        ctx:waitFor(0.5, function()
+            local now = reread(mine)
+            left = 0
+            for ui, v in pairs(mine) do if now[ui] and v.link == now[ui].link and Value.same(v, now[ui]) then left = left + 1 end end
+            return left == 0
+        end)
+        return left > 0 and left .. " values could not be cleared from the Preview programmer" or nil
     end
 
-    -- Takes the values of this request out of the Preview programmer.
-    --   touched: patch indices of the fixtures that were used
-    --   known:   what was visible before, so it is not ours
-    --   mine:    [channel] = value that was put in. Without it everything on these fixtures counts
-    -- Returns nil, or what went wrong and how many values are left.
-    local function clean(ctx, touched, known, mine)
+    -- The same at the end of an edit, when it is not certain that the console is still in Preview.
+    local function clean(ctx, mine)
         local left = "the console left Preview before the values in it could be cleared"
         if not Preview.active() and not switch(ctx, true) then return left end
-        -- Somebody can switch it off at any time, and then ClearAll would empty the live programmer.
-        ctx.guard = function()
-            if not Preview.active() then fail("left_preview", left) end
-        end
-        local ok, problem, count = pcall(takeOut, ctx, touched, known, mine)
+        guard(ctx, left)
+        local ok, problem = pcall(clear, ctx, mine)
         ctx.guard = nil
         if not ok then return type(problem) == "table" and problem.message or tostring(problem) end
-        return problem, count
+        return problem
+    end
+
+    -- What this user has in the live programmer. Second result: the channels where another user has the
+    -- value that counts.
+    local function live(ctx)
+        local rows, theirs = Prog.scan(ctx).rows, {}
+        for ui, v in pairs(rows) do if Prog.owner(ctx, ui, v) == "not ours" then theirs[ui] = true end end
+        for ui in pairs(theirs) do rows[ui] = nil end
+        return rows, theirs
     end
 
     function Preview.needClean()
         if Preview.journal() then
             fail("needs_recovery", "An earlier edit was interrupted and may have left values in the Preview programmer. Nothing was changed. Run ma3_recover first.")
         end
-        local env = Preview.name()
+        local env = Prog.environment()
         if env == nil then fail("unreadable", "The console does not tell whether it is in Preview, so nothing was changed.") end
         if env ~= "Normal" then
-            fail("in_preview", "This station is already in " .. env .. ", and not because of me. Nothing was changed. Leave it at the console (Preview Off), then try again.",
+            fail("in_preview", "This station is already in " .. env .. ", and not because of me. Nothing was changed. Leave it at the console (" .. env .. " Off), then try again.",
                 { retry_safe = true })
         end
         Profile.check()
     end
 
-    -- Runs body(pv) inside Preview and always cleans up. The body calls
-    --   pv.touch(set)  before it changes fixtures (patch indices)
-    --   pv.put(ui, v)  for every value that it put in
-    --   pv.clear()     to empty the programmer for its next edit
+    -- Runs body(pv) in Preview with an empty programmer, and always cleans up. The body calls
+    --   pv.free(channels, rows) before it sets values on these channels (a set), in the same frame. It
+    --                     stops when somebody else has values there. rows: what the programmer shows there
+    --   pv.put(rows)      with the values that it put in, as a table of values
+    --   pv.clear()        to empty the programmer for its next edit
     --   made: function that tells what the body has done so far, for when the cleanup fails
-    -- Returns the result of the body, and whether the live programmer is the same as before.
+    -- Returns the result of the body, and whether the live programmer of this user is the same as
+    -- before.
     function Preview.run(ctx, what, body, made)
         Preview.needClean()
+        Seq.pool(ctx) -- has to be known before the switch
         ctx.step = "reading the programmer"
-        local before = Prog.scan(ctx)
-        local journal = { request = ctx.id, client = ctx.clientName, user = G.user, what = what, started = os.date("%Y-%m-%d %H:%M:%S"), touched = Json.array({}) }
+        local before, theirsBefore = live(ctx)
+        local journal = { request = ctx.id, client = ctx.clientName, user = G.user, what = what, started = os.date("%Y-%m-%d %H:%M:%S") }
         if not writeJournal(journal) then
             fail("unwritable", "The recovery file cannot be written (" .. Files.journal .. "), so nothing was changed.")
         end
 
-        local pv = { start = {} }
-        local touched, mine, ready = {}, {}, false
-        function pv.touch(set)
-            for sf in pairs(set) do
-                if not touched[sf] then
-                    touched[sf] = true
-                    table.insert(journal.touched, sf)
-                end
-            end
-            writeJournal(journal)
-        end
-        function pv.put(ui, v) mine[ui] = v end
+        local pv, mine, ready = {}, {}, false
+        function pv.put(rows) for ui, v in pairs(rows) do mine[ui] = v end end
         function pv.clear()
-            for ui, v in pairs(Prog.scan(ctx).rows) do
-                if not touched[Channel.info(ctx, ui).sf] and not alike(v, pv.start[ui]) then
-                    fail("preview_in_use", "Somebody else put values into the Preview programmer while I was working in it, so I stopped instead of clearing them.")
-                end
+            local problem = clear(ctx, mine)
+            if problem then fail("not_applied", "MA3 said OK, but " .. problem .. ". Nothing more was changed.") end
+            mine = {}
+        end
+        function pv.free(channels, rows)
+            local n, example = 0, nil
+            for ui, v in pairs(rows) do
+                -- What they have stored already is not active any more. Nothing can happen to that.
+                if channels[math.floor(ui)] and v.active and not Value.identical(v, mine[ui]) then n, example = n + 1, example or Channel.info(ctx, ui) end
             end
-            ctx:cmd("ClearAll")
+            if n > 0 then
+                fail("preview_in_use", "Another user is working in Preview with the same fixtures and has " .. (n == 1 and "a value" or n .. " values") .. " there, for example "
+                    .. example.attribute .. " of fixture " .. tostring(example.fixture) .. ". MA3 keeps only the value that was set last for each channel, so one of you would lose "
+                    .. "values without noticing. Theirs are still there, and nothing was stored. Try again when they have stored or cleared them.", { retry_safe = true })
+            end
         end
 
         local result
         local ok, err = pcall(function()
-            for attempt = 1, 5 do
-                ctx.step = "entering Preview"
-                local start, strange, covered = enter(ctx, before)
-                pv.start = start.rows
-                if strange == 0 then break end
-                if attempt == 5 then
-                    fail("preview_in_use", "In Preview there are " .. strange .. " values that are not from me, so nothing was changed or cleared. "
-                        .. (covered == strange
-                            and "Outside of Preview the same channels have other values. If those are yours, clear them with ma3_clear_programmer and try again: they can hide values of another user. "
-                            .. "Otherwise somebody is working in Preview, or is changing values right now."
-                            or "Somebody is working in Preview, or is changing values right now. Try again in a moment."), { retry_safe = true })
-                end
-                -- A colleague may just be turning an encoder. Look again.
-                if not switch(ctx, false) then fail("preview_failed", "The console did not leave Preview. Nothing was changed.") end
-                ctx:pause(0.2 * attempt)
-                before = Prog.scan(ctx)
-            end
+            ctx.step = "entering Preview"
+            enter(ctx, before)
             ready = true
-            ctx.guard = function()
-                if not Preview.active() then fail("left_preview", LEFT) end
-            end
             result = body(pv)
         end)
         local cause, code = Station.problem(), "wrong_user"
@@ -2995,8 +3397,8 @@ do
             if not okTry then problem = type(problem) == "table" and problem.message or tostring(problem) end
             if problem and problem ~= problems[#problems] then problems[#problems + 1] = problem end
         end
-        if ready then try(clean, ctx, touched, pv.start, mine) end
-        if Preview.name() ~= "Normal" then
+        if ready then try(clean, ctx, mine) end
+        if Prog.environment() ~= "Normal" then
             try(function() if not switch(ctx, false) then return "the console did not leave Preview" end end)
         end
         try(Station.check) -- otherwise the last lines looked at the programmer of somebody else
@@ -3019,26 +3421,26 @@ do
         if not ok then error(err, 0) end
 
         ctx.cleaning = true
-        local after = Prog.scan(ctx)
+        local after, theirsNow = live(ctx)
         ctx.cleaning = false
-        local same = next(Prog.difference(after, before)) == nil and next(Prog.difference(before, after)) == nil
+        local same = true
+        for ui, v in pairs(before) do same = same and (theirsNow[ui] or Value.identical(v, after[ui])) and true end
+        for ui in pairs(after) do same = same and (theirsBefore[ui] or before[ui] ~= nil) and true end
         return result, same
     end
 
     -- Clears what an interrupted request left behind.
-    function Preview.recover(ctx)
+    --   override: also what somebody else left in the Preview programmer of this user
+    function Preview.recover(ctx, override)
         local journal = Preview.journal()
-        if not journal then
+        if not journal and not override then
             G.needsRecovery = nil
             if Preview.active() then
                 fail("in_preview", "This station is in Preview, but not because of an interrupted edit. Leave it at the console with Preview Off.")
             end
             return { recovered = false, message = "There is nothing to recover: no edit was interrupted." }
         end
-        if journal.damaged then
-            fail("unreadable", "The recovery file is damaged. Check the Preview programmer at the console (Preview On, look, ClearAll, Preview Off), then empty "
-                .. Files.journal .. ".")
-        end
+        journal = journal or {}
         if journal.user and G.user and journal.user ~= G.user then
             local text = "Values of an interrupted edit may still be in the Preview programmer of user " .. journal.user .. ". Clear them at the console, logged in as "
                 .. journal.user .. ": Preview On, ClearAll, Preview Off."
@@ -3049,32 +3451,24 @@ do
                 message = "Nothing was cleared, see the warning. You can go on. Read the cue again before you repeat the edit: " .. tostring(journal.what) .. "." }
         end
         ctx.cleaning = true
-        local touched = {}
-        for _, sf in ipairs(journal.touched or {}) do touched[tonumber(sf)] = true end
-        local problem, left
-        if next(touched) ~= nil then
-            -- What can be seen outside Preview too is not from the interrupted edit.
-            if Preview.active() and not switch(ctx, false) then fail("cleanup_failed", "The console does not leave Preview.") end
-            local live = Prog.scan(ctx)
-            if not switch(ctx, true) then fail("preview_failed", "The console did not switch to Preview.") end
-            local known = {}
-            for ui, v in pairs(Prog.scan(ctx).rows) do
-                if alike(v, live.rows[ui]) then known[ui] = v end
-            end
-            problem, left = clean(ctx, touched, known, nil)
-        end
-        if Preview.name() ~= "Normal" and not switch(ctx, false) then
-            fail("cleanup_failed", "The console does not leave Preview. Press Prvw at the console.")
-        end
+        if not Preview.active() and not switch(ctx, true) then fail("preview_failed", "The console did not switch to Preview.") end
+        guard(ctx, "The console left Preview before the values in it could be cleared. Try again.")
+        -- ClearAll only empties the programmer of this user. What stays visible belongs to others.
+        local shown, n = Prog.scan(ctx).rows, 0
+        ctx:hold(function()
+            shown = reread(shown)
+            ctx:cmd("ClearAll")
+            local now = reread(shown)
+            for ui, v in pairs(shown) do if not Value.identical(v, now[ui]) then n = n + 1 end end
+        end)
+        ctx.guard = nil
+        if not switch(ctx, false) then fail("cleanup_failed", "The console does not leave Preview. Press Prvw at the console.") end
         ctx.cleaning = false
-        if problem and not left then fail("cleanup_failed", "The recovery did not finish: " .. problem .. ".") end
-        if left then
-            ctx:warn(left .. " values on the fixtures of that edit are still visible in Preview. Either they belong to another user, or MA3 did not clear them. "
-                .. "Please look at the Preview programmer at the console.")
-        end
         dropJournal()
-        return { recovered = true, interrupted = journal.what, started = journal.started,
-            message = "The Preview programmer was cleaned up. Read the cue again before you repeat the edit: " .. tostring(journal.what) .. "." }
+        if journal.damaged then ctx:warn("The recovery file was damaged, so I do not know which edit was interrupted.") end
+        return { recovered = true, cleared = n, interrupted = journal.what, started = journal.started,
+            message = "The Preview programmer of user " .. tostring(G.user) .. " is empty now."
+                .. (journal.what and " Read the cue again before you repeat the edit: " .. journal.what .. "." or "") }
     end
 end
 
@@ -3082,6 +3476,38 @@ end
 -- =============================================================================
 -- BACKUPS
 -- =============================================================================
+
+-- Copies one part of a cue over the same part of another one. The store settings of this user count for a
+-- copy too, so the command says what it needs: "Cue Only" also writes into the cue behind the copy.
+local function copyPart(ctx, from, to, no, change)
+    ctx:cmd("Copy " .. from .. " Part " .. no .. " At " .. to .. " Part " .. no
+        .. ' /CopyCueSource "Content" /CopyCueDestination "Overwrite" /CueOnly "Off" /TrackingShield "Off" /NoConfirmation', change)
+end
+
+-- Copies a cue with everything that belongs to it, one part after the other. Never copy a cue as a whole
+-- (Copy Sequence 1 Cue 5 At ...): when one part of it has the absolute value of a channel and another one
+-- the relative value, MA3 2.5.1 adds releases to the copy and puts values into the wrong part. Worse, after
+-- some of these copies nothing that sequences play reaches the stage any more, and cues are copied without
+-- their values, until the console is started again.
+--   from, to: addresses;  source: handle of the cue that is copied
+--   over:     there is a cue already, and it is replaced. A part that only this one has stays
+local function copyCue(ctx, from, source, to, over, change)
+    local had = {}
+    for _, p in ipairs(Cue.parts(source)) do
+        had[p.no] = true
+        copyPart(ctx, from, to, p.no, change)
+    end
+    local h = not over and Obj.at(to)
+    if not h then return end
+    -- What belongs to the cue and not to a part did not come along. And a new cue always gets a part 0.
+    for _, p in ipairs(Cue.parts(h)) do if not had[p.no] then ctx:cmd("Delete " .. to .. " Part " .. p.no .. " /NoConfirmation", change) end end
+    for _, name in ipairs({ "Release", "Assert", "AllowDuplicates", "TrigType", "TrigTime", "MIBPreference", "Note" }) do
+        local text = Obj.text(source, name)
+        if text and text ~= (Obj.text(h, name) or "") then pcall(function() h:Set(name, text) end) end
+    end
+    local breaks = (Cue.flag(source, "Break") or ""):match("^%a+ %d+")
+    if breaks then ctx:cmd("Assign " .. breaks .. " At " .. to .. " /NoConfirmation", change) end
+end
 
 -- Before a cue is overwritten, merged into or deleted, it is copied to the sequence
 -- "MCP Backup". Nothing is changed when the copy is not the same as the original.
@@ -3123,10 +3549,9 @@ do
         local b = ready(ctx)
         local cues = Seq.cues(b)
         local free = (#cues > 0 and cues[#cues].k // 1000 or 0) + 1
-        local copied, why = pcall(function()
-            ctx:cmd("Copy " .. Cue.address(seq, k) .. " At " .. Cue.address(b, free * 1000)
-                .. ' /CopyCueSource "Content" /NoConfirmation')
-        end)
+        local source = Cue.find(seq, k)
+        if not source then Cue.unchanged(ctx, seq, k, snap) end -- tells that it is gone
+        local copied, why = pcall(copyCue, ctx, Cue.address(seq, k), source, Cue.address(b, free * 1000), false)
         ctx:pause()
         local h = Cue.find(b, free * 1000)
         local parts = copied and h and Cue.values(ctx, h)
@@ -3182,11 +3607,15 @@ do
         fail("not_applied", "MA3 did not take " .. property .. " \"" .. value .. "\" for " .. address .. ". It is \"" .. tostring(Obj.text(h, property)) .. "\".")
     end
 
-    -- Writes a text property that may contain quotes, which the command line cannot take.
-    -- Returns whether the console kept exactly this text.
+    -- Writes the name or the command of a cue or part, also one with quotes, which the command line
+    -- cannot take. Returns whether the console kept exactly this text.
     function Edit.text(ctx, h, address, property, value)
-        local function same() return (Obj.text(h, property) or "") == value end
+        local function same()
+            if property == "Name" then return Cue.given(Cue.name(h)) == Cue.given(value) end
+            return (Obj.text(h, property) or "") == value
+        end
         if same() then return true end
+        if property == "Name" and value == "" then value = "[]" end -- so it shows its presets again, see Cue.given
         -- The command line would replace a $variable by its content.
         if not value:find('["$' .. CONTROL .. "]") then return set(ctx, h, address, property, value, same) end
         ctx.touched = true
@@ -3196,19 +3625,22 @@ do
     end
 
     -- Makes a time follow another one again, as an out fade follows the in fade until it is set.
-    --   shown: how the console writes that ("CueTiming"). The manual calls it "None".
-    function Edit.unsetTime(ctx, h, address, property, shown)
-        local function same(x) return Obj.text(x, property) == shown end
-        return set(ctx, h, address, property, "None", same) or set(ctx, h, address, property, shown, same)
+    --   text: what the console calls that: "CueTiming"
+    function Edit.unsetTime(ctx, h, address, property, text)
+        return set(ctx, h, address, property, text, function(x) return Obj.time(x, property) == text end)
     end
 
-    -- Sets a property that only some cues have, see Cue.flag. "" takes it away again; how the
-    -- console calls that is not documented for all of them. Returns whether it worked.
+    -- Sets a property that only some cues have, see Cue.flag. "" takes it away again. Returns whether
+    -- it worked.
     function Edit.flag(ctx, h, address, property, value)
         local function same(x) return (Cue.flag(x, property) or "") == value end
-        for _, text in ipairs(value ~= "" and { value } or { "No", "None", "" }) do
-            if same(h) then return true end
-            if not text:find('["$' .. CONTROL .. "]") then set(ctx, h, address, property, text, same) end
+        if same(h) then return true end
+        if property ~= "Break" or value == "" then return set(ctx, h, address, property, value, same) end
+        -- A tracking break is a filter or a world that is assigned to the cue: "Filter 1 'All'"
+        local what = value:match("^%a+ %d+")
+        if what then
+            ctx:cmd("Assign " .. what .. " At " .. address .. " /NoConfirmation", true)
+            ctx:waitFor(0.2, function() return same(h) end)
         end
         return same(h)
     end
@@ -3282,47 +3714,44 @@ do
     function Edit.name(ctx, seq, k, partNo, name)
         local part = Cue.part(Cue.need(seq, k), partNo)
         if not part then return nil end
-        local taken = set(ctx, part, Cue.address(seq, k, partNo), "Name", name, function(h) return lower(Obj.name(h) or "") == lower(name) end)
-        if not taken then ctx:warn("The console named it \"" .. tostring(Obj.name(part)) .. "\" instead of \"" .. name .. "\".") end
-        return Obj.name(part)
+        local taken = set(ctx, part, Cue.address(seq, k, partNo), "Name", name, function(h) return lower(Cue.name(h) or "") == lower(name) end)
+        if not taken then ctx:warn("The console named it \"" .. tostring(Cue.name(part)) .. "\" instead of \"" .. name .. "\".") end
+        return Cue.name(part)
     end
 
-    -- What a store may not depend on in this user's store settings.
-    function Edit.checkStorePreferences(ctx)
+    -- What a store may not depend on in this user's store settings. The others are given with every
+    -- command, but no option of the command switches this one off.
+    function Edit.checkStorePreferences()
         local ok, prefs = pcall(function() return CurrentProfile().StorePreferences end)
         if not ok or not prefs then return end
         local look = lower(Obj.text(prefs, "StoreLook") or "no")
         if look ~= "no" and look ~= "off" and look ~= "false" and look ~= "0" then
             fail("store_settings", "The store setting \"Look\" is on for this user. MA3 would store every fixture that gives light, not just these values. Switch it off at the console first.")
         end
-        local shield = lower(Obj.text(prefs, "TrackingShield") or "off")
-        if shield ~= "off" and shield ~= "no" and shield ~= "" and shield ~= "none" then
-            ctx:warn("The store setting \"Tracking Shield\" is on for this user, so MA3 may also write to the following cue.")
-        end
     end
 
-    -- One Store command for a cue or a part.
+    -- One Store command for a cue or a part. It takes the active values of this user.
     --   mode: nil for something new, "merge" or "overwrite" for something that exists
-    -- With "On" the next cue would only keep the values it had. "OnDefaultNew" also stops
-    -- attributes that no earlier cue uses, by writing their default value into the next cue.
     -- Only sends the command. A pause has to follow before anything is read back.
     function Edit.store(ctx, seq, k, partNo, mode, cueOnly)
-        local text = "Store " .. Cue.address(seq, k, partNo)
-        if mode == "merge" then text = text .. " /Merge" elseif mode == "overwrite" then text = text .. " /Overwrite" end
-        text = text .. ' /CueOnly "' .. (cueOnly and "OnDefaultNew" or "Off") .. '" /Programmer /Active /NoConfirmation'
-        ctx:cmd(text, true)
+        local how = ({ merge = " /Merge", overwrite = " /Overwrite" })[mode] or ""
+        ctx:cmd("Store " .. Cue.address(seq, k, partNo) .. how .. ' /CueOnly "' .. (cueOnly and "On" or "Off")
+            .. '" /TrackingShield "Off" /Programmer /Active /NoConfirmation', true)
+    end
+
+    -- Whether a stored value follows every preset of the value in the programmer.
+    local function follows(stored, v)
+        local presets = Value.presets(stored)
+        for address in pairs(Value.presets(v)) do if not presets[address] then return false end end
+        return true
     end
 
     -- Reads the cue back and compares it with what should be in it.
-    --   expected: { [channel] = { value, link, optional } }
-    --     value:    what the cue has to hold; nil when another user's value hid it
-    --     link:     address of the preset it has to follow
-    --     optional: it may belong to another user, so it need not be in the cue
+    --   expected: { [channel] = { value, optional } }. An optional value may belong to another user, so
+    --             it need not be in the cue
     --   before:   the rows of this part before the store, {} for a new one
-    --   others:   values of other users that were visible on the fixtures of this edit. One of
-    --             ours can be hidden behind them.
     -- Returns the snapshot and what was found. foreign: the channels that do not belong to this edit
-    function Edit.verify(ctx, seq, k, partNo, expected, before, mode, others)
+    function Edit.verify(ctx, seq, k, partNo, expected, before, mode)
         local snap, last
         ctx:waitFor(0.5, function()
             local h = seq.h and Cue.find(seq, k)
@@ -3333,9 +3762,7 @@ do
             return settled and next(Cue.rowsOf(snap, partNo)) ~= nil
         end)
         local r = { missing = 0, different = 0, extra = 0, unlinked = 0, stored = 0, skipped = 0, unsure = 0, readable = true, foreign = {} }
-        local function extra(ui) r.extra, r.foreign[ui] = r.extra + 1, true end
         if not snap then r.cueMissing = true return nil, r end
-        local function theirs(ui, s) return others[ui] ~= nil and Value.same(s, others[ui]) end
         for _, p in ipairs(snap.parts) do
             if p.no == partNo then r.readable = p.readable r.own = p.own end
         end
@@ -3345,20 +3772,16 @@ do
             local s = rows[ui]
             if not s then
                 if e.optional then r.skipped = r.skipped + 1 else r.missing = r.missing + 1 end
-            elseif e.value and not Value.same(e.value, s) then
+            elseif not Value.same(e.value, s) then
                 if e.optional then r.unsure = r.unsure + 1 else r.different = r.different + 1 end
-            elseif e.link and not Value.follows(s, e.link) then
-                if e.value then r.unlinked = r.unlinked + 1
-                elseif theirs(ui, s) then extra(ui)
-                else r.unsure = r.unsure + 1 end
+            elseif not follows(s, e.value) then
+                r.unlinked = r.unlinked + 1
             end
             ctx:work(1)
         end
         for ui, s in pairs(rows) do
-            if not expected[ui] and not s.cooked then
-                local b = mode == "merge" and before[ui] or nil
-                local known = b and Value.same(b, s)
-                if not known and (others[ui] == nil or theirs(ui, s)) then extra(ui) end
+            if not expected[ui] and not s.cooked and not (mode == "merge" and Value.stored(s, before[ui])) then
+                r.extra, r.foreign[ui] = r.extra + 1, true
             end
             ctx:work(1)
         end
@@ -3415,6 +3838,9 @@ local function percent(v, what)
     return v
 end
 
+-- A level in percent as it goes into an answer. The console has 50 as 49.999999.
+local function shown(level) return level and math.floor(level * 100 + 0.5) / 100 end
+
 -- Times inside value data can come as fixed point numbers.
 local function valueTime(n)
     if n == nil or n == 0 then return nil end
@@ -3422,31 +3848,61 @@ local function valueTime(n)
     return round(n)
 end
 
--- Channel values as they go into an answer, in channel order.
-local function rowsOut(ctx, rows, more)
-    local out = Json.array({})
+-- Adds a value to the fields of an answer. The absolute and the relative one have different names.
+local function valueOut(ctx, r, ui, v)
+    local relative = ui % 1 ~= 0
+    local level = relative and "relative" or "value"
+    if v.release then
+        r[relative and "relative_release" or "release"] = true
+    elseif #v.steps == 1 then
+        r[level] = shown(v.steps[1].level)
+    else
+        r.steps = r.steps or Json.array({})
+        for i, s in ipairs(v.steps) do
+            r.steps[i] = r.steps[i] or {}
+            r.steps[i][level] = shown(s.level)
+            r.steps[i].preset = r.steps[i].preset or Preset.label(ctx, s.integrated, s.preset)
+        end
+        r.speed = r.speed or v.speed
+    end
+    local preset = Preset.label(ctx, v.link, v.preset)
+    if not relative then r.preset = preset elseif preset ~= r.preset then r.relative_preset = preset end
+end
+
+-- A table of values as it goes into an answer, in channel order. The two values of a channel are one
+-- row, unless something else about them is different.
+--   more: function(row, ui, v) that adds to a row
+local function rowsOf(ctx, rows, more)
+    local out, last = {}, {}
     for _, ui in ipairs(sortedKeys(rows)) do
         local v, c = rows[ui], Channel.info(ctx, ui)
-        local r = { sf = c.sf, fixture = c.fixture, name = c.name, attribute = c.attribute }
-        if #v.steps == 1 then
-            r.value = round(v.steps[1].abs)
-            if v.steps[1].rel and v.steps[1].rel ~= 0 then r.relative = round(v.steps[1].rel) end
-        else
-            r.steps = Json.array({})
-            for i, s in ipairs(v.steps) do
-                r.steps[i] = { value = round(s.abs), relative = s.rel and s.rel ~= 0 and round(s.rel) or nil, preset = Preset.label(ctx, s.integrated, s.preset) }
-            end
-            r.speed = v.speed
-        end
-        r.fade, r.delay = valueTime(v.fade), valueTime(v.delay)
-        r.preset = Preset.label(ctx, v.link, v.linkHandle)
-        if v.relLink ~= v.link then r.relative_preset = Preset.label(ctx, v.relLink, v.relHandle) end
-        if v.cooked then r.recipe = true end
+        local r = { sf = c.sf, fixture = c.fixture, name = c.name, attribute = c.attribute, fade = valueTime(v.fade), delay = valueTime(v.delay),
+            recipe = v.cooked or nil }
         if more then more(r, ui, v) end
-        out[#out + 1] = Json.raw(Json.encode(r))
+        local text = Json.encode(r)
+        if last.channel == c.ui and last.text == text then
+            r = last.row
+        else
+            out[#out + 1], last = r, { channel = c.ui, text = text, row = r }
+        end
+        valueOut(ctx, r, ui, v)
         ctx:work(3)
     end
     return out
+end
+
+local function rowsOut(ctx, rows, more)
+    local out = Json.array(rowsOf(ctx, rows, more))
+    for i, r in ipairs(out) do out[i] = Json.raw(Json.encode(r)) end
+    return out
+end
+
+-- For rowsOut: whose value it is.
+local function ownerOut(ctx)
+    return function(r, ui, v)
+        r.active = v.active
+        r.owner, r.user = Prog.owner(ctx, ui, v)
+    end
 end
 
 
@@ -3468,7 +3924,7 @@ operation("status", "off", "the status", function(ctx)
     end
     local out = {
         version = VERSION, protocol = PROTOCOL, started = G.startedText,
-        mode = mode, showfile = Station.network("ShowFile"), environment = Preview.name(),
+        mode = mode, showfile = Station.network("ShowFile"), environment = Prog.environment(),
         user = Station.user(), station = Station.network("HostName"),
         ignored_at_start = G.ignoredAtStart, last_change = G.lastChange, live_programmer = lease,
         requests = G.requests, folder = Files.dir,
@@ -3499,7 +3955,7 @@ operation("whoami", "off", "the user", function(ctx)
     read("showfile", function() return Station.network("ShowFile") end)
     read("host_type", function() return HostType() end)
     read("console_version", function() return Version() end)
-    read("environment", Preview.name)
+    read("environment", Prog.environment)
     out.mode = Mode.get()
     out.users, out.profile_shared_with = Profile.users()
     for _, key in ipairs({ "users", "profile_shared_with" }) do
@@ -3522,6 +3978,58 @@ end)
 
 local MAX_CHILDREN = 1000
 
+-- Asking for a cell of something that does not exist freezes the console, see Obj.at. So a number
+-- with a dot only gets through behind one of these words, or behind Fixture when it exists. The console
+-- also takes words that are cut short, "Seq" for example.
+local DOTS = { "attribute", "cue", "datapool", "dmxaddress", "dmxuniverse", "filter", "fixturetype", "generator", "group", "image", "layout", "macro",
+    "master", "page", "part", "patch", "plugin", "preset", "programmer", "quickey", "root", "selection", "sequence", "stage", "subfixture", "timecode",
+    "universal", "user", "userprofile", "view", "viewbutton", "world" }
+local NO_DOTS = { "channel", "executor", "fixture", "houselights", "marker", "media", "multipatch" }
+
+local function startsOne(list, word)
+    for _, name in ipairs(list) do if name:sub(1, #word) == word then return true end end
+    return false
+end
+
+-- One object by its address as typed on the command line. Thru has short forms ("T"), so outside
+-- of quotes only plain words, numbers and dots get through.
+local RANGE = { t = true, th = true, thr = true, thru = true }
+local function objectAt(address)
+    if type(address) ~= "string" or trim(address) == "" then fail("bad_argument", "An object address is needed, for example \"Sequence 1\".") end
+    address = trim(address)
+    local bare = lower(address:gsub('"[^"]*"', " 0 "):gsub("'[^']*'", " 0 "))
+    local range = address:find("[;*" .. CONTROL .. "]") or bare:find("[^a-z0-9 ._]")
+    for word in bare:gmatch("[a-z]+") do range = range or RANGE[word] end
+    if range then
+        fail("bad_argument", "Give the address of one object, without Thru, + or *, and put names in quotes, for example Sequence \"Main Show\". A range can hang the console.")
+    end
+    local word = ""
+    for name, number in bare:gsub(" *%. *", "."):gmatch("([a-z]*) *([0-9.]*)") do
+        if name ~= "" then word = name end
+        if number:find(".", 1, true) and word ~= "" and (startsOne(NO_DOTS, word) or not startsOne(DOTS, word)) then
+            local h = word == "fixture" and Fixture.at(number)
+            if h and bare:match("^fixture *([0-9.]+)$") == number then return h end
+            if not h then
+                if word == "fixture" then
+                    fail("not_found", "There is no object at \"" .. address .. "\". A cell is only found by its numbers, for example Fixture 201.1.")
+                end
+                fail("bad_argument", "I do not pass \"" .. address .. "\" on, because the console can hang when it looks for something like that. "
+                    .. "Write the words in full. An executor is Page 1.201, and a cell is Fixture 201.1.")
+            end
+        end
+    end
+    local h = Obj.at(address)
+    if h then return h end
+    fail("not_found", "There is no object at \"" .. address .. "\".")
+end
+
+-- The name of an object, nil for a cue that has none and is only called "Cue 2".
+local function nameOf(h)
+    local class = Obj.class(h)
+    if class == "Cue" or class == "Part" then return Cue.name(h) end
+    return Obj.name(h)
+end
+
 local function childList(ctx, h)
     local out = Json.array({})
     local children = Obj.children(h)
@@ -3529,19 +4037,19 @@ local function childList(ctx, h)
         if i > MAX_CHILDREN then break end
         local no = Obj.no(c)
         if Obj.class(c) == "Cue" and no then no = no / 1000 end
-        out[#out + 1] = { no = no, name = Obj.name(c), class = Obj.class(c) }
+        out[#out + 1] = { no = no, name = nameOf(c), class = Obj.class(c) }
         ctx:work(3)
     end
     return out, #children
 end
 
 operation("obj.query", "read", "the query", function(_, a)
-    local h = Obj.one(a.address)
-    return { name = Obj.name(h), class = Obj.class(h), addr = Obj.addr(h), child_count = #Obj.children(h) }
+    local h = objectAt(a.address)
+    return { name = nameOf(h), class = Obj.class(h), addr = Obj.addr(h), child_count = #Obj.children(h) }
 end)
 
 operation("obj.children", "read", "the query", function(ctx, a)
-    local list, n = childList(ctx, Obj.one(a.address))
+    local list, n = childList(ctx, objectAt(a.address))
     return { children = list, child_count = n }
 end)
 
@@ -3560,7 +4068,7 @@ end
 operation("obj.get", "read", "the query", function(_, a)
     local name = trim(a.property or "")
     if not name:match("^[A-Za-z0-9_ ]+$") then fail("bad_argument", "The property name is not valid.") end
-    local h = Obj.one(a.address)
+    local h = objectAt(a.address)
     local v, from = readProperty(h, name)
     if v == nil then fail("not_found", "\"" .. a.address .. "\" has no property " .. name .. ". ma3_get_all_properties lists what it has.") end
     return { value = v, from = from }
@@ -3581,7 +4089,7 @@ local function allProperties(ctx, h)
 end
 
 operation("obj.props", "read", "the query", function(ctx, a)
-    local h = Obj.one(a.address)
+    local h = objectAt(a.address)
     local out = { properties = allProperties(ctx, h) }
     if Obj.class(h) == "Cue" then
         local p = Cue.part(h, 0)
@@ -3611,7 +4119,7 @@ end)
 
 operation("fix.attrs", "read", "the list", function(ctx, a)
     local fid = integer(a.fixture, "The fixture ID", 0, 999999999)
-    local sf = Fixture.find(ctx, fid)
+    local sf = Fixture.find(fid)
     local seen, out = {}, Json.array({})
     for _, i in ipairs(sortedKeys(Fixture.family(ctx, { [sf] = true }))) do
         for _, ui in ipairs(Channel.list(ctx, i)) do
@@ -3640,17 +4148,13 @@ local function attributeIndex(name)
     return i
 end
 
-local function channelOf(sf, attrIndex)
-    local ok, ui = pcall(function() return GetUIChannelIndex(sf, attrIndex) end)
-    return ok and tonumber(ui) or nil
-end
-
-local function progRow(ui)
-    local ok, d = pcall(GetProgPhaser, ui, false)
-    if not ok or type(d) ~= "table" then return nil, nil end
-    local v = Value.read(d)
-    if Value.empty(v) then return nil, d end
-    return v, d
+-- The channels that a fixture ID stands for when an attribute is set, see Channel.reached.
+local function channelsFor(ctx, a)
+    local fid, index = integer(a.fixture, "The fixture ID", 0, 999999999), attributeIndex(a.attribute)
+    local sf = Fixture.find(fid)
+    local list = Channel.reached(ctx, sf, index)
+    if #list == 0 then fail("not_found", "Fixture " .. fid .. " has no attribute " .. a.attribute .. ".") end
+    return list, sf, index
 end
 
 -- DMX level of each channel of a (sub)fixture, in percent, by attribute.
@@ -3677,47 +4181,54 @@ local function outputOf(ctx, sf, out)
 end
 
 operation("fix.attr", "read", "the query", function(ctx, a)
-    local fid = integer(a.fixture, "The fixture ID", 0, 999999999)
-    local index = attributeIndex(a.attribute)
-    local sf = Fixture.find(ctx, fid)
-    local f = Fixture.info(ctx, sf)
-    local out = { fixture_id = fid, fixture_name = f.name, patch = f.patch, patch_index = sf, attribute = a.attribute, attribute_index = index }
-    local ui, where
-    for _, i in ipairs(sortedKeys(Fixture.family(ctx, { [sf] = true }))) do
-        ui = channelOf(i, index)
-        if ui then where = i break end
-    end
-    if not ui then fail("not_found", "Fixture " .. fid .. " has no attribute " .. a.attribute .. ".") end
-    out.ui_channel_index = ui
-    if where ~= sf then out.cell = Fixture.label(Fixture.info(ctx, where)) end
-    local v, d = progRow(ui)
-    out.in_programmer = v ~= nil
-    if v then
-        out.programmer = { active = v.active, preset = Preset.label(ctx, v.link, v.linkHandle), owner = Prog.owner(ui, v) }
+    local list, sf, index = channelsFor(ctx, a)
+    local f, ui = Fixture.info(ctx, sf), list[1]
+    local c = Channel.info(ctx, ui)
+    local out = { fixture_id = f.fid, fixture_name = f.name, patch = f.patch, patch_index = sf, attribute = a.attribute, attribute_index = index,
+        ui_channel_index = ui, cell = c.sf ~= sf and c.fixture or nil, in_programmer = false }
+    local rows = {}
+    local d = Prog.read(rows, ui)
+    for _, place in ipairs(sortedKeys(rows)) do
+        local v = rows[place]
+        local p = out.programmer or { active = v.active }
+        out.in_programmer, out.programmer = true, p
+        p.owner, p.user = Prog.owner(ctx, place, v)
+        local relative = place ~= ui
+        p[relative and "relative_preset" or "preset"] = Preset.label(ctx, v.link, v.preset)
         for i, s in ipairs(v.steps) do
-            out.programmer["step" .. i] = { absolute = round(s.abs), absolute_value = d[i] and tonumber(d[i].absolute_value) or nil, relative = round(s.rel) }
+            local step = p["step" .. i] or {}
+            p["step" .. i] = step
+            step[relative and "relative" or "absolute"] = shown(s.level)
+            if not relative then step.absolute_value = d[i] and tonumber(d[i].absolute_value) or nil end
         end
     end
     local levels = {}
-    if outputOf(ctx, where, levels) or next(levels) then out.dmx_output_percent = levels[Channel.info(ctx, ui).attribute] end
+    if outputOf(ctx, c.sf, levels) or next(levels) then out.dmx_output_percent = levels[c.attribute] end
     return out
 end)
 
 operation("fix.status", "read", "the query", function(ctx, a)
     local fid = integer(a.fixture, "The fixture ID", 0, 999999999)
-    local sf = Fixture.find(ctx, fid)
+    local sf = Fixture.find(fid)
     local f = Fixture.info(ctx, sf)
     local out = { fixture_id = fid, name = f.name, patch = f.patch, patch_index = sf, selected = false,
         in_programmer = false, programmer_values = {}, output_values = {} }
     for _, i in ipairs(Selection.list()) do if i == sf then out.selected = true end end
-    local complete = true
+    local complete, theirs = true, {}
     for _, i in ipairs(sortedKeys(Fixture.family(ctx, { [sf] = true }))) do
         local prefix = i ~= sf and (tostring(Fixture.info(ctx, i).cell or i) .. ".") or ""
         for _, ui in ipairs(Channel.list(ctx, i)) do
-            local v = progRow(ui)
-            if v then
+            local rows, value = {}, {}
+            Prog.read(rows, ui)
+            for _, place in ipairs(sortedKeys(rows)) do
+                valueOut(ctx, value, place, rows[place])
+                local owner, user = Prog.owner(ctx, place, rows[place])
+                if owner == "not ours" then theirs[user] = true end
+            end
+            if next(rows) ~= nil then
                 out.in_programmer = true
-                out.programmer_values[prefix .. Channel.info(ctx, ui).attribute] = round(v.steps[1].abs or v.steps[1].rel)
+                local plainValue = countKeys(value) == 1 and value.value -- just a number, as long as there is nothing else to say
+                out.programmer_values[prefix .. Channel.info(ctx, ui).attribute] = plainValue or value
             end
             ctx:work(2)
         end
@@ -3725,6 +4236,7 @@ operation("fix.status", "read", "the query", function(ctx, a)
         complete = outputOf(ctx, i, levels) and complete
         for name, level in pairs(levels) do out.output_values[prefix .. name] = level end
     end
+    if next(theirs) ~= nil then ctx:warn("Some of the programmer values belong to another user: " .. table.concat(sortedKeys(theirs), ", ") .. ".") end
     if not complete then out.note = "Some output levels are missing because this station has no access to the DMX universe." end
     return out
 end)
@@ -3786,7 +4298,7 @@ operation("preset.usage", "read", "the search", function(ctx, a)
                 if n > 0 then
                     local names = Json.array({})
                     for _, f in ipairs(sortedKeys(fixtures)) do names[#names + 1] = tonumber(f) or f end
-                    out[#out + 1] = { sequence = seq.no, sequence_name = seq.name, cue = cueText(c.k), cue_name = Obj.name(c.h),
+                    out[#out + 1] = { sequence = seq.no, sequence_name = seq.name, cue = cueText(c.k), cue_name = Cue.name(c.h),
                         part = p.no, values = n, fixtures = names }
                 end
             end
@@ -3826,7 +4338,7 @@ operation("seq.overview", "read", "the overview", function(ctx, a)
                 cue = cueText(c.k), k = c.k, name = props.name, trigger = props.trigger_type,
                 trigger_time = props.trigger_time ~= 0 and props.trigger_time or nil,
                 fade_in = main.fade_in, fade_out = main.fade_out, delay_in = main.delay_in ~= 0 and main.delay_in or nil,
-                delay_out = main.delay_out ~= 0 and main.delay_out or nil, command = main.command, release = props.release,
+                delay_out = main.delay_out ~= 0 and main.delay_out or nil, command = main.command, release = props.release, ["break"] = props["break"],
                 part_count = #props.parts > 1 and #props.parts or nil, has_values = own, print = { props = Cue.propsPrint(props) },
             }
             ctx:work(20)
@@ -3860,7 +4372,7 @@ operation("seq.current", "read", "the query", function(ctx, a)
     else
         -- The console keeps naming the last cue after Off.
         local last = Seq.lastCue(seq.h)
-        if last and Obj.no(last) > 0 then out.last_cue, out.last_cue_name = cueText(math.floor(Obj.no(last) + 0.5)), Obj.name(last) end
+        if last and Obj.no(last) > 0 then out.last_cue, out.last_cue_name = cueText(math.floor(Obj.no(last) + 0.5)), Cue.name(last) end
     end
     return out
 end)
@@ -3928,7 +4440,7 @@ operation("cue.values", "read", "the query", function(ctx, a)
         end
         out.tracked = rowsOut(ctx, rows, function(r, ui) r.from_cue = cueText(from[ui]) end)
         if book.notes.strange and book.notes.strange < k then
-            ctx:warn("Cue " .. cueText(book.notes.strange) .. " has a tracking distance that I cannot read, so I left out its values. They may track into this cue.")
+            ctx:warn("Cue " .. cueText(book.notes.strange) .. " has a tracking distance that I cannot read. Its values are shown here, but they may end before this cue.")
         end
         if book.notes.unreadable and book.notes.unreadable < k then
             ctx:warn("Cue " .. cueText(book.notes.unreadable) .. " holds values that the console does not hand out, so other values may track in from there.")
@@ -3944,27 +4456,14 @@ local function executorAddress(a)
     return "Page " .. integer(a.page, "The page", 1, 9999, 1) .. "." .. integer(a.executor, "The executor", 1, 9999)
 end
 
--- One executor, or nil when nothing is on it.
-local function executorAt(address)
-    local h = Obj.list(address)[1]
-    if h then return h end
-    local ok, g = pcall(function() return GetObject(address) end)
-    return ok and g or nil
-end
-
 local function assignedTo(exec)
     local ok, h = pcall(function() return exec:GetAssignedObj() end)
     return ok and h or nil
 end
 
-local function isRunning(h)
-    local ok, v = pcall(function() return h:HasActivePlayback() end)
-    return ok and v == true
-end
-
 operation("exec.list", "read", "the list", function(ctx, a)
     local page = integer(a.page, "The page", 1, 9999, 1)
-    local h = executorAt("Page " .. page)
+    local h = Obj.at("Page " .. page)
     if not h then fail("not_found", "Page " .. page .. " does not exist.") end
     local out = Json.array({})
     for _, e in ipairs(Obj.children(h)) do
@@ -3972,7 +4471,7 @@ operation("exec.list", "read", "the list", function(ctx, a)
         local target = assignedTo(e)
         if target then
             row.assigned_name, row.assigned_class, row.assigned_no = Obj.name(target), Obj.class(target), Obj.no(target)
-            row.is_running = isRunning(e) or isRunning(target)
+            row.is_running = Seq.runs(e) or Seq.runs(target)
         end
         if row.assigned_class or row.name then out[#out + 1] = row end
         ctx:work(5)
@@ -4001,15 +4500,52 @@ operation("dmx.value", "read", "the query", function(_, a)
     return { universe = universe, address = address, value_percent = v }
 end)
 
+-- What is on stage, for the check on a real console (ma3_mcp/test_endpoints.py): where the output of each channel
+-- comes from, and the DMX levels as far as this station has some. { ["Dimmer of fixture 1"] = text, ["DMX 1.12"] =
+-- level }.  Second result: how many channels tell that at all
+local function outputNow(ctx, universes)
+    local out, readable = {}, 0
+    for channel = 0, Channel.count() do
+        if pcall(function() assert(GetRTChannel(GetUIChannel(channel).rt_index).info) end) then readable = readable + 1 end
+        for _, ui in ipairs({ channel, channel + Value.RELATIVE }) do
+            local source, c = Channel.source(ui), Channel.info(ctx, ui)
+            if source then
+                out[c.attribute .. " of fixture " .. tostring(c.fixture) .. (ui % 1 ~= 0 and " (relative)" or "")] = tostring(Obj.class(source)) .. " " .. tostring(Obj.addr(source))
+            end
+        end
+        ctx:work(3)
+    end
+    for _, universe in ipairs(type(universes) == "table" and universes or {}) do
+        local ok, levels = pcall(function() return GetDMXUniverse(universe, true) end)
+        for address, level in pairs(ok and type(levels) == "table" and levels or {}) do
+            if tonumber(address) and (tonumber(level) or 0) > 0 then out["DMX " .. universe .. "." .. address] = round(level) end
+        end
+    end
+    return out, readable
+end
+
+operation("output.read", "read", "the query", function(ctx, a)
+    local out, readable = outputNow(ctx, a.universes)
+    return { output = out, readable = readable }
+end)
+
 
 -- ---- change log -------------------------------------------------------------
 
 operation("log.read", "read", "the change log", function(ctx, a)
     local limit = integer(a.limit, "The limit", 1, 500, 20)
     local out = Json.array({})
-    local all = Log.all(ctx)
-    for i = 1, math.min(limit, #all) do out[i] = all[i] end
-    return { changes = out, total = #all, file = Files.changes, showfile = Station.network("ShowFile") }
+    local newest, total = Log.newest(ctx, limit)
+    for i, change in ipairs(newest) do
+        out[i] = {}
+        for key, v in pairs(change) do out[i][key] = v end
+        for _, key in ipairs({ "written", "taken_back", "to_take_back" }) do -- without the long lists for the undo
+            local short = out[i][key] and Json.array({})
+            for j, w in ipairs(out[i][key] or {}) do short[j] = { cue = w.cue, why = w.why, values = w.values } end
+            out[i][key] = short
+        end
+    end
+    return { changes = out, total = total, file = Files.changes, showfile = Station.network("ShowFile") }
 end)
 
 
@@ -4017,12 +4553,13 @@ end)
 
 local LIVE = "These values are on stage now, because this uses the live programmer. Clear them with ma3_clear_programmer as soon as they are stored."
 local TAKE_BACK = " Some of the values may be on stage already. ma3_clear_programmer takes them back; it works in every mode."
+local ONLY_ONE = "MA3 keeps only one value for each channel, the one that was set last"
 
 local function needNormal()
-    local env = Preview.name()
+    local env = Prog.environment()
     if env ~= nil and env ~= "Normal" then
         fail("in_preview", "This station is in " .. env .. ", so this would not go to the live programmer. Nothing was changed. "
-            .. "Leave it first (ma3_recover after an interrupted edit, otherwise Preview Off at the console).")
+            .. "Leave it first (ma3_recover after an interrupted edit, otherwise " .. env .. " Off at the console).")
     end
     Profile.check()
 end
@@ -4034,22 +4571,112 @@ local function setOf(list)
     return set
 end
 
--- The programmer values of some fixtures.
-local function rowsOfFixtures(ctx, set)
-    local rows = {}
+local function union(a, b)
+    local out = {}
+    for key in pairs(a) do out[key] = true end
+    for key in pairs(b) do out[key] = true end
+    return out
+end
+
+-- All channels of these (sub)fixtures, as a set.
+local function channelsOn(ctx, set)
+    local out = {}
     for sf in pairs(set) do
-        for _, ui in ipairs(Channel.list(ctx, sf)) do
-            local v = progRow(ui)
-            if v then rows[ui] = v end
-            ctx:work(1)
-        end
+        for _, ui in ipairs(Channel.list(ctx, sf)) do out[ui] = true end
+        ctx:work(1)
+    end
+    return out
+end
+
+-- What the programmer shows on these channels, as a table of values.
+local function rowsOn(ctx, channels)
+    local rows = {}
+    for channel in pairs(channels) do
+        Prog.read(rows, channel)
+        ctx:work(1)
     end
     return rows
+end
+
+-- Finds the channels that these values are for, and returns all of them as a set.
+--   list:   the selected (sub)fixtures;  text: what to call them in a message
+--   values: list of { name, value }. Each one gets "channels", a set
+local function targetsOf(ctx, list, values, text)
+    local targets = {}
+    for _, w in ipairs(values) do
+        local index = attributeIndex(w.name)
+        w.channels = {}
+        for _, sf in ipairs(list) do
+            for _, ui in ipairs(Channel.reached(ctx, sf, index)) do w.channels[ui], targets[ui] = true, true end
+            ctx:work(2)
+        end
+        if next(w.channels) == nil then
+            fail("nothing_applied", "None of the fixtures in " .. text .. " has " .. w.name .. ". ma3_list_attributes shows what a fixture has.")
+        end
+    end
+    return targets
+end
+
+-- The others of the same activation groups. A command for Pan also activates Tilt, and a store would
+-- take that along without anybody having asked for it.   channels, reach: sets of channels
+local function relatedTo(ctx, channels, reach)
+    local groups, out = {}, {}
+    for ui in pairs(channels) do
+        local group = Channel.group(ctx, ui)
+        if group then groups[group] = true end
+    end
+    for ui in pairs(next(groups) ~= nil and reach or {}) do
+        local group = not channels[ui] and Channel.group(ctx, ui)
+        if group and groups[group] then out[ui] = true end
+        ctx:work(1)
+    end
+    return out
+end
+
+-- For an answer: attribute names of these channels, without those that have a value in the second
+-- table. nil for none.
+local function attributesOf(ctx, channels, without)
+    local names = {}
+    for ui in pairs(channels) do
+        if not (without[ui] or without[ui + Value.RELATIVE]) then names[Channel.info(ctx, ui).attribute] = true end
+    end
+    return next(names) ~= nil and Json.array(sortedKeys(names)) or nil
 end
 
 local function setAttribute(ctx, name, value)
     local level = string.format("%.4f", value):gsub(",", ".")
     ctx:cmd('Attribute "' .. name .. '" At Absolute Percent ' .. level)
+end
+
+-- Tells when values that were set through this server are not in the programmer any more, as a
+-- sentence. nil when all of them are there.   rows: what the programmer shows
+local function lostOnes(ctx, rows)
+    local n, users = 0, {}
+    for ui, mine in pairs(G.ours or {}) do
+        local owner, user = nil, nil
+        if rows[ui] then owner, user = Prog.owner(ctx, ui, rows[ui]) end
+        if not mine.stored and (not rows[ui] or owner == "not ours") then n, users[user or "somebody else"] = n + 1, true end
+    end
+    if n == 0 then return nil end
+    return (n == 1 and "One value that you set is" or n .. " values that you set are") .. " gone, because " .. table.concat(sortedKeys(users), " and ")
+        .. " set or cleared the same channels after you. " .. ONLY_ONE .. "."
+end
+
+-- Who else has values on these channels in the live programmer. Setting one of them takes it away from
+-- that user, and it does not come back when we clear ours. Returns nil when nobody has, otherwise a
+-- text: "Operator has 3 values on these channels in the programmer, for example Pan of fixture 2". The
+-- second result tells whether some of them are relative ones.   what: "channels" or "fixtures"
+local function othersOn(ctx, channels, what)
+    local n, users, example, relative = 0, {}, nil, false
+    for ui, v in pairs(rowsOn(ctx, channels)) do
+        local owner, user = Prog.owner(ctx, ui, v)
+        if owner == "not ours" then
+            n, users[user], example, relative = n + 1, true, example or Channel.info(ctx, ui), relative or ui % 1 ~= 0
+        end
+    end
+    if n == 0 then return nil end
+    return table.concat(sortedKeys(users), ", ") .. " has " .. (n == 1 and "a value" or n .. " values") .. " on these " .. what .. " in the programmer, for example "
+        .. example.attribute .. " of fixture " .. tostring(example.fixture), relative
 end
 
 operation("sel.get", "read", "the query", function(ctx)
@@ -4059,7 +4686,7 @@ operation("sel.get", "read", "the query", function(ctx)
         out[i] = { fid = f.fid, cid = f.cid, name = f.name, patch_index = sf, cell_of = f.parentFid, cell = f.parentFid and f.cell or nil }
         ctx:work(3)
     end
-    return { count = #list, fixtures = out, environment = Preview.name() }
+    return { count = #list, fixtures = out, environment = Prog.environment() }
 end)
 
 operation("sel.set", "program", "the selection", function(ctx, a)
@@ -4082,19 +4709,15 @@ end)
 -- Every value in the programmer, whether the fixture is selected or not.
 operation("prog.scan", "read", "the query", function(ctx)
     local scan = Prog.scan(ctx)
-    local rows = rowsOut(ctx, scan.rows, function(r, ui, v)
-        r.active = v.active
-        r.owner = Prog.owner(ui, v)
-    end)
-    return { rows = rows, active = scan.active, channels_scanned = scan.channels,
-        selection_count = #Selection.list(), environment = Preview.name() }
+    local lost = lostOnes(ctx, scan.rows)
+    if lost then ctx:warn(lost) end
+    return { rows = rowsOut(ctx, scan.rows, ownerOut(ctx)), active = scan.active, channels_scanned = scan.channels,
+        selection_count = #Selection.list(), environment = Prog.environment() }
 end)
 
 -- What the console says about the values it shows, without any interpretation. Only for the check
--- on a real console (ma3_mcp/test_endpoints.py), which has to find out how the values of another
--- user can be told from our own.
---   part: also try to read the programmer as an object. Nobody has tried this yet.
-operation("prog.raw", "read", "the query", function(ctx, a)
+-- on a real console (ma3_mcp/test_endpoints.py).
+operation("prog.raw", "read", "the query", function(ctx)
     local function fields(t)
         local out = {}
         for key, v in pairs(type(t) == "table" and t or {}) do
@@ -4102,58 +4725,40 @@ operation("prog.raw", "read", "the query", function(ctx, a)
         end
         return out
     end
-    local function list()
-        local t = { count = 0, rows = Json.array({}) }
-        function t.add(ui, d)
-            t.count = t.count + 1
-            if t.count > 100 then return end
-            local c = Channel.info(ctx, ui)
-            t.rows[t.count] = { channel = ui, fixture = c.fixture, attribute = c.attribute, value = fields(d), step = fields(d[1]) }
-        end
-        return t
-    end
-    local shown = list()
+    local rows, count = Json.array({}), 0
     for ui = 0, Channel.count() do
-        local ok, d = pcall(GetProgPhaser, ui, false)
-        if ok and type(d) == "table" and not Value.empty(Value.read(d)) then shown.add(ui, d) end
+        local shown = {}
+        local d = Prog.read(shown, ui)
+        if next(shown) ~= nil then
+            count = count + 1
+            local c, source = Channel.info(ctx, ui), Channel.source(ui)
+            if count <= 100 then
+                rows[count] = { channel = ui, fixture = c.fixture, attribute = c.attribute, value = fields(d), step = fields(d[1]),
+                    source = source and tostring(Obj.class(source)) .. " " .. tostring(Obj.addr(source)) or nil }
+            end
+        end
         ctx:work(1)
     end
-    local out = { environment = Preview.name(), count = shown.count, rows = shown.rows }
-    if a.part then
-        local held = list()
-        local ok, data = pcall(function() return GetPresetData(ProgrammerPart(), false, false) end)
-        local channels = {}
-        for ui, d in pairs(ok and type(data) == "table" and data or {}) do
-            if type(ui) == "number" and type(d) == "table" then channels[ui] = d end
-        end
-        for _, ui in ipairs(sortedKeys(channels)) do
-            held.add(ui, channels[ui])
-            ctx:work(1)
-        end
-        out.part = { count = held.count, rows = held.rows, problem = not ok and tostring(data) or type(data) ~= "table" and "no table" or nil }
-    end
-    return out
+    return { environment = Prog.environment(), count = count, rows = rows }
 end)
 
 operation("prog.value", "read", "the query", function(ctx, a)
-    local fid = integer(a.fixture, "The fixture ID", 0, 999999999)
-    local index = attributeIndex(a.attribute)
-    local sf = Fixture.find(ctx, fid)
-    local known = false
-    for _, i in ipairs(sortedKeys(Fixture.family(ctx, { [sf] = true }))) do
-        local ui = channelOf(i, index)
-        if ui then
-            known = true
-            local v = progRow(ui)
-            if v then
-                return { fixture = fid, attribute = a.attribute, in_programmer = true, value = round(v.steps[1].abs), relative = round(v.steps[1].rel),
-                    active = v.active, preset = Preset.label(ctx, v.link, v.linkHandle), owner = Prog.owner(ui, v),
-                    cell = i ~= sf and Fixture.label(Fixture.info(ctx, i)) or nil }
-            end
+    local list, sf = channelsFor(ctx, a)
+    local out = { fixture = Fixture.info(ctx, sf).fid, attribute = a.attribute, in_programmer = false }
+    for _, ui in ipairs(list) do
+        local rows, c = {}, Channel.info(ctx, ui)
+        Prog.read(rows, ui)
+        for _, place in ipairs(sortedKeys(rows)) do
+            out.in_programmer = true
+            ownerOut(ctx)(out, place, rows[place])
+            valueOut(ctx, out, place, rows[place])
+        end
+        if out.in_programmer then
+            out.cell = c.sf ~= sf and c.fixture or nil
+            break
         end
     end
-    if not known then fail("not_found", "Fixture " .. fid .. " has no attribute " .. a.attribute .. ".") end
-    return { fixture = fid, attribute = a.attribute, in_programmer = false }
+    return out
 end)
 
 -- Works in every mode: an agent that was stopped can still take its values off the stage.
@@ -4162,27 +4767,30 @@ local function clearLive(ctx)
     needNormal()
     Prog.lease(ctx, true)
     ctx.cleaning = true
-    -- What was set through this server and is there now. Stored values are on stage too.
     local mine, n = {}, 0
-    for ui, v in pairs(G.ours or {}) do
-        local shown = progRow(ui)
-        if shown and Value.same(shown, v) then mine[ui], n = shown, n + 1 end
+    for ui, v in pairs(Prog.scan(ctx).rows) do
+        if Prog.owner(ctx, ui, v) == "ours" then mine[ui], n = v, n + 1 end
     end
     ctx:cmd("ClearAll", true)
-    ctx:pause()
-    local scan, other = Prog.scan(ctx), Station.problem()
-    local left = 0
-    for ui, v in pairs(mine) do
-        if scan.rows[ui] and Value.identical(v, scan.rows[ui]) then left = left + 1 end
-    end
-    if n > 0 and left == n and not other then
-        ctx:warn("MA3 said OK, but " .. (n == 1 and "the value that you set is" or "all " .. n .. " values that you set are") .. " still visible, exactly as before. "
-            .. "Either nothing was cleared, or another user has the same on these fixtures. Look at the programmer at the console.")
+    -- The output follows a frame or two later, and with it the answer to whose values these are.
+    local scan, left
+    ctx:waitFor(1, function()
+        scan, left = Prog.scan(ctx), 0
+        for ui, v in pairs(mine) do
+            local now = scan.rows[ui]
+            if now and Value.identical(v, now) and Prog.owner(ctx, ui, now) ~= "not ours" then left = left + 1 end
+        end
+        return left == 0
+    end)
+    local other = Station.problem()
+    if left > 0 and not other then
+        ctx:warn("MA3 said OK, but " .. (n == 1 and "the value that you set is" or (left == n and "all " or left .. " of the ") .. n .. " values that you set are") .. " still visible, exactly as before. "
+            .. "Look at the programmer at the console.")
         return { cleared = "unknown", still_visible = scan.count }
     end
     -- ClearAll empties the programmer of this user, so what is still visible is somebody else's.
-    G.leftAfterClear, G.ours = not other and scan.rows or nil, {}
-    G.lease.dirty = false
+    -- Whoever used it is done with it, so another client need not wait.
+    G.ours, G.lease = {}, nil
     if other then ctx:warn(other) end -- then these are the values of whoever logged in meanwhile
     return { cleared = true, still_visible = not other and scan.count or nil }
 end
@@ -4192,13 +4800,13 @@ operation("prog.clear", "program", "clearing the programmer", clearLive, functio
 operation("prog.set", "program", "setting values", function(ctx, a)
     needNormal()
     local lease = Prog.lease(ctx)
-    local wanted = {}
+    local wanted, what = {}, {}
     for i, pair in ipairs(a.values or {}) do
-        wanted[i] = { name = pair[1], index = attributeIndex(pair[1]), value = percent(pair[2], tostring(pair[1])) }
+        attributeIndex(pair[1])
+        wanted[i] = { name = pair[1], value = percent(pair[2], tostring(pair[1])) }
+        what[i] = pair[1] .. " " .. plain(pair[2])
     end
     if #wanted == 0 then fail("bad_argument", "No values were given.") end
-    local what = {}
-    for i, w in ipairs(wanted) do what[i] = w.name .. " " .. plain(w.value) end
     ctx.summary = "Set " .. table.concat(what, ", ") .. " in the live programmer"
     if a.fixture ~= nil then
         local terms = Selection.parse("Fixture " .. integer(a.fixture, "The fixture ID", 0, 999999999))
@@ -4208,72 +4816,54 @@ operation("prog.set", "program", "setting values", function(ctx, a)
     local list = Selection.list()
     if #list == 0 then fail("nothing_selected", "No fixtures are selected. Call ma3_select first.") end
 
+    local targets = targetsOf(ctx, list, wanted, "the selection")
+    local related = relatedTo(ctx, targets, channelsOn(ctx, Fixture.reach(ctx, setOf(list))))
+    local taken, relative = othersOn(ctx, targets, "channels")
+    if relative then
+        fail("in_use", taken .. ". Some of these are relative, and MA3 would add them to yours. Nothing was set. Ask the operator to clear them first.")
+    elseif taken and not a.override then
+        fail("in_use", taken .. ". " .. ONLY_ONE .. ", so yours would take theirs away for good, also after you clear yours. Nothing was set. "
+            .. "Ask the operator; override=True goes on anyway.")
+    end
+
     lease.dirty, ctx.touched = true, true
     G.ours = G.ours or {}
-    local here = Fixture.family(ctx, setOf(list))
-    local before = rowsOfFixtures(ctx, here)
-    local results, all, none, refused = Json.array({}), {}, {}, {}
+    local results, all, refused = Json.array({}), {}, {}
     local onStage = false -- whether anything of this may be in the programmer by now
     local ok, err = pcall(function()
         for _, w in ipairs(wanted) do
             local set, failed = {}, {}
-            local function count(sf, ui)
-                local f, v = Fixture.info(ctx, sf), progRow(ui)
-                local fixture = f.parentFid or f.fid or ("index " .. sf) -- the cells of a fixture count as one
-                onStage = onStage or v ~= nil
-                if v and #v.steps == 1 and Value.near(v.steps[1].abs, w.value) then
+            for _, ui in ipairs(sortedKeys(w.channels)) do
+                Station.check() -- this goes to the programmer of whoever is logged in here
+                -- Not with a command: that would also activate the others of the group, see targetsOf.
+                local done = pcall(function() SetProgPhaser(ui, { { absolute = w.value } }) end)
+                onStage = onStage or done
+                local rows, c = {}, Channel.info(ctx, ui)
+                Prog.read(rows, ui)
+                local f, v = Fixture.info(ctx, c.sf), rows[ui]
+                local fixture = f.parentFid or f.fid or ("index " .. c.sf) -- the cells of a fixture count as one
+                if v and v.active and #v.steps == 1 and Value.near(v.steps[1].level, w.value) then
                     set[fixture], all[fixture], G.ours[ui] = true, true, v
                 else
                     failed[fixture] = true
                 end
-            end
-            for _, sf in ipairs(list) do
-                local ui = channelOf(sf, w.index)
-                if ui then
-                    Station.check() -- this goes to the programmer of whoever is logged in here
-                    pcall(function() SetProgPhaser(ui, { { absolute = w.value } }) end)
-                    count(sf, ui)
-                end
                 ctx:work(3)
             end
-            if next(set) == nil and next(failed) == nil then
-                -- The attribute may be on the cells of the fixtures. The command line reaches those.
-                local was = onStage
-                onStage = true
-                setAttribute(ctx, w.name, w.value)
-                ctx:pause()
-                onStage = was
-                for sf in pairs(here) do
-                    local ui = channelOf(sf, w.index)
-                    if ui then count(sf, ui) end
-                    ctx:work(3)
-                end
-            end
-            if next(set) == nil then
-                local list = next(failed) == nil and none or refused
-                list[#list + 1] = w.name
-            end
+            if next(set) == nil then refused[#refused + 1] = w.name end
             results[#results + 1] = { attribute = w.name, value = w.value, fixtures_set = countKeys(set), not_confirmed = next(failed) and countKeys(failed) or nil }
-        end
-        -- The console adds values by itself, for example the other colors of a mix.
-        for ui, v in pairs(rowsOfFixtures(ctx, here)) do
-            if not before[ui] or not Value.identical(before[ui], v) then G.ours[ui] = v end
-        end
-        if #none > 0 then
-            fail("nothing_applied", "None of the " .. #list .. " selected fixtures has " .. table.concat(none, ", ") .. ". ma3_list_attributes shows what a fixture has.",
-                { results = results })
         end
         if #refused > 0 then
             fail("not_applied", "MA3 did not set " .. table.concat(refused, ", ") .. " to a fixed value on any of the " .. #list
-                .. " selected fixtures. A phaser may be running on them. Clear the programmer and look at it at the console.", { results = results })
+                .. " selected fixtures. Clear the programmer and look at it at the console.", { results = results })
         end
     end)
     if not ok then
         if type(err) == "table" and onStage then err.message = err.message .. TAKE_BACK end
         error(err, 0)
     end
+    if taken then ctx:warn(taken:gsub(" has ", " had ", 1) .. ". " .. ONLY_ONE .. ", so these are gone now. Tell the operator.") end
     ctx:warn(LIVE)
-    return { results = results, fixtures_set = countKeys(all), selection_count = #list }
+    return { results = results, fixtures_set = countKeys(all), selection_count = #list, untouched = attributesOf(ctx, related, G.ours) }
 end)
 
 
@@ -4298,13 +4888,6 @@ local function backupInfo(b)
     return { sequence = b.sequence, cue = cueText(b.cue) }
 end
 
-local function union(a, b)
-    local out = {}
-    for key in pairs(a) do out[key] = true end
-    for key in pairs(b) do out[key] = true end
-    return out
-end
-
 -- Tells when this cue is the next one to play.
 local function noteNext(ctx, seq, k)
     local playing, current = Seq.playing(ctx, seq, true)
@@ -4322,10 +4905,9 @@ local function fieldsOf(props)
     for _, pair in ipairs(Cue.FLAGS) do out[pair[1]] = props[pair[1]] or "" end
     for _, p in ipairs(props.parts or {}) do
         local n = math.floor(p.part) .. " "
-        for _, name in ipairs({ "name", "command", "tracking_distance" }) do out[n .. name] = p[name] or "" end
-        for _, pair in ipairs(Cue.TIMES) do
-            out[n .. pair[1]] = p[pair[1]] or (p.linked and p.linked[pair[1]]) or "None"
-        end
+        out[n .. "name"] = Cue.given(p.name)
+        for _, name in ipairs({ "command", "tracking_distance" }) do out[n .. name] = p[name] or "" end
+        for _, pair in ipairs(Cue.TIMES) do out[n .. pair[1]] = p[pair[1]] or (p.linked and p.linked[pair[1]]) or 0 end
     end
     return out
 end
@@ -4354,12 +4936,28 @@ local function fieldNames(a, b)
     return namesOf(different)
 end
 
--- The page of a cue from a snapshot, see Book.
-local function pageOf(k, snap)
-    if not snap then return nil end
-    local flags = { release = snap.props.release ~= nil, breaks = snap.props["break"] ~= nil }
-    for _, p in ipairs(snap.props.parts) do flags[p.part] = p.tracking_distance end
-    return Book.page(k, snap.parts, flags)
+-- A page of a cue from its parts and properties, see Book.   fields: see fieldsOf
+local function pageWith(k, parts, fields)
+    local function flag(name) return fields[name] ~= nil and fields[name] ~= "" and fields[name] or nil end
+    local flags = { release = flag("release") ~= nil, breaks = flag("break"), duplicates = flag("allow_duplicates") ~= nil }
+    for _, p in ipairs(parts) do flags[p.no] = flag(p.no .. " tracking_distance") end
+    return Book.page(k, parts, flags)
+end
+
+-- The same from a snapshot, nil without one.
+local function pageOf(k, snap) return snap and pageWith(k, snap.parts, fieldsOf(snap.props)) or nil end
+
+-- Which of these values nobody will see, because a higher part of the cue has another one for the same
+-- channel: how many, and the number of that part.
+--   expected: see Edit.verify;  parts: the parts of the cue after the store
+local function hiddenOnes(expected, no, parts)
+    local n, by = 0, nil
+    for ui, e in pairs(expected) do
+        local top
+        for _, p in ipairs(parts) do if p.no > no and p.rows[ui] then top = p end end
+        if top and not e.optional and not Book.same(top.rows[ui], e.value) then n, by = n + 1, top.no end
+    end
+    return n, by
 end
 
 -- One cue or part that is stored, from the live programmer or in Preview:
@@ -4368,32 +4966,45 @@ end
 --   live:      it comes from the live programmer
 --   snap:      the cue before, nil for a new one;  backup: the copy of it
 --   known:     whether the client knows what was in the cue
---   follower:  with Cue Only the cue behind it: { k, snap, backup }, nil when there is none
 --   joins:     the entry before it in the same request created the cue, and this is one more part for
 --              it. Both are one change.   entry: its change log entry
---   expected:  what has to be in the cue, see Edit.verify;  others: the same
---   start:     what was visible in Preview before this request put anything in
+--   expected:  what has to be in the cue, see Edit.verify
 --   removed:   channels that an overwrite takes out of the cue
 --   edit:      what it does to the sequence, see Stage
+--   hidden:    function(book) that tells the number of a higher part of the cue that would keep other values
+--              for the same channels, or nil. They would win, see besides in Book. A second store takes them out
+--   again:     function that puts the values into the programmer once more, for a second store. nil when
+--              that is not possible
 -- commit adds
---   after, followerAfter: both cues as this edit left them;  entry: see above
+--   after:     the cue as this edit left it;  entry: see above
+--   behind:    cues behind it into which MA3 can write something by itself, see behindCue
 
 -- What is known as soon as the values are.
 local function setExpected(ctx, item, expected)
     item.expected, item.removed = expected, {}
-    local rows, elsewhere, unknown = {}, {}, Book.unknown()
-    for ui, e in pairs(expected) do rows[ui] = e.value or unknown end
-    for _, p in ipairs(item.snap and item.mode == "overwrite" and item.snap.parts or {}) do
+    local rows, elsewhere = {}, {}
+    for ui, e in pairs(expected) do rows[ui] = e.value end
+    for _, p in ipairs(item.snap and item.snap.parts or {}) do
+        local gone = p.no == item.part and (item.mode == "overwrite" and p.rows or Channel.displaced(ctx, p.rows, rows)) or {}
         for ui in pairs(p.rows) do
-            if p.no ~= item.part then elsewhere[ui] = true elseif not expected[ui] then item.removed[ui] = true end
+            if p.no ~= item.part then elsewhere[ui] = true elseif gone[ui] and not expected[ui] then item.removed[ui] = true end
         end
     end
     for ui in pairs(elsewhere) do item.removed[ui] = nil end
-    function item.edit(book, way)
-        local after = Book.with(book, item.k, Book.stored(ctx, book, item.k, item.part, item.mode, rows))
-        local behind = item.cueOnly and Book.after(book, item.k)
-        if behind then after = Book.with(after, behind.k, Book.kept(ctx, book, behind, rows, way)) end
-        return after
+    function item.hidden(book)
+        local page = Book.stored(ctx, book, item.k, item.part, item.mode, rows)
+        local _, by = hiddenOnes(expected, item.part, page.parts)
+        return not page.duplicates and by or nil
+    end
+    function item.edit(book)
+        local page = Book.stored(ctx, book, item.k, item.part, item.mode, rows)
+        if item.again and item.hidden(book) then
+            local first = page
+            page = Book.stored(ctx, Book.with(book, item.k, first), item.k, item.part, "merge", rows)
+            page.taken = first.taken
+        end
+        local after = Book.with(book, item.k, page)
+        return item.cueOnly and Book.cueOnly(ctx, book, after, item.k) or after
     end
 end
 
@@ -4409,106 +5020,93 @@ local function storeEffect(ctx, seq, item, more)
     return effect
 end
 
--- The channels of some parts, see Cue.values.
-local function channelsOf(parts)
-    local out = {}
-    for _, p in ipairs(parts) do for ui in pairs(p.rows) do out[ui] = true end end
+-- What the first part of cue k has in one book and not in the other: the channels as a set.
+local function addedTo(ctx, before, after, k)
+    local had, out = Book.rows(ctx, before, k), {}
+    for ui in pairs(Book.rows(ctx, after, k)) do if not had[ui] then out[ui] = true end end
     return out
 end
 
--- Cues with a tracking break behind cue k. When something in front of them changes, MA3 writes the
--- old values into them, so that they look as before. Returns { { k, snap }, ... }
-local function breaksBehind(ctx, seq, book, k, channels)
-    local out = {}
-    for _, b in ipairs(Book.breaksBehind(ctx, book, k, channels)) do
-        local h = Cue.find(seq, b)
-        if h then out[#out + 1] = { k = b, snap = Cue.snapshot(ctx, h) } end
+-- Tells when a tracking break does not keep out everything.
+--   later: the cues that look different afterwards, see Book.later.   Returns whether there is one
+local function tellOpen(ctx, book, later)
+    local different, open = {}, {}
+    for _, cue in ipairs(later or {}) do different[cue] = true end
+    for _, page in ipairs(book.pages) do
+        if page.breaks and different[cueText(page.k)] then open[#open + 1] = cueText(page.k) end
     end
-    return out
+    if #open > 0 then
+        ctx:warn("The tracking break in " .. (#open == 1 and "cue " or "cues ") .. table.concat(open, ", ")
+            .. " does not keep out everything, see tracks_into. MA3 ignores it for what an overwrite takes out of a cue, for example, and when a cue is copied, as in an undo.")
+    end
+    return #open > 0
 end
 
 -- For a dry run: tells about the cues with a tracking break that the edit reaches.
---   before, after: the sequence, see Book.apply;  edited: numbers of the cues that the edit is about, as a set
-local function foreseeBreaks(ctx, before, after, edited)
-    local reached = {}
+--   before, after: the sequence, see Book.apply;  edited: number of the cue that the edit is about
+--   later: see tellOpen
+local function foreseeBreaks(ctx, before, after, edited, later)
+    local reached, between = {}, {}
     for _, page in ipairs(after.pages) do
-        if page.breaks and not edited[page.k] and page ~= Book.find(before, page.k) then reached[#reached + 1] = cueText(page.k) end
+        if page.written and page.k ~= edited and page ~= Book.find(before, page.k) and next(addedTo(ctx, before, after, page.k)) ~= nil then
+            table.insert(page.breaks and reached or between, cueText(page.k))
+        end
     end
+    local open = tellOpen(ctx, after, later)
     if #reached > 0 then
         ctx:warn("There is a tracking break in " .. (#reached == 1 and "cue " or "cues ") .. table.concat(reached, ", ")
-            .. ". MA3 should write the old values into it, so that nothing changes from there on. "
-            .. "I cannot see whether the break has a filter; what it does not stop would change later cues as well.")
+            .. ", so MA3 would write the old values into it." .. (open and "" or " That way nothing changes from there on."))
     end
+    if #between > 0 then
+        ctx:warn("MA3 would also write old values into " .. (#between == 1 and "cue " or "cues ") .. table.concat(between, ", ")
+            .. ", because there is a tracking break further behind and this cue has only the absolute or only the relative value of a channel.")
+    end
+    if after.notes.unclear then
+        ctx:warn("The tracking break in cue " .. cueText(after.notes.unclear) .. " is a filter with rules that I cannot read, so I do not know what it stops. "
+            .. "tracks_into is as if it stopped nothing.")
+    end
+end
+
+-- With Cue Only the console takes care of the next cue. Tells what that does not cover.
+--   different: channels that look different in a later cue
+local function tellCueOnly(ctx, item, different)
+    local gone, other = 0, 0
+    for ui in pairs(different) do if item.removed[ui] then gone = gone + 1 else other = other + 1 end end
+    if gone > 0 then
+        ctx:warn("cue_only does not keep the values that a store takes out of a cue. " .. gone .. " of them are missing in the cues behind it as well, see tracks_into.")
+    end
+    if other > 0 then
+        ctx:warn("cue_only only keeps the next cue as it was. Others look different, because of a tracking distance, see tracks_into.")
+    end
+end
+
+local function tellHidden(ctx, n, by, where)
+    if n == 0 then return end
+    ctx:warn(n .. (n == 1 and " value" or " values") .. " in " .. where .. " cannot be seen on stage: part " .. by .. " of this cue has other values for the same attributes, and the highest part counts. "
+        .. "Both are there because \"Allow Duplicates\" is on for this cue.")
 end
 
 -- For a dry run: which later cues would look different.
 --   done: the edits of the same request that come first
 local function foresee(ctx, seq, item, done)
     local before = Book.open(ctx, seq)
-    local way = Book.ways(before)[1]
-    for _, step in ipairs(done or {}) do before = Book.apply(ctx, before, step, way) end
-    local after, behind = Book.apply(ctx, before, item, way), item.cueOnly and Book.after(before, item.k)
-    if not behind then
-        foreseeBreaks(ctx, before, after, { [item.k] = true })
-        return Book.later(ctx, before, after, item.k)
+    for _, step in ipairs(done or {}) do before = Book.apply(ctx, before, step) end
+    local after = Book.apply(ctx, before, item)
+    local later, different = Book.later(ctx, before, after, item.k)
+    if item.snap and item.snap.props.allow_duplicates then
+        local n, by = hiddenOnes(item.expected, item.part, item.snap.parts)
+        tellHidden(ctx, n, by, item.where)
     end
-    local old, except, new, gone = Book.look(ctx, before, behind.k, union(item.expected, item.removed), way), {}, 0, 0
-    for ui in pairs(item.expected) do if not old[ui] then except[ui], new = true, new + 1 end end
-    for ui in pairs(item.removed) do if old[ui] and old[ui].k == item.k then except[ui], gone = true, gone + 1 end end
-    if new > 0 then
-        ctx:warn("Cue " .. cueText(behind.k) .. " has no value yet for " .. new .. " channels of " .. item.where .. ", so with cue_only MA3 would write default values for them into cue "
-            .. cueText(behind.k) .. ".")
-    end
-    if gone > 0 then
-        ctx:warn("The overwrite would take " .. gone .. " channels out of " .. item.where .. ". I do not know whether cue_only keeps their values for cue "
-            .. cueText(behind.k) .. ". The result of the real edit tells.")
-    end
-    local later = Book.later(ctx, before, after, item.k, except)
-    if later then
-        ctx:warn("cue_only only keeps the next cue as it was. Others would look different, because of a tracking distance. See tracks_into.")
-    end
+    foreseeBreaks(ctx, before, after, item.k, later)
+    if item.cueOnly then tellCueOnly(ctx, item, different) end
     return later
-end
-
--- The cue behind cue k with its content, nil at the end. Cue Only writes into it.
-local function nextCue(ctx, seq, k)
-    local c = Seq.following(seq, k)
-    return c and { k = c.k, snap = Cue.snapshot(ctx, c.h) } or nil
-end
-
--- What changed for the cues behind a cue that was stored with Cue Only, although it should keep
--- them as they are. The console only takes care of the next one.   before, after: see Book
-local function checkCueOnly(ctx, item, before, after, out)
-    local follower, channels, way = item.follower, union(item.expected, item.removed), Book.ways(before)[1]
-    local old, now = Book.look(ctx, before, follower.k, channels, way), Book.look(ctx, after, follower.k, channels, way)
-    local leaks, defaults, new = 0, 0, {}
-    for ui in pairs(channels) do
-        local a, b = old[ui], now[ui]
-        if b and not a and b.k == follower.k then
-            defaults, new[ui] = defaults + 1, true
-        elseif not Book.same(a and a.v, b and b.v) then
-            leaks = leaks + 1
-        end
-    end
-    local changed = not item.followerAfter or item.followerAfter.print.values ~= follower.snap.print.values
-    out.next_cue = { cue = cueText(follower.k), changed = changed, k = changed and follower.k or nil } -- with k the client forgets it
-    if defaults > 0 then
-        ctx:warn("Cue " .. cueText(follower.k) .. " had no value for " .. defaults .. " of these channels, so MA3 wrote default values for them into cue " .. cueText(follower.k) .. " (cue_only).")
-    end
-    out.tracks_into = Book.later(ctx, before, after, item.k, new)
-    if leaks > 0 then
-        ctx:warn("cue_only did not keep " .. leaks .. " values as they were for cue " .. cueText(follower.k)
-            .. ". Check the cues in tracks_into, and undo this change if they do not look right.")
-    elseif out.tracks_into then
-        ctx:warn("cue_only only keeps the next cue as it was. Others look different now, because of a tracking distance. "
-            .. "Check the cues in tracks_into, and undo this change if they do not look right.")
-    end
 end
 
 -- What this edit left in a cue. Somebody else can change the cue in the same moment, right after
 -- the store. That must not count as part of the edit: an undo would throw it away.
 --   now, was:  snapshots of the cue
---   mine:      function(part number, channel): whether this edit can have changed it
+--   mine:      function(part number, channel, value): whether this edit can have changed it. value is
+--              nil when it is gone
 --   fields:    the properties that this edit left, see fieldsOf; nil when that is not known
 -- Returns now without the work of others, and whether there was any.
 local function withoutOthers(ctx, now, was, mine, fields)
@@ -4518,7 +5116,7 @@ local function withoutOthers(ctx, now, was, mine, fields)
         local old, rows = before[p.no] and before[p.no].rows or {}, {}
         before[p.no] = nil
         for ui, v in pairs(p.rows) do
-            if mine(p.no, ui) or (old[ui] and Value.stored(old[ui], v)) then rows[ui] = v else rows[ui], others = old[ui], true end
+            if (old[ui] and Value.stored(old[ui], v)) or mine(p.no, ui, v) then rows[ui] = v else rows[ui], others = old[ui], true end
         end
         for ui, v in pairs(old) do
             if not p.rows[ui] and not mine(p.no, ui) then rows[ui], others = v, true end
@@ -4542,27 +5140,126 @@ end
 
 local OTHERS = "Something else changed in %s at the same moment (%s), probably by somebody at the console. That is not part of this change. Read the cue again."
 
--- What MA3 wrote into cues with a tracking break: { { cue, values, new, k }, ... }, nil for nothing.
---   new:    how many of the values are for channels that had no value there. Then nobody knows what it
---           writes, probably the default value
---   breaks: from breaksBehind. Each one gets "after", without what somebody else did there
---   book:   the sequence before the edit;  mine: see withoutOthers
-local function keptByBreaks(ctx, seq, book, breaks, mine)
-    local out = Json.array({})
-    for _, b in ipairs(breaks) do
+-- MA3 also writes into cues that nobody named, so that they go on looking as they did, see Book. What
+-- ma3_undo_change needs to know about that is in the change log:
+--   behind:     numbers of the cues with a tracking break that the change could reach
+--   written:    what it wrote, a list of { cue, k, why, values, releases, rows }.   why: "cue_only", "break"
+--               for a cue with a tracking break, or "between" for one in front of that, see Book.apply
+--   taken_back: only for an undo: what it took out of such cues again, a list of { cue, k, why, values, rows,
+--               backup, print }, with a copy of the cue from before that and its fingerprint afterwards
+--   to_take_back: only for an undo that could not do all of that: what is still to do, like written
+--   expected:   only until the change is done: the cues that it can write into, a list of { k, print }
+-- rows is a text with a note about each value, see noteOf.
+
+local MOST_NOTES = 4000 -- values per cue that are noted
+
+local function hashOf(v) return string.format("%08x", Hash.crc32(Value.canon(v))) end
+
+-- How a cue looked for one channel, in short. e: see Book.look, nil for nothing
+local function lookNote(e) return e and hashOf(e.v) or "-" end
+
+-- The note about one value: its channel ("12", "12r" for a relative one) and a checksum. The checksum
+-- also tells when the patch changed since, and the channel is another one now.
+local function noteOf(ctx, ui, v)
+    local c = Channel.info(ctx, ui)
+    return string.format("%d%s:%08x", c.ui, ui % 1 ~= 0 and "r" or "", Hash.crc32(tostring(c.fixture) .. " " .. c.attribute .. " " .. Value.canon(v)))
+end
+
+-- What is in the first part of a cue now and was not there before, as an entry of written, or nil. The
+-- other way round it tells what was taken out.   was, now: snapshots
+--   before: the sequence before, see Book. MA3 does not think of tracking distances for a tracking
+--           break, so what it writes is not always what the cue looked like. The note then has a "~" with
+--           the look
+local function difference(ctx, k, was, now, before)
+    local had, new, notes, n, releases = Cue.rowsOf(was, Cue.first(was)), {}, {}, 0, 0
+    for ui, v in pairs(Cue.rowsOf(now, Cue.first(now))) do if not had[ui] then new[ui] = v end end
+    if next(new) == nil then return nil end
+    local look = before and Book.look(ctx, before, k, new) or {}
+    for ui, v in pairs(new) do
+        n, releases = n + 1, releases + (v.release and 1 or 0)
+        if n <= MOST_NOTES then
+            notes[n] = noteOf(ctx, ui, v)
+            if before and not Book.same(look[ui] and look[ui].v, not v.release and v or nil) then notes[n] = notes[n] .. "~" .. lookNote(look[ui]) end
+        end
+        ctx:work(1)
+    end
+    return { cue = cueText(k), k = k, values = n, releases = releases > 0 and releases or nil, rows = n <= MOST_NOTES and table.concat(notes, " ") or nil }
+end
+
+-- A cue behind the edited one, as it is before the edit.   why: see written
+local function behindCue(ctx, k, h, why) return { k = k, why = why, snap = Cue.snapshot(ctx, h) } end
+
+-- The cues behind cue k that MA3 can write into because of a tracking break, added to a list.
+--   channels: see Book.noticed
+local function breaksBehind(ctx, seq, book, k, channels, out)
+    out = out or {}
+    for _, b in ipairs(Book.breaksBehind(ctx, book, k, channels)) do
+        local h = Cue.find(seq, b)
+        if h then out[#out + 1] = behindCue(ctx, b, h, Book.find(book, b).breaks and "break" or "between") end
+    end
+    return out
+end
+
+-- Reads these cues again after the edit: each of them gets "after", without what somebody else did there.
+--   mine:   the channels that the edit changed, as a set. One half of a channel is enough, see Value
+--   before: the sequence before the edit, see Book
+local function readBehind(ctx, seq, behind, mine, before)
+    for _, b in ipairs(behind) do
+        local function ours(_, ui, v)
+            local c = math.floor(ui)
+            return (mine[c] ~= nil or mine[c + Value.RELATIVE] ~= nil) and (not v or Book.had(ctx, before, b.k, ui, v))
+        end
         local h = Cue.find(seq, b.k)
-        b.after = h and withoutOthers(ctx, Cue.snapshot(ctx, h), b.snap, mine, fieldsOf(b.snap.props)) or nil
-        local had, got = channelsOf(b.snap.parts), {}
-        for ui in pairs(channelsOf(b.after and b.after.parts or {})) do if not had[ui] then got[ui] = true end end
-        local n = countKeys(got)
-        if n > 0 then
-            local new = n - countKeys(Book.look(ctx, book, b.k, got))
-            out[#out + 1] = { cue = cueText(b.k), values = n, new = new > 0 and new or nil, k = b.k }
-            ctx:warn("Cue " .. cueText(b.k) .. " has a tracking break, so MA3 wrote " .. n .. " values into it to keep it as it was."
-                .. (new > 0 and " It had no value for " .. new .. " of them before." or "") .. " ma3_undo_change does not take them out again.")
+        b.after = h and withoutOthers(ctx, Cue.snapshot(ctx, h), b.snap, ours, fieldsOf(b.snap.props)) or nil
+    end
+end
+
+-- What MA3 wrote into these cues, for the change log.   before: see difference
+local function writtenInto(ctx, behind, before)
+    local out = {}
+    for _, b in ipairs(behind) do
+        local w = b.after and difference(ctx, b.k, b.snap, b.after, before)
+        if w then w.why, out[#out + 1] = b.why, w end
+    end
+    return out
+end
+
+-- The numbers of all cues with a tracking break that an edit of cue k can reach, for the change log.
+local function reachedFrom(book, k)
+    local out = Json.array({})
+    for _, page in ipairs(book.pages) do if page.k > k and page.breaks then out[#out + 1] = page.k end end
+    return #out > 0 and out or nil
+end
+
+-- What MA3 wrote, for an answer.
+local function tellWritten(ctx, written, out)
+    for _, w in ipairs(written) do
+        if w.why == "cue_only" then
+            out.next_cue = { cue = w.cue, changed = true, k = w.k }
+        else
+            out.kept_by_break = out.kept_by_break or Json.array({})
+            table.insert(out.kept_by_break, { cue = w.cue, k = w.k, values = w.values, releases = w.releases })
+            ctx:warn(w.why == "break"
+                and "Cue " .. w.cue .. " has a tracking break, so MA3 wrote " .. w.values .. " values into it that keep it as it was. ma3_undo_change takes them out again."
+                or "MA3 also wrote " .. w.values .. " values into cue " .. w.cue .. ", because there is a tracking break further behind: what tracked into it before this change. ma3_undo_change takes them out again.")
         end
     end
-    return #out > 0 and out or nil
+end
+
+-- Puts what was written into a change log entry that can have some already.
+local function noteWritten(entry, written)
+    if #written == 0 then return end
+    entry.written = entry.written or Json.array({})
+    for _, w in ipairs(written) do
+        local old
+        for _, e in ipairs(entry.written) do if e.k == w.k then old = e end end
+        if old then
+            old.values, old.releases = old.values + w.values, (old.releases or 0) + (w.releases or 0)
+            old.rows = old.rows and w.rows and old.rows .. " " .. w.rows or nil
+        else
+            table.insert(entry.written, w)
+        end
+    end
 end
 
 -- The properties that an edit left in a cue: see withoutOthers.
@@ -4572,10 +5269,28 @@ local function fieldsAfter(record)
     return out
 end
 
+-- Stops when a value that is about to be stored is not in the programmer any more. Somebody else has
+-- set the same channel then.
+local function stillThere(ctx, item)
+    local n, example = 0, nil
+    for ui, e in pairs(item.expected) do
+        if not e.optional then
+            local rows = {}
+            Prog.read(rows, math.floor(ui))
+            local v = rows[ui]
+            if not Value.identical(e.value, v) or (item.live and Prog.owner(ctx, ui, v) == "not ours") then n, example = n + 1, example or ui end
+        end
+    end
+    if n == 0 then return end
+    local c = Channel.info(ctx, example)
+    fail("lost", "Somebody else set " .. (n == 1 and "a value" or n .. " values") .. " on the same channels just now, for example " .. c.attribute .. " of fixture "
+        .. tostring(c.fixture) .. ". " .. ONLY_ONE .. ", so nothing was stored. Try again when they are done.", { retry_safe = true })
+end
+
 -- Stores what is in the programmer to one cue or part, checks the result and writes the change
 -- log. Used for the live programmer and inside Preview.
 local function commit(ctx, seq, item, allowLive)
-    local k, part, snap, follower = item.k, item.part, item.snap, item.follower
+    local k, part, snap = item.k, item.part, item.snap
     local where = item.where .. " in sequence " .. seq.no
     local partExists = false
     for _, p in ipairs(snap and snap.parts or {}) do if p.no == part then partExists = true end end
@@ -4584,14 +5299,24 @@ local function commit(ctx, seq, item, allowLive)
 
     local watched, before = { { k = k, snap = snap } }, Book.open(ctx, seq)
     if snap then before = Book.with(before, k, pageOf(k, snap)) end
+    local follower = item.cueOnly and Seq.following(seq, k)
+    item.behind = {}
+    if follower then item.behind[1] = behindCue(ctx, follower.k, follower.h, "cue_only") end
     if item.cueOnly then watched.next = follower and follower.k or false end
-    if follower then watched[2], before = follower, Book.with(before, follower.k, pageOf(follower.k, follower.snap)) end
     -- With Cue Only something new can start in the cue behind it.
-    item.breaks = breaksBehind(ctx, seq, before, follower and follower.k or k, union(item.expected, item.removed))
+    breaksBehind(ctx, seq, before, follower and follower.k or k, union(item.expected, Book.noticed(ctx, before, item.edit(before), k)), item.behind)
+    for _, b in ipairs(item.behind) do
+        watched[#watched + 1] = b
+        before = Book.with(before, b.k, pageOf(b.k, b.snap))
+    end
+    local twice = item.again and item.hidden(before)
     -- Time has passed since the cue was read.
-    Stage.ready(ctx, seq, watched, function(quick) return storeEffect(ctx, seq, item, { quick = quick }) end, allowLive)
+    local was = Stage.ready(ctx, seq, watched, function(quick) return storeEffect(ctx, seq, item, { quick = quick }) end, allowLive, function()
+        if item.live then needNormal() end -- somebody can switch this station to Preview at any time
+        stillThere(ctx, item)
+    end)
 
-    local entry, target, nextTarget = item.entry, nil, nil
+    local entry, target = item.entry, nil
     local earlier = entry and entry.summary
     if entry then
         -- Undoing any part of a new cue means to delete it, so all of them are one change.
@@ -4602,33 +5327,39 @@ local function commit(ctx, seq, item, allowLive)
         entry = { kind = "cue", summary = "Stored " .. item.what .. " in sequence " .. seq.no .. " " .. item.where, sequence = seq.no,
             new_sequence = seq.h == nil or nil, targets = Json.array({ target }) }
     end
-    if follower then
-        -- With Cue Only the console also writes into the following cue.
-        for _, t in ipairs(entry.targets) do if t.k == follower.k then nextTarget = t end end
-        if not nextTarget then
-            nextTarget = { k = follower.k, part = 0, action = "cue only", before = Cue.record(follower.snap), backup = follower.backup }
-            table.insert(entry.targets, nextTarget)
-        end
-    end
-    Log.begin(ctx, entry)
+    entry.behind = entry.behind or reachedFrom(before, k)
+    Log.begin(ctx, entry, item.behind)
     local stored, verified, report, fields = false, nil, nil, nil
     local ok, err = pcall(function()
         -- Name the part when the cue has several; otherwise leave it to the console.
         local partNo = (part > 0 or (snap and #snap.parts > 1)) and part or nil
-        if item.live then needNormal() end -- somebody can switch this station to Preview at any time
         Edit.store(ctx, seq, k, partNo, mode, item.cueOnly)
         stored = true
         ctx:pause()
+        if twice then
+            item.again()
+            ctx:hold(function()
+                stillThere(ctx, item)
+                Edit.store(ctx, seq, k, partNo, "merge", false)
+            end)
+            ctx:pause()
+        end
         if not seq.h then seq.h = Seq.find(ctx, seq.no) end
-        verified, report = Edit.verify(ctx, seq, k, part, item.expected, Cue.rowsOf(snap, part), mode, item.others or {})
-        local behind = follower and Cue.find(seq, follower.k)
-        item.followerAfter = behind and Cue.snapshot(ctx, behind) or nil
+        verified, report = Edit.verify(ctx, seq, k, part, item.expected, Cue.rowsOf(snap, part), mode)
         local code, message = Edit.problem(report, where, countKeys(item.expected))
         if code then fail(code, message) end
+        if snap and not snap.props.allow_duplicates then
+            local n, by = hiddenOnes(item.expected, part, verified.parts)
+            if n > 0 then
+                -- Sometimes what it takes out of another part leaves garbage there. Nobody can foresee that.
+                fail("stored_wrong", "MA3 said OK, but it left " .. n .. " wrong values for the same attributes in part " .. by .. " of the cue. They win over what was stored in "
+                    .. where .. ". Storing to part " .. by .. " instead avoids that.")
+            end
+        end
         -- A store changes no properties. What a new cue or part starts with is up to the console.
         fields = snap and fieldsOf(snap.props) or { trigger_type = "Go", trigger_time = 0 }
         for key, v in pairs(fieldsOf(verified.props)) do if fields[key] == nil then fields[key] = v end end
-        if item.name then fields[part .. " name"] = Edit.name(ctx, seq, k, part, item.name) or "" end
+        if item.name then fields[part .. " name"] = Cue.given(Edit.name(ctx, seq, k, part, item.name)) end
         for name, v in pairs(item.timing or {}) do fields[part .. " " .. name] = v end
         if item.timing then Edit.timing(ctx, seq, k, part, item.timing) end
         if item.trigger then
@@ -4640,24 +5371,20 @@ local function commit(ctx, seq, item, allowLive)
 
     -- What is there now, for the log and for the next change check. From here on nothing is changed
     -- any more, so a stop would only take the answer away.
-    local was, final, others = ctx.cleaning, nil, false
-    -- Whether this edit can have changed a channel in one of the cues behind it.
-    local function mine(_, ui)
-        return item.expected[ui] ~= nil or item.removed[ui] ~= nil or (report ~= nil and report.foreign[ui] ~= nil)
-    end
+    local wasCleaning, final, others, written = ctx.cleaning, nil, false, {}
     ctx.cleaning = true
-    pcall(function()
+    local okRead, problem = pcall(function()
         local h = seq.h and Cue.find(seq, k)
         local raw = h and Cue.snapshot(ctx, h) or nil
         final = raw
         if raw and verified then
             local first = { props = raw.props, parts = verified.parts, count = verified.count, readable = verified.readable,
                 print = { props = raw.print.props, values = verified.print.values } }
-            -- What somebody put into the Preview programmer meanwhile was stored by this edit.
-            local shown, rows = not item.live and next(report.foreign) and Prog.scan(ctx).rows or {}, Cue.rowsOf(verified, part)
+            local holds = Cue.rowsOf(verified, part)
             final, others = withoutOthers(ctx, first, snap, function(no, ui)
-                if no ~= part then return item.expected[ui] ~= nil end -- MA3 takes a channel out of the other parts
-                return not report.foreign[ui] or (shown[ui] ~= nil and item.start[ui] == nil and Value.same(shown[ui], rows[ui]))
+                -- MA3 takes what is in this part out of the other ones, sometimes both halves of a channel.
+                if no ~= part then return holds[ui] ~= nil or holds[Value.otherHalf(ui)] ~= nil end
+                return not report.foreign[ui]
             end, ok and fields or nil)
             others = others or raw.print.values ~= verified.print.values
         end
@@ -4667,26 +5394,11 @@ local function commit(ctx, seq, item, allowLive)
             ctx:warn(OTHERS:format(where, table.concat(what, ", ")))
         end
         target.after, target.gone = Cue.record(final), not final or nil
-        if nextTarget then
-            if not item.followerAfter then
-                local behind = Cue.find(seq, follower.k)
-                item.followerAfter = behind and Cue.snapshot(ctx, behind) or nil
-            end
-            if item.followerAfter then
-                item.followerAfter = withoutOthers(ctx, item.followerAfter, follower.snap, mine, fieldsOf(follower.snap.props))
-            end
-            nextTarget.after, nextTarget.gone = Cue.record(item.followerAfter), not item.followerAfter or nil
-            if nextTarget.after and nextTarget.after.print.values == nextTarget.before.print.values then
-                -- It was kept as it is by itself, so an undo has nothing to do there.
-                for i, t in ipairs(entry.targets) do if t == nextTarget then table.remove(entry.targets, i) break end end
-            end
-        end
-        item.kept = keptByBreaks(ctx, seq, before, item.breaks, mine)
-        for _, kept in ipairs(item.kept or {}) do
-            entry.kept_by_break = entry.kept_by_break or Json.array({})
-            table.insert(entry.kept_by_break, kept)
-        end
+        readBehind(ctx, seq, item.behind, union(union(item.expected, item.removed), report and report.foreign or {}), before)
+        written = writtenInto(ctx, item.behind, before)
+        noteWritten(entry, written)
     end)
+    if not okRead then ctx:warn("The cue could not be read completely after the store (" .. (type(problem) == "table" and problem.message or tostring(problem)) .. "). Read it again.") end
     -- When a later part of a new cue was not stored, what was stored before stays a change.
     if earlier and not stored then entry.summary = earlier end
     Log.finish(ctx, entry, (ok or (earlier and not stored)) and "done" or "failed")
@@ -4708,10 +5420,10 @@ local function commit(ctx, seq, item, allowLive)
         action = ({ create = "created", merge = "merged", overwrite = "overwritten", ["new part"] = "part added" })[action],
         values = report.stored, change_id = entry.id, new_sequence = entry.new_sequence, backup = backupInfo(target.backup),
         not_stored = report.skipped > 0 and report.skipped or nil,
-        kept_by_break = item.kept,
         -- Without a fingerprint the client has to read the cue before it can change it again.
         print = item.known and final and { props = not final.left and final.print.props or nil, values = final.print.values } or nil,
     }
+    tellWritten(ctx, written, out)
     if report.unlinked > 0 then
         ctx:warn(report.unlinked .. " values in " .. where .. " are stored without the link to their preset, so they will not follow when the preset is changed.")
     end
@@ -4724,19 +5436,31 @@ local function commit(ctx, seq, item, allowLive)
         ctx:warn("MA3 took " .. taken .. " values out of other parts of cue " .. cueText(k)
             .. ". Unless \"Allow Duplicates\" is on, a cue holds each attribute of a fixture only once, in the part it was stored to last.")
     end
-    local after = Book.with(before, k, pageOf(k, final))
-    for _, b in ipairs(item.breaks) do after = Book.with(after, b.k, pageOf(b.k, b.after)) end
+    if mode == "merge" and next(item.removed) ~= nil then
+        ctx:warn("MA3 took " .. countKeys(item.removed) .. " values out of " .. item.where .. " (" .. table.concat(attributesOf(ctx, item.removed, {}), ", ")
+            .. "), because the new ones are another way to say the same thing. A fixture has either pan and tilt or XYZ, for example, and either RGB or HSB.")
+    end
+    if snap and snap.props.allow_duplicates then
+        local n, by = hiddenOnes(item.expected, part, final and final.parts or {})
+        tellHidden(ctx, n, by, item.where)
+    end
+    local after, different = Book.with(before, k, pageOf(k, final)), nil
+    for _, b in ipairs(item.behind) do after = Book.with(after, b.k, pageOf(b.k, b.after)) end
+    out.tracks_into, different = Book.later(ctx, before, after, k)
+    tellOpen(ctx, after, out.tracks_into)
     if follower then
-        checkCueOnly(ctx, item, before, Book.with(after, follower.k, pageOf(follower.k, item.followerAfter)), out)
-    else
-        out.tracks_into = Book.later(ctx, before, after, k)
+        local changed = false
+        for _, w in ipairs(written) do changed = changed or w.k == follower.k end
+        out.next_cue = { cue = cueText(follower.k), changed = changed, k = changed and follower.k or nil } -- with k the client forgets it
+        tellCueOnly(ctx, item, different)
     end
     if not report.readable then
         ctx:warn("The console did not hand out the stored values of " .. where .. ", so they could not be checked. Look at the cue at the console.")
     elseif report.unsure > 0 then
-        ctx:warn(report.unsure .. " values in " .. where .. " could not be checked, because another user has values on the same channels. Read the cue and compare.")
+        ctx:warn(report.unsure .. " values in " .. where .. " are not the ones that were visible in the programmer. Those probably belong to another user. Read the cue and compare.")
     end
-    ctx.cleaning = was
+    Stage.moved(ctx, seq, was, before, after, k, (item.trigger or not snap) and k or nil)
+    ctx.cleaning = wasCleaning
     return out
 end
 
@@ -4751,62 +5475,66 @@ operation("cue.store", "program", "storing", function(ctx, a)
     item.where = "cue " .. cueText(k) .. (item.part > 0 and " part " .. item.part or "")
     Edit.checkTiming(item.timing)
     checkEditable(seq, k)
-    Edit.checkStorePreferences(ctx)
+    Edit.checkStorePreferences()
 
     local scan = Prog.scan(ctx)
+    local lost = lostOnes(ctx, scan.rows)
+    if lost and not a.override then fail("lost", "Nothing was stored. " .. lost .. " Ask the operator; override=True stores the rest.") end
     if scan.active == 0 then
         fail("programmer_empty", scan.count > 0
             and "Nothing was stored: the " .. scan.count .. " values in the programmer are not active any more, because they were stored already. MA3 would write an empty cue. Set the values again."
             or "Nothing was stored: the programmer is empty, so MA3 would write an empty cue.")
     end
-    -- Values of other users can be visible here. The console does not store them, so only
-    -- what was set through this server has to arrive in the cue.
-    local expected, foreign, ours, stored = {}, 0, 0, 0
+    -- The console shows the values of all users, but only stores those of this one.
+    local expected, foreign, stored, removes, users = {}, 0, 0, 0, {}
     for ui, v in pairs(scan.rows) do
-        local owner = Prog.owner(ui, v)
-        if not v.active then
-            if owner == "ours" then stored = stored + 1 end
-        elseif owner == "not ours" then
-            foreign = foreign + 1
+        local owner, user = Prog.owner(ctx, ui, v)
+        if owner == "not ours" then
+            if v.active then foreign, users[user] = foreign + 1, true end
+        elseif not v.active then
+            stored = stored + 1
         else
             expected[ui] = { value = v, optional = owner ~= "ours" }
-            if owner == "ours" then ours = ours + 1 end
+            if v.remove then removes = removes + 1 end
         end
     end
+    users = table.concat(sortedKeys(users), ", ")
     if next(expected) == nil then
-        fail("programmer_empty", "Nothing was stored: the " .. foreign .. " values that are visible were still there after your last clear, so they belong to another user.")
-    elseif ours == 0 and stored > 0 then
-        fail("programmer_empty", "Nothing was stored: your " .. stored .. " values were stored already and are not active any more. The " .. countKeys(expected)
-            .. " active values that are visible were not set through this server, so they may belong to another user. Set your values again.")
+        fail("programmer_empty", "Nothing was stored: " .. (stored > 0 and "your " .. stored .. " values were stored already and are not active any more, and " or "")
+            .. "the " .. (foreign == 1 and "value that is visible belongs" or foreign .. " values that are visible belong") .. " to " .. users .. ". Set your values again.")
+    elseif removes > 0 then
+        fail("not_supported", "Nothing was stored: " .. removes .. " values in the programmer would take something out of the cue (At Remove). I cannot check that. Store them at the console.")
+    end
+    if next(Channel.displaced(ctx, expected, expected)) ~= nil then
+        fail("conflict", "Nothing was stored: the programmer holds two ways to say the same thing for a fixture, for example Pan and XYZ, or RGB and HSB. "
+            .. "MA3 would keep only one of them. Clear the programmer and set the values again, only one kind.")
     end
 
     local h = Cue.find(seq, k)
     item.snap = h and Cue.snapshot(ctx, h) or nil
-    if ours == 0 and item.mode == "overwrite" and item.snap and (item.snap.count > 0 or not item.snap.readable) then
-        fail("programmer_empty", "Nothing was stored: none of the " .. countKeys(expected) .. " visible values was set through this server. If they belong to another user, MA3 stores nothing, "
-            .. "and this overwrite would empty the cue. Set the values with ma3_set_attribute first, or use ma3_set_cue_values.")
-    end
     setExpected(ctx, item, expected)
     local problem, known = Cue.guard(seq, k, item.snap, a.seen, a.override, "values", a.dry_run)
     item.known = known
     local effect = storeEffect(ctx, seq, item)
+    local hidden = item.hidden(Book.open(ctx, seq))
+    hidden = hidden and "Nothing was stored: part " .. hidden .. " of cue " .. cueText(k) .. " has other values for some of these channels. MA3 would not take all of them out of it, "
+        .. "and there they win over what is stored in " .. item.where .. ". Store to part " .. hidden .. " instead, or use ma3_set_cue_values or ma3_apply_preset_to_cue, which take care of that."
     local out = sequenceHead(seq)
     if a.dry_run then
         out.dry_run, out.cue, out.exists, out.values, out.removes = true, cueText(k), item.snap ~= nil, countKeys(expected), countKeys(item.removed)
-        out.would_stop, out.live_effect = problem and problem.message or nil, effect
+        out.would_stop, out.live_effect = problem and problem.message or hidden, effect
         out.tracks_into = foresee(ctx, seq, item)
         return out
     end
+    if hidden then fail("conflict", hidden) end
     if not a.allow_live then Stage.stopIfLive(effect) end
 
     ctx:openUndo("MCP: store cue " .. cueText(k))
-    item.follower = item.cueOnly and nextCue(ctx, seq, k) or nil
-    if a.backup ~= false then
-        item.backup = Backup.copy(ctx, seq, k, item.snap)
-        if item.follower then item.follower.backup = Backup.copy(ctx, seq, item.follower.k, item.follower.snap) end
-    end
+    if a.backup ~= false then item.backup = Backup.copy(ctx, seq, k, item.snap) end
     local r = commit(ctx, seq, item, a.allow_live)
+    for ui, mine in pairs(G.ours or {}) do if expected[ui] then mine.stored = true end end
     for key, v in pairs(r) do out[key] = v end
+    if lost then ctx:warn(lost) end
     if r.not_stored then
         ctx:warn(r.not_stored .. " values that were visible are not in the cue. They probably belong to another user.")
     end
@@ -4863,112 +5591,138 @@ local function checkItem(ctx, seq, it, a, planned)
     return item
 end
 
--- Puts one look into the Preview programmer and adds to build what the cue has to hold:
---   build.family: fixtures used;  build.want[channel]: { value, link } as asked for
-local function applyLook(ctx, pv, look, build)
-    local list = Selection.apply(ctx, look.terms)
-    if #list == 0 then fail("not_found", "\"" .. look.text .. "\" selects no fixtures.") end
-    local here = Fixture.family(ctx, setOf(list))
-    pv.touch(here)
-    for sf in pairs(here) do build.family[sf] = true end
-    -- A value of another user that was visible from the start can hide ours on that channel.
-    local function hidden(ui, v) return pv.start[ui] ~= nil and Value.identical(pv.start[ui], v) end
+-- Whether the programmer still holds this value just as it was set. now can be nil.
+local function kept(v, now) return Value.identical(v, now) and Value.looksSame(v, now) end
 
-    for _, p in ipairs(look.presets) do
-        ctx:cmd("At Preset " .. p.ref)
-        ctx:pause()
-        local rows, attributes, unsure = rowsOfFixtures(ctx, here), {}, false
-        for ui, v in pairs(rows) do
-            if Value.follows(v, p.addr) then
-                build.want[ui] = { link = p.addr }
-                attributes[Channel.info(ctx, ui).attribute] = true
-            end
-        end
-        local blind = next(attributes) == nil
-        for ui, v in pairs(rows) do
-            if not Value.follows(v, p.addr) and hidden(ui, v) then
-                -- What the preset does to the other fixtures, it does to this one too. When all
-                -- of it is hidden, the cue will show what it did.
-                if attributes[Channel.info(ctx, ui).attribute] or (blind and not build.want[ui]) then
-                    build.want[ui] = { link = p.addr, hidden = true }
-                end
-                unsure = true
-            end
-        end
-        if blind and not unsure then
-            fail("nothing_applied", "Preset " .. p.ref .. " (" .. tostring(p.name) .. ") has no values for " .. look.text .. ".")
+-- Takes out of the Preview programmer what a command activated without being asked for, and puts back
+-- what it changed: one for Pan also activates Tilt, and one for red makes green and blue lose the
+-- link to their preset.
+--   reach:  the channels that the command can have set, as a set;  before: their values until then
+--   want:   what the programmer should hold: { [channel] = { value, preset } }
+local function tidy(ctx, reach, before, want)
+    local extra, lost = {}, {}
+    for ui, v in pairs(rowsOn(ctx, reach)) do
+        if not want[ui] and v.active and not Value.identical(v, before[ui]) then extra[ui] = true end
+    end
+    if next(extra) ~= nil then Prog.takeOff(ctx, extra) end
+    local rows = rowsOn(ctx, reach)
+    for ui, w in pairs(want) do
+        if w.preset and reach[math.floor(ui)] and not kept(w.value, rows[ui]) then
+            lost[w.preset] = lost[w.preset] or {}
+            lost[w.preset][ui] = true
         end
     end
+    for _, ref in ipairs(sortedKeys(lost)) do
+        Prog.each(ctx, lost[ref], function(names) ctx:cmd("Attribute " .. names .. " At Preset " .. ref) end)
+    end
+end
 
-    for _, w in ipairs(look.values) do setAttribute(ctx, w.name, w.value) end
-    if #look.values > 0 then ctx:pause() end
-    local rows = rowsOfFixtures(ctx, here)
-    for _, w in ipairs(look.values) do
-        local n = 0
-        for ui, v in pairs(rows) do
-            local c = Channel.info(ctx, ui)
-            if lower(c.attribute) == lower(w.name) then
-                n = n + 1
-                local near = Value.near(v.steps[1].abs, w.value)
-                if near and #v.steps == 1 then
-                    build.want[ui] = {}
-                elseif hidden(ui, v) then
-                    build.want[ui] = { value = { steps = { { abs = w.value } } } }
-                elseif near then
-                    -- MA3 puts a value into the first step of a phaser that is there already.
-                    fail("not_applied", w.name .. " of fixture " .. tostring(c.fixture) .. " would not be a fixed value but a phaser with " .. #v.steps
-                        .. " steps, because a phaser is running on it or came with a preset of this look. Use a preset for " .. w.name .. " instead.")
-                else
-                    fail("not_applied", "MA3 set " .. w.name .. " of fixture " .. tostring(c.fixture) .. " to "
-                        .. (v.steps[1].abs and plain(v.steps[1].abs) or "nothing") .. " instead of " .. plain(w.value) .. ".")
+-- Puts one look into the Preview programmer and adds to build what the cue has to hold:
+--   build.want:      { [channel] = { value, preset } }, with the number of the preset that it came with
+--   build.untouched: channels that MA3 would have set together with these, as a set
+--   build.empty:     fixtures without any value
+local function applyLook(ctx, pv, look, build)
+    local list, want = Selection.apply(ctx, look.terms), build.want
+    if #list == 0 then fail("not_found", "\"" .. look.text .. "\" selects no fixtures.") end
+    local reach = channelsOn(ctx, Fixture.reach(ctx, setOf(list)))
+    local function add(mine, preset)
+        -- What these take out of the programmer is not wanted any more, for example a pan from before when
+        -- there is an XYZ now. The later one wins.
+        for ui in pairs(Channel.displaced(ctx, want, mine)) do want[ui] = nil end
+        for ui, v in pairs(mine) do want[ui] = { value = v, preset = preset } end
+        pv.put(mine)
+    end
+
+    for _, p in ipairs(look.presets) do
+        local mine = {}
+        ctx:hold(function() -- so whatever changes comes from this preset
+            local before = rowsOn(ctx, reach)
+            pv.free(reach, before)
+            ctx:cmd("At Preset " .. p.ref)
+            local rows = rowsOn(ctx, reach)
+            for ui, v in pairs(rows) do
+                if Value.presets(v)[p.addr] or not Value.identical(v, before[ui]) then mine[ui] = v end
+            end
+        end)
+        if next(mine) == nil then
+            fail("nothing_applied", "Preset " .. p.ref .. " (" .. tostring(p.name) .. ") has no values for " .. look.text .. ".")
+        end
+        add(mine, p.ref)
+    end
+
+    if #look.values > 0 then
+        local targets, mine = targetsOf(ctx, list, look.values, look.text), {}
+        local related = relatedTo(ctx, targets, reach)
+        ctx:hold(function()
+            local before = rowsOn(ctx, reach)
+            pv.free(reach, before)
+            for _, w in ipairs(look.values) do setAttribute(ctx, w.name, w.value) end
+            local rows = rowsOn(ctx, reach)
+            for _, w in ipairs(look.values) do
+                for ui in pairs(w.channels) do
+                    local v = rows[ui]
+                    local level = v and v.active and v.steps[1] and v.steps[1].level
+                    if not level or not Value.near(level, w.value) then
+                        fail("not_applied", "MA3 set " .. w.name .. " of fixture " .. tostring(Channel.info(ctx, ui).fixture) .. " to "
+                            .. (level and plain(level) or "nothing") .. " instead of " .. plain(w.value) .. ".")
+                    elseif #v.steps > 1 then
+                        -- MA3 puts a value into the first step of a phaser that is there already.
+                        fail("not_applied", w.name .. " of fixture " .. tostring(Channel.info(ctx, ui).fixture) .. " would not be a fixed value but a phaser with "
+                            .. #v.steps .. " steps, because a phaser is running on it or came with a preset. Use a preset for " .. w.name .. " instead.")
+                    end
+                    mine[ui] = v
                 end
             end
-        end
-        if n == 0 then fail("nothing_applied", "None of the fixtures in " .. look.text .. " has " .. w.name .. ".") end
+            add(mine)
+            tidy(ctx, reach, before, want)
+        end)
+        for ui in pairs(related) do build.untouched[ui] = true end
     end
 
     for _, sf in ipairs(list) do
         local any = false
-        for member in pairs(Fixture.family(ctx, { [sf] = true })) do
-            for _, ui in ipairs(Channel.list(ctx, member)) do any = any or rows[ui] ~= nil end
-        end
+        for ui in pairs(channelsOn(ctx, Fixture.reach(ctx, { [sf] = true }))) do any = any or want[ui] ~= nil or want[ui + Value.RELATIVE] ~= nil end
         if not any then table.insert(build.empty, Fixture.label(Fixture.info(ctx, sf))) end
     end
 end
 
--- Everything that the store has to put into the cue, from what is in the programmer now.
-local function expectedRows(ctx, pv, build)
-    local expected = {}
-    for ui, v in pairs(rowsOfFixtures(ctx, build.family)) do
-        local want = build.want[ui]
-        if want and want.hidden then
-            expected[ui] = { link = want.link, optional = true }
-        elseif want and want.value then
-            expected[ui] = { value = want.value }
-        elseif v.active and (want or not (pv.start[ui] and Value.identical(pv.start[ui], v))) then
-            -- Also what the console added by itself, like the other colours of a mix.
-            local link = want and want.link
-            expected[ui] = { value = link and v or Value.unlinked(v), link = link }
-        end
-        pv.put(ui, v)
+-- Everything that the store has to put into the cue. Stops when the programmer does not hold it.
+local function expectedRows(ctx, build)
+    local channels, expected, wrong, example = {}, {}, 0, nil
+    for ui in pairs(build.want) do channels[math.floor(ui)] = true end
+    local rows = rowsOn(ctx, channels)
+    for ui, w in pairs(build.want) do
+        if not kept(w.value, rows[ui]) then wrong, example = wrong + 1, example or Channel.info(ctx, ui) end
+        expected[ui] = { value = w.value }
+    end
+    if wrong > 0 then
+        fail("not_applied", "MA3 did not keep " .. (wrong == 1 and "a value" or wrong .. " values") .. " while the others were set, for example " .. example.attribute
+            .. " of fixture " .. tostring(example.fixture) .. ". Some attributes only work together or not at all. Nothing was stored. "
+            .. "Try it with fewer presets and values for these fixtures.")
     end
     return expected
 end
 
 local function valuesOf(expected)
     local rows = {}
-    for ui, e in pairs(expected) do if e.value and e.value.active ~= nil then rows[ui] = e.value end end
+    for ui, e in pairs(expected) do rows[ui] = e.value end
     return rows
 end
 
 -- Builds one cue in the Preview programmer and stores it. Returns what goes into the answer.
 --   done: in a dry run, the edits of the same request that come before this one
 local function programItem(ctx, pv, seq, item, a, done)
-    local build = { family = {}, want = {}, empty = Json.array({}) }
-    for _, look in ipairs(item.looks) do applyLook(ctx, pv, look, build) end
-    local expected = expectedRows(ctx, pv, build)
-    if next(expected) == nil then fail("nothing_applied", "There is nothing to store for " .. item.where .. ".") end
-    setExpected(ctx, item, expected)
+    local build
+    local function put()
+        build = { want = {}, untouched = {}, empty = Json.array({}) }
+        for _, look in ipairs(item.looks) do applyLook(ctx, pv, look, build) end
+        return expectedRows(ctx, build)
+    end
+    function item.again()
+        pv.clear()
+        put()
+    end
+    setExpected(ctx, item, put())
 
     local r
     if a.dry_run then
@@ -4980,16 +5734,11 @@ local function programItem(ctx, pv, seq, item, a, done)
             tracks_into = foresee(ctx, seq, item, done),
         }
         done[#done + 1] = item
-        local unseen = countKeys(item.expected) - countKeys(valuesOf(item.expected))
-        if unseen > 0 then
-            ctx:warn(unseen .. " values for " .. item.where .. " cannot be shown, because another user has values on the same channels.")
-        end
     else
-        item.start, item.others = pv.start, {}
-        for ui, v in pairs(pv.start) do if build.family[Channel.info(ctx, ui).sf] then item.others[ui] = v end end
         r = commit(ctx, seq, item, a.allow_live)
     end
     if #build.empty > 0 then r.fixtures_without_values = build.empty end
+    r.untouched = attributesOf(ctx, build.untouched, build.want)
     return r
 end
 
@@ -5001,70 +5750,62 @@ operation("preview.probe", "program", "the test of Preview", function(ctx, a)
         values = { { name = "Dimmer", value = percent(a.level, "The level") } } }
     Selection.verify(look.terms)
     ctx.summary = "Tested whether values in Preview stay off the stage"
-    local function output()
-        local levels = {}
-        for _, universe in ipairs(type(a.universes) == "table" and a.universes or {}) do
-            for address, level in pairs(GetDMXUniverse(universe, true)) do levels[universe .. "." .. address] = tonumber(level) end
-        end
-        return levels
-    end
-    -- Adds the addresses that are not as before to a set.
-    local before = output()
-    local function compare(set)
-        local now = output()
-        for address in pairs(union(before, now)) do
-            if math.abs((now[address] or 0) - (before[address] or 0)) > 0.5 then set[address] = true end
-        end
-    end
+    local before = outputNow(ctx, a.universes)
+    -- Adds what is not as before to a set.
     local function watch(set, seconds)
         for _ = 1, math.ceil(seconds / 0.1) do
             ctx:pause(0.1)
-            compare(set)
+            local now = outputNow(ctx, a.universes)
+            for key in pairs(union(before, now)) do
+                local x, y = before[key], now[key]
+                local levels = type(x or y) == "number"
+                if levels and math.abs((x or 0) - (y or 0)) > 0.5 or not levels and x ~= y then set[key] = true end
+            end
         end
     end
     -- What moves by itself, for example in an effect, says nothing.
-    local moving, inside, after, build = {}, {}, {}, { family = {}, want = {}, empty = {} }
+    local moving, inside, after, build = {}, {}, {}, { want = {}, untouched = {}, empty = {} }
     watch(moving, 1)
     Preview.run(ctx, "testing Preview", function(pv)
         applyLook(ctx, pv, look, build)
-        expectedRows(ctx, pv, build)
+        expectedRows(ctx, build)
         watch(inside, integer(a.seconds, "The time", 1, 10, 1))
+        expectedRows(ctx, build)
     end)
     watch(after, 0.5)
     local function changed(set)
-        local list = Json.array({})
-        for _, address in ipairs(sortedKeys(set)) do if not moving[address] then list[#list + 1] = address end end
-        return list
+        for key in pairs(moving) do set[key] = nil end
+        return Json.array(sortedKeys(set))
     end
     return { values = countKeys(build.want), moving = countKeys(moving), changed_inside = changed(inside), changed_after = changed(after) }
 end)
 
--- Cuts the request into runs of Preview. Backups are made outside, before a run starts. So a cue
--- that would change for a second time, also by Cue Only or a tracking break, has to wait for the
--- next run. Only a part that joins the one before it needs no backup: undoing them deletes the cue.
+-- Cuts the request into runs of Preview. Backups are made outside, before a run starts. So a cue that
+-- something before it in the request changes already, also by Cue Only or a tracking break, has to wait
+-- for the next run. Only a part that joins the one before it needs no backup: undoing them deletes the cue.
 local function inRuns(seq, items)
-    local there, breaks = {}, {} -- the cues that exist by then, and those with a tracking break
+    local there, last = {}, 0 -- the cues that exist by then, and the last one with a tracking break
     for _, c in ipairs(Seq.cues(seq)) do
         there[c.k] = true
-        if Cue.flag(c.h, "Break") then breaks[#breaks + 1] = c.k end
+        if Cue.flag(c.h, "Break") then last = c.k end
     end
     local runs, run, changed = {}, nil, nil
     local new = nil -- number of the cue that the item before this one belongs to, if it was created here
     for _, item in ipairs(items) do
-        local behind
-        if item.cueOnly then
-            for k in pairs(there) do if k > item.k and (not behind or k < behind) then behind = k end end
-        end
         item.joins = new == item.k
-        if not run or (changed[item.k] and not item.joins) or (behind and changed[behind]) then
+        if not run or (changed[item.k] and not item.joins) then
             run, changed = {}, {}
             runs[#runs + 1] = run
         end
         run[#run + 1] = item
         if not item.joins then new = not there[item.k] and item.k or nil end
         changed[item.k], there[item.k] = true, true
+        local behind
+        for k in pairs(there) do
+            if k > item.k and item.cueOnly and (not behind or k < behind) then behind = k end
+            if k > item.k and k <= last then changed[k] = true end
+        end
         if behind then changed[behind] = true end
-        for _, b in ipairs(breaks) do if b > item.k then changed[b] = true end end
     end
     return runs
 end
@@ -5073,7 +5814,7 @@ end
 operation("cue.program", "program", "the edit", function(ctx, a)
     local seq = Seq.resolve(ctx, a.sequence, true)
     if type(a.items) ~= "table" or #a.items == 0 then fail("bad_argument", "No cues were given.") end
-    Edit.checkStorePreferences(ctx)
+    Edit.checkStorePreferences()
     Preview.needClean()
 
     -- Check everything before anything is changed.
@@ -5109,13 +5850,11 @@ operation("cue.program", "program", "the edit", function(ctx, a)
             latest = item.entry
             known[item.k] = item.after
             if item.after then item.after.known = item.known end
-            local function alsoChanged(k, after)
-                known[k] = after
+            for _, b in ipairs(item.behind) do
+                known[b.k] = b.after
                 -- The client only knows this cue when it has read it.
-                for _, other in ipairs(items) do if after and other.k == k then after.known = other.known end end
+                for _, other in ipairs(items) do if b.after and other.k == b.k then b.after.known = other.known end end
             end
-            if item.follower then alsoChanged(item.follower.k, item.followerAfter) end
-            for _, b in ipairs(item.breaks) do alsoChanged(b.k, b.after) end
             return
         end
         if type(r) ~= "table" then r = { code = "plugin_error", message = "The plugin ran into an error: " .. tostring(r) } end
@@ -5131,15 +5870,11 @@ operation("cue.program", "program", "the edit", function(ctx, a)
 
     for _, run in ipairs(a.dry_run and { items } or inRuns(seq, items)) do
         local ok, err = pcall(function()
-            if not a.dry_run then
+            if not a.dry_run and a.backup ~= false then
                 ctx.step = "making backups"
                 for _, item in ipairs(run) do
                     item.snap = known[item.k] or item.snap
-                    item.follower = item.cueOnly and nextCue(ctx, seq, item.k) or nil
-                    if a.backup ~= false then
-                        if not item.joins then item.backup = Backup.copy(ctx, seq, item.k, item.snap) end
-                        if item.follower then item.follower.backup = Backup.copy(ctx, seq, item.follower.k, item.follower.snap) end
-                    end
+                    if not item.joins then item.backup = Backup.copy(ctx, seq, item.k, item.snap) end
                 end
             end
             local what = "programming " .. (#items == 1 and items[1].where or #items .. " cues") .. " in sequence " .. seq.no
@@ -5190,9 +5925,9 @@ operation("cue.props", "program", "the edit", function(ctx, a)
     checkEditable(seq, k)
     local snap = Cue.snapshot(ctx, h)
     local problem, known = Cue.guard(seq, k, snap, a.seen, a.override, "props", a.dry_run)
-    local trigger = kind and Edit.triggerAfter(seq, k, a.trigger) or nil
+    local trigger, touches = kind and Edit.triggerAfter(seq, k, a.trigger) or nil, next(timing) ~= nil
     local function effect(quick)
-        return Stage.effect(ctx, seq, { { k = k, touches = next(timing) ~= nil, trigger = trigger } }, { quick = quick })
+        return Stage.effect(ctx, seq, { { k = k, touches = touches, trigger = trigger } }, { quick = quick })
     end
 
     local what = Json.array({})
@@ -5209,13 +5944,13 @@ operation("cue.props", "program", "the edit", function(ctx, a)
     end
 
     ctx:openUndo("MCP: edit cue " .. cueText(k))
-    Stage.ready(ctx, seq, { { k = k, snap = snap, what = "props" } }, effect, a.allow_live)
+    local was = Stage.ready(ctx, seq, { { k = k, snap = snap, what = "props" } }, effect, a.allow_live)
     local target = { k = k, part = part, action = "properties", before = Cue.record(snap), read = known or nil }
     local entry = Log.begin(ctx, { kind = "cue", sequence = seq.no, targets = Json.array({ target }),
         summary = "Set " .. table.concat(what, ", ") .. " in sequence " .. seq.no .. " cue " .. cueText(k) .. (part > 0 and " part " .. part or "") })
     local fields = fieldsOf(snap.props)
     local ok, err = pcall(function()
-        if name then fields[part .. " name"] = Edit.name(ctx, seq, k, part, name) or "" end
+        if name then fields[part .. " name"] = Cue.given(Edit.name(ctx, seq, k, part, name)) end
         for field, v in pairs(timing) do fields[part .. " " .. field] = v end
         Edit.timing(ctx, seq, k, part, timing)
         if kind then
@@ -5231,6 +5966,7 @@ operation("cue.props", "program", "the edit", function(ctx, a)
     Log.close(ctx, entry, ok, err)
     if not final then fail("changed", "Cue " .. cueText(k) .. " was deleted by someone else while I was changing it.") end
     if others then ctx:warn(OTHERS:format("cue " .. cueText(k), table.concat(namesOf(final.left), ", "))) end
+    Stage.moved(ctx, seq, was, nil, nil, touches and k or nil, kind and k or nil)
     out.k, out.change_id = k, entry.id
     out.name, out.trigger_type, out.trigger_time = final.props.name, final.props.trigger_type, final.props.trigger_time
     out.print = known and { props = others and "?" or final.print.props } or nil -- the client has not seen the values
@@ -5239,30 +5975,6 @@ operation("cue.props", "program", "the edit", function(ctx, a)
     end
     return out
 end)
-
--- Runs a Copy or Delete that is meant for cue k only, and tells when MA3 changed cues behind it as
--- well: the next one, because these commands have no option against Cue Only, and those with a
--- tracking break.
---   book:  the sequence before this;  steps: what this does to cue k, see Stage
--- Returns the same as keptByBreaks, and the cues with a break as they are now: { { k, after }, ... }
-local function watchBehind(ctx, seq, book, k, steps, run)
-    -- When a Release comes or goes, these are more than the channels that the cue has itself.
-    local channels, after = {}, book
-    for _, step in ipairs(steps) do
-        if step.edit then after = step.edit(after) end
-        channels = union(channels, (Book.changed(ctx, book, after)))
-    end
-    local breaks, behind = breaksBehind(ctx, seq, book, k, channels), Seq.following(seq, k)
-    if breaks[1] and behind and breaks[1].k == behind.k then behind = nil end
-    local was = behind and Cue.valuesPrint(ctx, Cue.values(ctx, behind.h))
-    run()
-    local h = behind and Cue.find(seq, behind.k)
-    if h and Cue.valuesPrint(ctx, Cue.values(ctx, h)) ~= was then
-        ctx:warn("MA3 also changed the values of cue " .. cueText(behind.k) .. ". That happens when the store setting \"Cue Only\" is on for this user. "
-            .. "ma3_undo_change does not take these values out again. Please check that cue.")
-    end
-    return keptByBreaks(ctx, seq, book, breaks, function(_, ui) return channels[ui] ~= nil end), breaks
-end
 
 local function deleteCue(ctx, seq, k)
     ctx:cmd("Delete " .. Cue.address(seq, k) .. " /NoConfirmation", true)
@@ -5281,12 +5993,13 @@ operation("cue.delete", "program", "deleting", function(ctx, a)
     checkEditable(seq, k)
     local snap = Cue.snapshot(ctx, Cue.need(seq, k))
     local problem, known = Cue.guard(seq, k, snap, a.seen, a.override, "values", a.dry_run)
-    local steps, book = { withoutCue(k) }, Book.open(ctx, seq)
+    local steps = { withoutCue(k) }
+    local book = Book.with(Book.open(ctx, seq), k, pageOf(k, snap))
     local function effect(quick) return Stage.effect(ctx, seq, steps, { quick = quick }) end
-    local after, out = Book.apply(ctx, book, steps[1], Book.ways(book)[1]), sequenceHead(seq)
+    local after, out = Book.apply(ctx, book, steps[1]), sequenceHead(seq)
     out.cue, out.name, out.values, out.tracks_into = cueText(k), snap.props.name, snap.count, Book.later(ctx, book, after, k)
     if a.dry_run then
-        foreseeBreaks(ctx, book, after, { [k] = true })
+        foreseeBreaks(ctx, book, after, k, out.tracks_into)
         out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effect()
         return out
     end
@@ -5295,25 +6008,32 @@ operation("cue.delete", "program", "deleting", function(ctx, a)
     ctx:openUndo("MCP: delete cue " .. cueText(k))
     local target = { k = k, part = 0, action = "delete", before = Cue.record(snap), read = known or nil }
     if a.backup ~= false then target.backup = Backup.copy(ctx, seq, k, snap, true) end
-    local entry = { kind = "cue", sequence = seq.no, targets = Json.array({ target }),
+    local entry = { kind = "cue", sequence = seq.no, targets = Json.array({ target }), behind = reachedFrom(book, k),
         summary = "Deleted sequence " .. seq.no .. " cue " .. cueText(k) .. (snap.props.name and " (" .. snap.props.name .. ")" or "") }
-    local begun = false
-    local ok, result, breaks = pcall(watchBehind, ctx, seq, book, k, steps, function()
-        Stage.ready(ctx, seq, { { k = k, snap = snap } }, effect, a.allow_live)
-        Log.begin(ctx, entry)
-        begun = true
-        deleteCue(ctx, seq, k)
-    end)
-    if not begun then error(result, 0) end
+    local channels = {}
+    for _, p in ipairs(snap.parts) do channels = union(channels, p.rows) end
+    local behind, watched = breaksBehind(ctx, seq, book, k, channels), { { k = k, snap = snap } }
+    for _, b in ipairs(behind) do
+        watched[#watched + 1] = b
+        book = Book.with(book, b.k, pageOf(b.k, b.snap))
+    end
+    local was = Stage.ready(ctx, seq, watched, effect, a.allow_live)
+    Log.begin(ctx, entry, behind)
+    local ok, err = pcall(deleteCue, ctx, seq, k)
     ctx.cleaning = true -- only the log and the answer are missing
     if Cue.find(seq, k) then target.after = target.before else target.gone = true end
     if ok then
+        readBehind(ctx, seq, behind, channels, book)
+        local written = writtenInto(ctx, behind, book)
+        noteWritten(entry, written)
+        tellWritten(ctx, written, out)
         after = steps[1].edit(book)
-        for _, b in ipairs(breaks) do after = Book.with(after, b.k, pageOf(b.k, b.after)) end
-        if #breaks > 0 then out.tracks_into = Book.later(ctx, book, after, k) end
-        out.kept_by_break, entry.kept_by_break = result, result
+        for _, b in ipairs(behind) do after = Book.with(after, b.k, pageOf(b.k, b.after)) end
+        out.tracks_into = Book.later(ctx, book, after, k)
+        tellOpen(ctx, after, out.tracks_into)
     end
-    Log.close(ctx, entry, ok, result)
+    Log.close(ctx, entry, ok, err)
+    Stage.moved(ctx, seq, was, book, after)
     -- k without a fingerprint: the client forgets the cue.
     out.deleted, out.k, out.change_id, out.backup = true, k, entry.id, backupInfo(target.backup)
     return out
@@ -5355,13 +6075,14 @@ local function putFields(ctx, seq, k, wanted)
     end
 end
 
--- The parts of a backup as they were made, or nil when it is gone or somebody changed it.
-local function backupParts(ctx, t)
-    if not t.backup then return nil end
-    local b = Seq.find(ctx, t.backup.sequence)
-    local copy = b and Cue.find({ no = t.backup.sequence, h = b }, t.backup.cue)
+-- The parts of a backup as they were made, or nil when there is none, it is gone or somebody changed it.
+-- Second result: { no, h } of the sequence that it is in.
+local function backupParts(ctx, backup, print)
+    if type(backup) ~= "table" or not backup.sequence then return nil end
+    local b = { no = backup.sequence, h = Seq.find(ctx, backup.sequence) }
+    local copy = b.h and Cue.find(b, backup.cue)
     local parts = copy and Cue.values(ctx, copy)
-    if parts and Cue.valuesPrint(ctx, parts) == (t.backup.print or t.before.print.values) then return parts end
+    if parts and Cue.valuesPrint(ctx, parts) == (backup.print or print) then return parts, b end
     return nil
 end
 
@@ -5387,7 +6108,7 @@ local function newerWork(t, snap, fields)
         .. (lost[1] == "values" and snap.props["break"] and " It has a tracking break, so these can also be old values that MA3 wrote into it." or "")
 end
 
--- What has to be done to one cue to undo a change. Nothing is changed here. Returns
+-- What has to be done to the cue to undo a change. Nothing is changed here. Returns
 --   k, snap:   the cue as it is now, nil when it does not exist
 --   delete:    it did not exist before
 --   source:    where the old values come from: "backup", "nothing" (there were none), or nil
@@ -5397,18 +6118,11 @@ end
 --   wanted:    the properties that it should have afterwards, see fieldsOf. The others stay as they are
 --   newer:     what somebody changed in the meantime, as a text, or nil
 --   does:      the same in words;  problem: { code, message } why it must not be done
---   replan:    function(snap) that plans the step again, for a cue that looks like this by now
-local function planUndo(ctx, seq, change, t, override, known)
-    local h = not known and Cue.find(seq, t.k)
-    local snap = known or (h and Cue.snapshot(ctx, h)) or nil
+local function planUndo(ctx, seq, change, t, override)
+    local h = Cue.find(seq, t.k)
+    local snap = h and Cue.snapshot(ctx, h) or nil
     local name = "cue " .. cueText(t.k)
     local step = { k = t.k, t = t, snap = snap, drop = {}, wanted = {}, does = Json.array({}), onlyProps = t.action == "properties" }
-    function step.replan(now)
-        local new = planUndo(ctx, seq, change, t, true, now)
-        step.snap = now
-        if new.problem then return end -- then it stays as it is
-        for _, key in ipairs({ "old", "source", "drop", "does", "wanted" }) do step[key] = new[key] end
-    end
     local function problem(code, message) step.problem = step.problem or { code = code, message = message } end
 
     -- Only what this change changed goes back. Properties that somebody else set stay.
@@ -5455,7 +6169,7 @@ local function planUndo(ctx, seq, change, t, override, known)
         end
         step.old = kept
         if not snap or not snap.readable or t.before.unreadable or Cue.valuesPrint(ctx, kept) ~= t.before.print.values then
-            step.old = backupParts(ctx, t)
+            step.old = backupParts(ctx, t.backup, t.before.print.values)
             if step.old then
                 step.source = "backup"
                 step.does[#step.does + 1] = (snap and "put the old values of " .. name .. " back" or "bring " .. name .. " back")
@@ -5473,7 +6187,8 @@ local function planUndo(ctx, seq, change, t, override, known)
         for _, no in ipairs(step.drop) do step.does[#step.does + 1] = "delete part " .. no .. " of " .. name end
     end
 
-    -- A copy may come without its Release, for example, so everything is set again after it.
+    -- A copy brings the properties from the time of the backup along. Those that somebody else changed
+    -- since are set again after it.
     local now = snap and fieldsOf(snap.props) or {}
     for key, v in pairs(step.source and now or {}) do step.wanted[key] = v end
     for key, v in pairs(snap and fields or fieldsOf(t.before.props)) do step.wanted[key] = v end
@@ -5488,9 +6203,9 @@ local function planUndo(ctx, seq, change, t, override, known)
     return step
 end
 
--- What is still to be done of a step, one command after the other, see Stage.
+-- What is still to be done of an undo, one command after the other, see Stage.
 --   snap: the cue as it is now. The old values may be in it already.
-local function undoSteps(step, snap)
+local function undoSteps(ctx, step, snap)
     local k, first = step.k, { k = step.k }
     if step.delete then return { withoutCue(k) } end
     if #step.does == 0 then return {} end
@@ -5506,120 +6221,94 @@ local function undoSteps(step, snap)
     for _, fields in ipairs({ now, step.wanted }) do for key, v in pairs(fields) do wanted[key] = v end end
     if first.trigger or not snap then first.trigger = { type = wanted.trigger_type, time = wanted.trigger_time } end
 
-    -- The cue as it looks after each command: page(parts, properties)
+    -- The cue as it looks after each command.
+    --   edited, taken: see Book.stored;  silent: see Stage
     local out = { first }
-    local function page(parts, fields, perhaps)
-        local flags = { release = (fields.release or "") ~= "", breaks = (fields["break"] or "") ~= "" }
-        for _, p in ipairs(parts) do
-            local distance = fields[p.no .. " tracking_distance"]
-            flags[p.no] = distance ~= "" and distance or nil
-        end
-        local new = Book.page(k, parts, flags)
-        out[#out + 1] = { k = k, perhaps = perhaps, edit = function(book) return Book.with(book, k, new) end }
+    local function page(parts, fields, silent, edited, taken)
+        local new = pageWith(k, parts, fields)
+        new.edited, new.taken = edited, taken
+        out[#out + 1] = { k = k, silent = silent, edit = function(book) return Book.with(book, k, new) end }
     end
-    local parts, drop = {}, setOf(step.drop)
-    local kept, extra = {}, {}
+    local kept, extra, drop = {}, {}, setOf(step.drop)
     for _, p in ipairs(snap and snap.parts or {}) do table.insert(drop[p.no] and extra or kept, p) end
-    local restores = step.source and not step.restored
+    local restores, taken = step.source and not step.restored, nil
+    local copied = restores and step.source == "backup" and fieldsOf(step.t.before.props) or now
+    if restores and step.source == "nothing" then
+        taken = {}
+        for _, p in ipairs(kept) do taken = union(taken, p.rows) end
+    end
     if restores then kept = step.old end
-    for _, p in ipairs(kept) do parts[#parts + 1] = p end
     -- Also when the values stay the same: with another part they get another fade.
     if snap and (restores or #extra > 0) then first.touches = true end
-    if #extra > 0 then
-        -- The old values come first. The parts that were not there before may stay until they are deleted.
-        for _, p in ipairs(extra) do parts[#parts + 1] = p end
-        table.sort(parts, function(a, b) return a.no < b.no end)
-        page(parts, now)
+    -- The old values come first. The parts that were not there before may stay until they are deleted.
+    local function with(more)
+        local all = {}
+        for _, list in ipairs({ kept, more }) do for _, p in ipairs(list) do all[#all + 1] = p end end
+        table.sort(all, function(a, b) return a.no < b.no end)
+        return all
     end
-    -- A copy may come without its Release and tracking distances. Then they are set after it.
-    if restores then page(kept, {}, true) end
-    if snap then page(kept, now) end
+    if restores then page(with(extra), copied, step.source == "backup", nil, taken) end
+    while #extra > 0 do
+        local gone = table.remove(extra, 1)
+        page(with(extra), copied, false, gone.no)
+    end
     page(kept, wanted)
     return out
 end
 
--- With Cue Only two cues belong to one change: the edited one, and the one behind it with the
--- values that keep it as it was. Returns the steps in an order that ends as it should: MA3 can
--- write something into the other cue on the way, because that has a tracking break. And in which
--- no cue looks different in between from how it looks before and after.
-local function inOrder(ctx, seq, steps)
-    if #steps ~= 2 then return steps end
-    local book = Book.open(ctx, seq)
-    local way, at = Book.ways(book)[1], math.max(steps[1].k, steps[2].k)
-    local function faults(first, second)
-        local states, wanted, channels = { book }, book, {}
-        for i, step in ipairs({ first, second }) do
-            states[i + 1] = states[i]
-            for _, s in ipairs(undoSteps(step, step.snap)) do
-                if s.edit and not s.perhaps then
-                    states[i + 1], wanted = Book.apply(ctx, states[i + 1], s, way), s.edit(wanted, way)
-                end
-            end
-        end
-        states[4] = wanted
-        local looks, wrong, between = {}, 0, 0
-        for i = 2, 4 do channels = union(channels, (Book.changed(ctx, states[i - 1], states[i]))) end
-        for i, state in ipairs(states) do looks[i] = Book.look(ctx, state, at, channels, way) end
-        for ui in pairs(channels) do
-            local v = {}
-            for i = 1, 4 do v[i] = looks[i][ui] and looks[i][ui].v end
-            if not Book.same(v[3], v[4]) then wrong = wrong + 1 end
-            if not Book.same(v[2], v[1]) and not Book.same(v[2], v[3]) then between = between + 1 end
-        end
-        return wrong, between
-    end
-    local wrong, between = faults(steps[1], steps[2])
-    local otherWrong, otherBetween = faults(steps[2], steps[1])
-    if otherWrong < wrong or (otherWrong == wrong and otherBetween < between) then return { steps[2], steps[1] } end
-    return steps
+-- The cues that an undo changes, as they were and as they are now: { [k] = { was, now, why, base } }
+--   why:  see behindCue
+--   base: the cue as it was when the undo itself began, when something was put into it before, see putBack
+local function noteTouched(touched, k, was, now, why)
+    touched[k] = touched[k] or { was = was, why = why }
+    touched[k].now = now
 end
 
--- Does one step of an undo. Returns the cue afterwards, nil when it is gone.
---   rest:    the steps that follow
---   kept:    what MA3 wrote into cues with a tracking break is added to this, see keptByBreaks
---   reached: these cues are noted here, as they were before the undo and as they are now:
---            { [k] = { was, now } }
-local function doUndo(ctx, seq, step, rest, kept, reached, allowLive)
-    local k, t, snap = step.k, step.t, step.snap
+-- Runs a command that changes the values of cue k when everything is still as this request knows it, and
+-- notes what MA3 writes into the cues behind it.
+--   snap:  the cue before;  what: see Cue.unchanged;  steps: what the command does, see Stage
+--   last:  see Stage.ready;  touched: see noteTouched
+-- Returns where the sequence was, see Stage.moved.
+local function changeValues(ctx, seq, k, snap, what, steps, touched, allowLive, command, last)
+    local book, channels, watched = Book.open(ctx, seq), {}, { { k = k, snap = snap, what = what } }
+    local now = book
+    for _, s in ipairs(steps) do
+        if s.edit then
+            local after = s.edit(now)
+            if not s.silent then channels = union(channels, Book.noticed(ctx, now, after, k)) end
+            now = after
+        end
+    end
+    local behind = breaksBehind(ctx, seq, book, k, channels)
+    for _, b in ipairs(behind) do watched[#watched + 1] = b end
+    local was = Stage.ready(ctx, seq, watched, function(quick) return Stage.effect(ctx, seq, steps, { quick = quick }) end, allowLive, last)
+    Log.expect(ctx, watched)
+    command()
+    readBehind(ctx, seq, behind, channels, book)
+    for _, b in ipairs(behind) do noteTouched(touched, b.k, b.snap, b.after, "break") end
+    return was
+end
+
+-- Does what planUndo found. Returns the cue afterwards, nil when it is gone, and where the sequence was,
+-- see Stage.moved.
+--   touched: see noteTouched
+local function doUndo(ctx, seq, step, touched, allowLive)
+    local k, t, snap, was = step.k, step.t, step.snap, nil
     local address = Cue.address(seq, k)
     local function look()
         local h = Cue.find(seq, k)
         snap = h and Cue.snapshot(ctx, h) or nil
         return snap
     end
-    local function ready()
-        local watched = { { k = k, snap = snap, what = step.onlyProps and "props" or nil } }
-        for _, s in ipairs(rest) do watched[#watched + 1] = { k = s.k, snap = s.snap, what = s.onlyProps and "props" or nil } end
-        Stage.ready(ctx, seq, watched, function(quick)
-            local steps = undoSteps(step, snap)
-            for _, s in ipairs(rest) do
-                for _, more in ipairs(undoSteps(s, s.snap)) do steps[#steps + 1] = more end
-            end
-            return Stage.effect(ctx, seq, steps, { quick = quick })
-        end, allowLive)
-    end
-    local function watched(run)
-        local wrote, breaks = watchBehind(ctx, seq, Book.open(ctx, seq), k, undoSteps(step, snap), run)
-        for _, b in ipairs(breaks) do
-            reached[b.k] = reached[b.k] or { was = b.snap }
-            reached[b.k].now = b.after
-        end
-        for _, w in ipairs(wrote or {}) do
-            kept[#kept + 1] = w
-            -- When the undo has something to do in that cue as well, it starts from here.
-            for _, s in ipairs(rest) do
-                for _, b in ipairs(breaks) do if s.k == w.k and b.k == w.k then s.replan(b.after) end end
-            end
-        end
+    local function watched(command)
+        local now = changeValues(ctx, seq, k, snap, step.onlyProps and "props" or nil, undoSteps(ctx, step, snap), touched, allowLive, command)
+        was = was or now -- where it was before the first command
     end
     if step.delete then
-        watched(function()
-            ready()
-            deleteCue(ctx, seq, k)
-        end)
-        return nil
+        watched(function() deleteCue(ctx, seq, k) end)
+        return nil, was
     end
-    if #step.does == 0 then return snap end
+    if #step.does == 0 then return snap, nil end
 
     -- Runs one command that changes the cue, and returns the cue afterwards. Nobody else can do
     -- anything in the frame of the command. So a property that is different when I look at the cue
@@ -5628,20 +6317,19 @@ local function doUndo(ctx, seq, step, rest, kept, reached, allowLive)
     local theirs = {} -- the values that these properties would have after the undo
     local function fields(h) return h and fieldsOf(Cue.props(h)) or {} end
     local function change(command, source)
-        local was, set = {}, {}
+        local then_, set = {}, {}
         watched(function()
-            ready()
             command()
-            was = fields(Cue.find(seq, k))
+            then_ = fields(Cue.find(seq, k))
             ctx:pause()
         end)
         local now, copied = look() and fieldsOf(snap.props) or {}, fields(source)
-        for key, v in pairs(was) do
+        for key, v in pairs(then_) do
             if now[key] ~= nil and not sameField(now[key], v) and not sameField(now[key], copied[key]) then set[key] = true end
         end
         if set.trigger_type or set.trigger_time then set.trigger_type, set.trigger_time = true, true end -- they belong together
         for key in pairs(set) do
-            theirs[key], step.wanted[key] = theirs[key] or step.wanted[key] or was[key], now[key]
+            theirs[key], step.wanted[key] = theirs[key] or step.wanted[key] or then_[key], now[key]
         end
         return snap
     end
@@ -5650,10 +6338,8 @@ local function doUndo(ctx, seq, step, rest, kept, reached, allowLive)
     -- in between.
     if step.source == "backup" then
         local from = { no = t.backup.sequence, h = Seq.find(ctx, t.backup.sequence) }
-        change(function()
-            ctx:cmd("Copy " .. Cue.address(from, t.backup.cue) .. " At " .. address
-                .. ' /CopyCueSource "Content"' .. (snap and ' /CopyCueDestination "Overwrite"' or "") .. " /NoConfirmation", true)
-        end, Cue.find(from, t.backup.cue))
+        local source = Cue.find(from, t.backup.cue)
+        change(function() copyCue(ctx, Cue.address(from, t.backup.cue), source, address, snap ~= nil, true) end, source)
     elseif step.source == "nothing" then
         -- An overwrite with an empty programmer takes the values out, and a store creates an empty cue.
         Preview.run(ctx, "emptying cue " .. cueText(k), function()
@@ -5676,8 +6362,7 @@ local function doUndo(ctx, seq, step, rest, kept, reached, allowLive)
         end
     end
     if next(fieldNames(step.wanted, fieldsOf(snap.props))) ~= nil then
-        ready()
-        putFields(ctx, seq, k, step.wanted)
+        watched(function() putFields(ctx, seq, k, step.wanted) end)
         look()
         if not snap then fail("changed", "Cue " .. cueText(k) .. " was deleted by someone else while I was putting it back.") end
     end
@@ -5699,7 +6384,209 @@ local function doUndo(ctx, seq, step, rest, kept, reached, allowLive)
         snap.left = theirs
         ctx:warn(OTHERS:format("cue " .. cueText(k), table.concat(namesOf(theirs), ", ")))
     end
-    return snap
+    return snap, was
+end
+
+-- How the values of a copy come back into cue k, or nil when the copy is gone or somebody changed it:
+--   k, snap:  the cue as it is now;  why: see behindCue
+--   backup:   the copy;  parts: what is in it;  from: the sequence that it is in
+--   step:     what putting them back does, see Stage
+local function fromCopy(ctx, k, snap, backup, why)
+    local parts, from = backupParts(ctx, backup)
+    if not parts then return nil end
+    local new = pageWith(k, parts, fieldsOf(snap.props))
+    return { k = k, snap = snap, why = why, backup = backup, parts = parts, from = from,
+        step = { k = k, silent = true, edit = function(book) return Book.with(book, k, new) end } }
+end
+
+-- When an undo is undone, the values have to come back that it took out of other cues, see takeBack. The
+-- copies that were made of those cues before that have them. Returns a list, see fromCopy, and a list of the
+-- cues where that does not work any more, because somebody changed the cue or the copy.
+local function planBack(ctx, seq, change)
+    local out, lost = {}, {}
+    for _, w in ipairs(change.taken_back or {}) do
+        local k = math.floor(w.k)
+        local h = Cue.find(seq, k)
+        local snap = h and Cue.snapshot(ctx, h) or nil
+        local b = snap and snap.print.values == w.print and not Obj.locked(h) and fromCopy(ctx, k, snap, w.backup, w.why)
+        if b then out[#out + 1] = b elseif snap then lost[#lost + 1] = w end
+    end
+    return out, lost
+end
+
+-- Puts such values back. That comes before the undo itself: nothing looks different from them then. MA3 does not
+-- do that by itself, because the undo copies the cue and it writes nothing into others after a copy.
+local function putBack(ctx, seq, b, touched, allowLive)
+    changeValues(ctx, seq, b.k, b.snap, nil, { b.step }, touched, allowLive, function()
+        for _, p in ipairs(b.parts) do copyPart(ctx, Cue.address(b.from, b.backup.cue), Cue.address(seq, b.k), p.no, true) end
+        ctx:pause()
+        putFields(ctx, seq, b.k, fieldsOf(b.snap.props)) -- the copy goes by another name
+    end)
+    local now = Cue.snapshot(ctx, Cue.need(seq, b.k))
+    if not Cue.sameValues(now.parts, b.parts) then
+        ctx:warn("Cue " .. cueText(b.k) .. " does not hold all of the values that kept it as it was before this change. Please check the cue.")
+    end
+    noteTouched(touched, b.k, b.snap, now, b.why)
+    touched[b.k].base = now
+end
+
+-- What MA3 wrote into a cue by itself because of an undo: the channels as a set.   cue: see noteTouched
+local function writtenNow(cue)
+    local base = cue and (cue.base or cue.was)
+    local out, had = {}, Cue.rowsOf(base, Cue.first(base))
+    for ui in pairs(cue and Cue.rowsOf(cue.now, Cue.first(cue.now)) or {}) do if not had[ui] then out[ui] = true end end
+    return out
+end
+
+-- Which values of cue k have to go so that it looks as if a change had never been made. MA3 wrote them
+-- by itself: because of the change, or because it is undone now. But values that somebody changed stay,
+-- and those that keep out what somebody did in the meantime. And a cue that got its tracking break
+-- after the change goes on looking as it does.
+--   book:  the sequence as it is after the undo itself, see Book;  change: see Log
+--   fresh: what MA3 wrote into the cue because of the undo, see writtenNow
+-- Returns their channels as a set, and how many that the change caused have to stay.
+local function superfluous(ctx, book, change, k, fresh)
+    local rows, out, noted, looks, n = Book.rows(ctx, book, k), {}, {}, {}, 0
+    local function notes(list, run)
+        for _, w in ipairs(list or {}) do
+            for note in tostring(w.k == k and w.rows or ""):gmatch("%S+") do run(note) end
+        end
+    end
+    local page = Book.find(book, k)
+    local reached = not (page and page.breaks)
+    for _, b in ipairs(change.behind or {}) do reached = reached or b == k end
+    if reached then
+        local back = {} -- this undoes an undo, and that one took these out
+        notes(change.taken_back, function(note)
+            local ui, half = note:match("^(%d+)(r?):")
+            back[tonumber(ui) + (half == "r" and Value.RELATIVE or 0)] = true
+        end)
+        for ui in pairs(fresh) do if rows[ui] and not back[ui] then out[ui] = true end end
+    end
+
+    notes(change.written, function(note)
+        local value, look = note:match("^([^~]+)~?(.*)$")
+        noted[value] = look
+    end)
+    for ui, v in pairs(rows) do
+        local look = not fresh[ui] and noted[noteOf(ctx, ui, v)]
+        if look then out[ui], looks[ui], n = true, look, n + 1 end
+        ctx:work(1)
+    end
+    -- Without them the cue has to look as it does with them, or as it did before the change.
+    local without = Book.look(ctx, Book.removed(ctx, book, k, out), k, looks)
+    for ui, look in pairs(looks) do
+        local e = without[ui]
+        if not Book.same(e and e.v, not rows[ui].release and rows[ui] or nil) and lookNote(e) ~= look then out[ui] = nil end
+    end
+    for ui in pairs(out) do if not fresh[ui] then n = n - 1 end end
+    return out, n
+end
+
+-- Puts "At Remove" on these channels in the Preview programmer, and nothing else. When that is merged
+-- into a cue it takes them out, and each half of a channel for itself. (Store /Remove would also take the
+-- relative value along with the absolute one.) Returns what is active, see Edit.verify.
+local function activate(ctx, pv, channels)
+    local absolute, relative, fixtures, want, expected = {}, {}, {}, {}, {}
+    for ui in pairs(channels) do
+        fixtures[Channel.info(ctx, ui).sf] = true
+        if ui % 1 == 0 then absolute[ui] = true else relative[ui] = true end
+    end
+    local reach = channelsOn(ctx, Fixture.reach(ctx, fixtures))
+    ctx:hold(function()
+        local before = rowsOn(ctx, reach)
+        pv.free(reach, before)
+        Prog.each(ctx, absolute, function(names) ctx:cmd("Attribute " .. names .. " At Absolute Remove") end)
+        Prog.each(ctx, relative, function(names) ctx:cmd("Attribute " .. names .. " At Relative Remove") end)
+        local rows = rowsOn(ctx, reach)
+        for ui in pairs(union(absolute, relative)) do if rows[ui] and rows[ui].active then want[ui] = { value = rows[ui] } end end
+        tidy(ctx, reach, before, want)
+        rows = rowsOn(ctx, reach)
+        for ui in pairs(want) do expected[ui] = rows[ui] and rows[ui].active and { value = rows[ui] } or nil end
+    end)
+    pv.put(valuesOf(expected))
+    return expected
+end
+
+-- Takes these values out of the first part of a cue. MA3 can damage other values of the cue then, when the two
+-- halves of a channel are in different parts. Returns the cue in that case.
+--   snap: the cue as it is;  touched: see noteTouched
+local function takeOut(ctx, seq, k, snap, set, touched, allowLive)
+    local first = Cue.first(snap)
+    return (Preview.run(ctx, "taking values out of cue " .. cueText(k) .. " in sequence " .. seq.no .. " that MA3 had written by itself", function(pv)
+        local active, after, left = activate(ctx, pv, set), nil, nil
+        for ui in pairs(set) do if not active[ui] then set[ui] = nil end end
+        if next(set) == nil then return end
+        local step = { k = k, edit = function(book) return Book.removed(ctx, book, k, set) end }
+        changeValues(ctx, seq, k, snap, nil, { step }, touched, allowLive, function()
+            Edit.store(ctx, seq, k, (#snap.parts > 1 or first > 0) and first or nil, "merge", false)
+            ctx:waitFor(0.5, function()
+                ctx:pause()
+                local h = Cue.find(seq, k)
+                after, left = h and Cue.snapshot(ctx, h) or nil, 0
+                for ui in pairs(set) do if Cue.rowsOf(after, first)[ui] then left = left + 1 end end
+                return left == 0
+            end)
+        end, function() stillThere(ctx, { expected = active }) end)
+        noteTouched(touched, k, snap, after)
+        local lost = 0
+        for _, p in ipairs(snap.parts) do
+            local now = Cue.rowsOf(after, p.no)
+            for ui, v in pairs(p.rows) do if not (p.no == first and set[ui]) and not Value.stored(v, now[ui]) then lost = lost + 1 end end
+            for ui in pairs(now) do if not p.rows[ui] then lost = lost + 1 end end
+        end
+        if left > 0 then
+            ctx:warn(left .. " of the values that MA3 had written into cue " .. cueText(k) .. " could not be taken out. Please look at it.")
+        end
+        return lost > 0 and after or nil
+    end))
+end
+
+-- Goes through the cues that a change made MA3 write into, and takes out what is not needed any more, see
+-- superfluous. From the first one on, because then nothing that follows depends on what is still to go.
+--   touched: see noteTouched;  backups: copies of the cues from before the undo: { [k] = backup }
+--   entry:   of the undo in the change log. When this stops with an error, its to_take_back has the notes
+--            about what is still there
+local function takeBack(ctx, seq, change, at, touched, backups, a, entry)
+    while true do
+        local k, note
+        local function consider(n) if n > at and (not k or n < k) then k = n end end
+        for _, w in ipairs(change.written or {}) do consider(math.floor(w.k)) end
+        for n in pairs(touched) do consider(n) end
+        entry.to_take_back = nil
+        if not k then return end
+        at = k
+        for _, w in ipairs(change.written or {}) do
+            if w.k == k then note = w end
+            if w.k >= k then
+                local left = { backup = backups[w.k] }
+                for key, v in pairs(w) do left[key] = v end
+                entry.to_take_back = entry.to_take_back or Json.array({})
+                table.insert(entry.to_take_back, left)
+            end
+        end
+        local h = Cue.find(seq, k)
+        if h then
+            local snap, fresh = Cue.snapshot(ctx, h), writtenNow(touched[k])
+            local set, stay = superfluous(ctx, Book.with(Book.open(ctx, seq), k, pageOf(k, snap)), change, k, fresh)
+            if note and not note.rows then
+                ctx:warn("The " .. math.floor(note.values) .. " values that this change made MA3 write into cue " .. cueText(k) .. " are still there. There were too many to note them.")
+            elseif stay > 0 then
+                ctx:warn(stay .. " of the values that this change made MA3 write into cue " .. cueText(k) .. " are still there, because without them it would look different by now.")
+            end
+            if next(set) ~= nil then
+                checkEditable(seq, k)
+                local damaged = takeOut(ctx, seq, k, snap, set, touched, a.allow_live)
+                local b = damaged and fromCopy(ctx, k, damaged, backups[k], touched[k].why)
+                if b then
+                    putBack(ctx, seq, b, touched, a.allow_live)
+                    ctx:warn("The values that this change made MA3 write into cue " .. cueText(k) .. " are still there. MA3 damaged other values of this cue when I took them out, so I put it back as it was.")
+                elseif damaged then
+                    ctx:warn("MA3 damaged other values of cue " .. cueText(k) .. " when I took out what it had written into it, and there is no copy of the cue. Please look at it.")
+                end
+            end
+        end
+    end
 end
 
 -- The fingerprints for the client after an undo. When it had read the cue before the change, it
@@ -5711,119 +6598,171 @@ local function knownAgain(ctx, change, step, after)
     return { props = same("props"), values = not step.onlyProps and same("values") or nil }
 end
 
+-- What an undo is called in the change log. Undoing an undo is a redo.
+local function undoneText(summary)
+    local again = tostring(summary):match("^Undid: (.*)$")
+    return again and "Redid: " .. again or "Undid: " .. tostring(summary):gsub("^Redid: ", "")
+end
+
 operation("change.undo", "program", "the undo", function(ctx, a)
     Preview.needClean()
     local change = Log.find(ctx, tostring(a.id or ""))
-    if change.undone_by then fail("already_undone", "Change " .. change.id .. " was undone already, by change " .. change.undone_by .. ".") end
-    if change.kind ~= "cue" or type(change.targets) ~= "table" then
-        fail("cannot_undo", "Only changes to cues can be undone here. This one was: " .. tostring(change.summary) .. ".")
-    end
+    -- An undo that could not take everything out of other cues goes on there when it is asked for again.
+    local rest = change.undone_by and Log.find(ctx, change.undone_by)
+    if rest and not rest.to_take_back then fail("already_undone", "Change " .. change.id .. " was undone already, by change " .. change.undone_by .. ".") end
+    local t = change.kind == "cue" and type(change.targets) == "table" and change.targets[1]
+    if not t then fail("cannot_undo", "Only changes to cues can be undone here. This one was: " .. tostring(change.summary) .. ".") end
     local seq = Seq.resolve(ctx, change.sequence)
-    local steps, problem = {}, nil
-    for i, t in ipairs(change.targets) do
-        checkEditable(seq, t.k)
-        steps[i] = planUndo(ctx, seq, change, t, a.override)
-        problem = problem or steps[i].problem
-        steps[i].place = i
+    checkEditable(seq, t.k)
+    local step
+    if rest then
+        local h = Cue.find(seq, t.k)
+        step = { k = t.k, t = t, snap = h and Cue.snapshot(ctx, h) or nil, drop = {}, wanted = {}, does = Json.array({}) }
+        change = setmetatable({ written = rest.to_take_back }, { __index = change })
+    else
+        step = planUndo(ctx, seq, change, t, a.override)
     end
-    if not problem then steps = inOrder(ctx, seq, steps) end
-    local all, does, effect = {}, Json.array({}), nil
-    for _, step in ipairs(steps) do
-        for _, text in ipairs(step.does) do does[#does + 1] = text end
-        for _, s in ipairs(not problem and undoSteps(step, step.snap) or {}) do all[#all + 1] = s end
+    local problem, back, lost, steps = step.problem, {}, {}, {}
+    if not problem and not rest then
+        back, lost = planBack(ctx, seq, change)
+        for _, b in ipairs(back) do steps[#steps + 1] = b.step end
+        for _, s in ipairs(undoSteps(ctx, step, step.snap)) do steps[#steps + 1] = s end
     end
-    if not problem then effect = Stage.effect(ctx, seq, all) end
-    local out, before, first = sequenceHead(seq), Book.open(ctx, seq), math.huge
-    out.summary, out.does = change.summary, does
-    for _, s in ipairs(all) do first = math.min(first, s.k) end
+    local effect = #steps > 0 and Stage.effect(ctx, seq, steps) or nil
+    local out, before = sequenceHead(seq), Book.open(ctx, seq)
+    out.summary, out.does = change.summary, Json.array({})
+    for _, does in ipairs(step.does) do table.insert(out.does, does) end
+    for _, b in ipairs(back) do table.insert(out.does, "put the values back into cue " .. cueText(b.k) .. " that keep it as it was") end
+    for _, w in ipairs(lost) do
+        ctx:warn("The values that kept cue " .. w.cue .. " as it was" .. (w.why == "cue_only" and " (cue_only)" or "")
+            .. " cannot be put back, because somebody changed that cue since or there is no copy of it. See tracks_into.")
+    end
     if a.dry_run then
-        local after, way, edited = before, Book.ways(before)[1], {}
-        for _, s in ipairs(all) do
-            if not s.perhaps then after, edited[s.k] = Book.apply(ctx, after, s, way), true end
+        local after, noted = before, {}
+        back = Json.array({})
+        for _, s in ipairs(steps) do after = Book.apply(ctx, after, s) end
+        for _, w in ipairs(change.written or {}) do noted[w.k] = true end
+        for _, page in ipairs(problem and {} or before.pages) do
+            local k = page.k
+            if k > t.k and (noted[k] or Book.find(after, k) ~= page) then
+                local fresh, n = addedTo(ctx, before, after, k), 0
+                local set = superfluous(ctx, after, change, k, fresh)
+                for ui in pairs(set) do if not fresh[ui] then n = n + 1 end end
+                if n > 0 then back[#back + 1] = { cue = cueText(k), values = n } end
+                after = Book.apply(ctx, after, { k = k, edit = function(book) return Book.removed(ctx, book, k, set) end })
+            end
         end
-        out.tracks_into = Book.later(ctx, before, after, first)
-        foreseeBreaks(ctx, before, after, edited)
-    end
-    for _, b in ipairs(change.kept_by_break or {}) do
-        ctx:warn("This change made MA3 write " .. math.floor(b.values) .. " values into cue " .. tostring(b.cue) .. ", because that has a tracking break. They stay there. "
-            .. (b.new and "Before, it had no value for " .. math.floor(b.new) .. " of them, so look at that cue." or "That cue looks the same with and without them."))
-    end
-    if a.dry_run then
+        out.tracks_into = Book.later(ctx, before, after, t.k)
+        foreseeBreaks(ctx, before, after, t.k, out.tracks_into)
+        out.would_take_back = #back > 0 and back or nil
         out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effect
         return out
     end
     if problem then fail(problem.code, problem.message) end
     if not a.allow_live then Stage.stopIfLive(effect) end
-    for _, step in ipairs(steps) do
-        if step.source == "nothing" then
-            -- This one needs Preview. Find out now whether that works, not when half of the undo is done.
-            Preview.run(ctx, "preparing the undo", function() end)
-            break
-        end
-    end
+    -- This one needs Preview. Find out now whether that works, not when half of the undo is done.
+    if step.source == "nothing" then Preview.run(ctx, "preparing the undo", function() end) end
 
-    -- The cues as they are now are kept too, so that the undo can be undone.
+    -- The cue as it is now is kept too, so that the undo can be undone. And those that MA3 wrote into.
     ctx:openUndo("MCP: undo " .. change.id)
-    local entry = { kind = "cue", undo_of = change.id, sequence = seq.no, targets = Json.array({}), summary = "Undid: " .. tostring(change.summary) }
-    local targets = {}
-    for _, step in ipairs(steps) do
-        local target = { k = step.k, part = step.t.part, action = step.onlyProps and "properties" or "undo", before = Cue.record(step.snap) }
-        if a.backup ~= false and not step.onlyProps and #step.does > 0 then
-            local ok, copy = pcall(Backup.copy, ctx, seq, step.k, step.snap, true)
-            if ok then
-                target.backup = copy
-            elseif step.newer or type(copy) ~= "table" or not (copy.code == "backup_failed" or copy.code == "preview_in_use") then
-                error(copy, 0)
-            else
-                -- Only this server's own edit goes away, so this is no reason to refuse. What the message
-                -- says after its first sentence is about an edit that stops there.
-                local why = copy.code == "preview_in_use" and "There are values of somebody else in Preview." or copy.message:match("^(.-%.)%s") or copy.message
-                ctx:warn("Cue " .. cueText(step.k) .. " was not copied before the undo, so the undo itself cannot be undone. " .. why)
-            end
-        end
-        targets[step.place] = target
-        step.target = target
+    local target = { k = t.k, part = t.part, action = step.onlyProps and "properties" or "undo", before = Cue.record(step.snap) }
+    local entry = rest or { kind = "cue", undo_of = change.id, sequence = seq.no, targets = Json.array({ target }), summary = undoneText(change.summary),
+        behind = not step.onlyProps and reachedFrom(before, step.k) or nil }
+    local function copied(k, snap)
+        local ok, copy = pcall(Backup.copy, ctx, seq, k, snap, true)
+        if ok then return copy end
+        if step.newer or type(copy) ~= "table" or not (copy.code == "backup_failed" or copy.code == "preview_in_use") then error(copy, 0) end
+        -- Only this server's own edit goes away, so this is no reason to refuse. What the message
+        -- says after its first sentence is about an edit that stops there.
+        local why = copy.code == "preview_in_use" and "There are values in the Preview programmer that are not from me." or copy.message:match("^(.-%.)%s") or copy.message
+        ctx:warn("Cue " .. cueText(k) .. " was not copied before the undo, so the undo itself cannot be undone" .. (k ~= step.k and " completely" or "") .. ". " .. why)
     end
-    for i, target in ipairs(targets) do entry.targets[i] = target end
+    if a.backup ~= false and not step.onlyProps and #step.does > 0 then target.backup = copied(step.k, step.snap) end
+    local backups = {}
+    for _, w in ipairs(a.backup ~= false and change.written or {}) do
+        local k = math.floor(w.k)
+        local h = w.rows and Cue.find(seq, k)
+        if h then backups[k] = w.backup or copied(k, Cue.snapshot(ctx, h)) end
+    end
     Log.begin(ctx, entry)
-    local prints, kept, reached = Json.array({}), Json.array({}), {}
-    for _, step in ipairs(steps) do reached[step.k] = { was = step.snap } end
+    local touched, prints, was = {}, Json.array({}), nil
+    noteTouched(touched, step.k, step.snap, step.snap)
     local ok, err = pcall(function()
-        for i, step in ipairs(steps) do
-            local rest = {}
-            for j = i + 1, #steps do rest[#rest + 1] = steps[j] end
-            local now = doUndo(ctx, seq, step, rest, kept, reached, a.allow_live)
-            reached[step.k].now = now
-            step.done, step.target.after, step.target.gone = true, Cue.record(now), not now or nil
-            prints[#prints + 1] = { k = step.k, print = knownAgain(ctx, change, step, now) }
-        end
+        for _, b in ipairs(back) do putBack(ctx, seq, b, touched, a.allow_live) end
+        local now
+        now, was = doUndo(ctx, seq, step, touched, a.allow_live)
+        target.after, target.gone = Cue.record(now), not now or nil
+        noteTouched(touched, step.k, step.snap, now)
+        if not rest then prints[1] = { k = step.k, print = knownAgain(ctx, change, step, now) } end
     end)
-    ctx.cleaning = true -- only the log and the answer are missing
     if ok then
-        for k, cue in pairs(reached) do before = Book.with(before, k, pageOf(k, cue.was)) end
-        local after = before
-        for k, cue in pairs(reached) do after = Book.with(after, k, pageOf(k, cue.now)) end
-        out.tracks_into = Book.later(ctx, before, after, first)
-    else
-        pcall(function()
-            for _, step in ipairs(steps) do
-                if not step.done then
-                    local h = Cue.find(seq, step.k)
-                    step.target.after, step.target.gone = h and Cue.record(Cue.snapshot(ctx, h)) or nil, not h or nil
+        local okBack, problems = pcall(takeBack, ctx, seq, change, step.k, touched, backups, a, entry)
+        if not okBack then
+            ctx:warn("Values that MA3 wrote into other cues because of this change are still there: " .. (type(problems) == "table" and problems.message or tostring(problems))
+                .. " The undo itself was made." .. (entry.to_take_back and " To take them out as well, call ma3_undo_change(\"" .. change.id .. "\") again when that is solved." or ""))
+        end
+    end
+    ctx.cleaning = true -- only the log and the answer are missing
+    -- What an interrupted change did to other cues was not noted any more.
+    local unclear = Json.array({})
+    for _, e in ipairs(change.state == "started" and change.expected or {}) do
+        local h = e.k ~= step.k and Cue.find(seq, e.k)
+        if h and Cue.snapshot(ctx, h).print.values ~= e.print then table.insert(unclear, cueText(e.k)) end
+    end
+    if #unclear > 0 then
+        ctx:warn("The change was interrupted while MA3 was working on other cues too. Please look at cue " .. table.concat(unclear, ", ")
+            .. ": it is not as it was before, and I do not know which values in it are from that change.")
+    end
+    -- What is different in the cues behind it.
+    pcall(function()
+        for k, cue in pairs(touched) do before = Book.with(before, k, pageOf(k, cue.was)) end
+        local written, taken = {}, Json.array({})
+        for _, k in ipairs(sortedKeys(touched)) do
+            local cue = touched[k]
+            if k ~= step.k and cue.now then
+                local new, gone = difference(ctx, k, cue.was, cue.now, before), difference(ctx, k, cue.now, cue.was)
+                if new then new.why, written[#written + 1] = cue.why, new end
+                if gone then
+                    gone.why, gone.backup, gone.print, taken[#taken + 1] = cue.why, backups[k], cue.now.print.values, gone
+                    for _, w in ipairs(change.written or {}) do if w.k == k then gone.why = w.why end end
                 end
             end
+        end
+        noteWritten(entry, written)
+        noteWritten(entry, change.to_take_back or {}) -- this undoes an undo that could not take them out
+        tellWritten(ctx, written, out)
+        for _, w in ipairs(taken) do
+            entry.taken_back, out.taken_back = entry.taken_back or Json.array({}), out.taken_back or Json.array({})
+            table.insert(entry.taken_back, w)
+            table.insert(out.taken_back, { cue = w.cue, k = w.k, values = w.values, backup = backupInfo(w.backup) })
+        end
+    end)
+    if ok then
+        local after = before
+        for k, cue in pairs(touched) do after = Book.with(after, k, pageOf(k, cue.now)) end
+        out.tracks_into = Book.later(ctx, before, after, step.k)
+        -- What was not kept out when the change was made comes back now, and that is as it should be.
+        if not change.behind then tellOpen(ctx, after, out.tracks_into) end
+        local now, trigger = touched[step.k].now, nil
+        if now and not (step.snap and step.snap.props.trigger_type == now.props.trigger_type and Obj.sameTime(step.snap.props.trigger_time, now.props.trigger_time)) then
+            trigger = step.k
+        end
+        if was then Stage.moved(ctx, seq, was, before, after, step.k, trigger) end
+    else
+        pcall(function()
+            local h = Cue.find(seq, step.k)
+            target.after, target.gone = h and Cue.record(Cue.snapshot(ctx, h)) or nil, not h or nil
         end)
         if type(err) == "table" and ctx.touched then
             err.message = err.message .. " The undo is not complete. Look at the cue. To go on, repeat it with override=True; to go back, undo change " .. entry.id .. "."
         end
     end
-    entry.kept_by_break = #kept > 0 and kept or nil
     Log.close(ctx, entry, ok, err)
-    out.undone, out.change_id, out.prints, out.kept_by_break = change.id, entry.id, prints, entry.kept_by_break
+    out.undone, out.change_id, out.prints = change.id, entry.id, prints
     return out
 end)
 
-operation("recover", "program", "the recovery", function(ctx) return Preview.recover(ctx) end)
+operation("recover", "program", "the recovery", function(ctx, a) return Preview.recover(ctx, a.override == true) end)
 
 
 -- ---- executors --------------------------------------------------------------
@@ -5831,11 +6770,11 @@ operation("recover", "program", "the recovery", function(ctx) return Preview.rec
 -- An executor has no name of its own. It shows the name of what is on it, and labeling the
 -- executor renames that object, wherever it is used.
 local function labelExecutor(ctx, address, name)
-    local target = assignedTo(executorAt(address))
+    local target = assignedTo(Obj.at(address))
     local before = target and Obj.name(target)
     ctx:cmd("Label " .. address .. ' "' .. name .. '"', true)
     ctx:pause()
-    local shown, now = Obj.name(executorAt(address)), target and Obj.name(target)
+    local shown, now = Obj.name(Obj.at(address)), target and Obj.name(target)
     if now == before then
         if shown ~= name then fail("not_applied", "MA3 said OK, but " .. address .. " is still called \"" .. tostring(shown) .. "\".") end
         return shown, nil
@@ -5851,10 +6790,10 @@ operation("exec.assign", "program", "the assignment", function(ctx, a)
     if not kind:match("^[A-Za-z]+$") then fail("bad_argument", "The object type must be one word, for example Sequence or Macro.") end
     local number = integer(a.object_number, "The object number", 1, 999999)
     local address = executorAddress(a)
-    local source = Obj.list(kind .. " " .. number)[1]
+    local source = Obj.at(kind .. " " .. number)
     if not source then fail("not_found", kind .. " " .. number .. " does not exist.") end
 
-    local exec = executorAt(address)
+    local exec = Obj.at(address)
     local old = exec and assignedTo(exec)
     local before = old and { class = Obj.class(old), no = Obj.no(old), name = Obj.name(old) } or nil
     local same = old and Obj.addr(old) == Obj.addr(source) or false
@@ -5863,7 +6802,7 @@ operation("exec.assign", "program", "the assignment", function(ctx, a)
             fail("occupied", address .. " already holds " .. tostring(before.class) .. " \"" .. tostring(before.name)
                 .. "\". Nothing was changed. Choose a free executor, or pass override=True to replace it.")
         end
-        if isRunning(exec) or isRunning(old) then
+        if Seq.runs(exec) or Seq.runs(old) then
             Mode.require("full", "replacing " .. tostring(before.name) .. ", which is running on " .. address .. ",")
         end
     end
@@ -5874,7 +6813,7 @@ operation("exec.assign", "program", "the assignment", function(ctx, a)
     local ok, err = pcall(function()
         if not same then ctx:cmd("Assign " .. kind .. " " .. number .. " At " .. address .. " /NoConfirmation", true) end
         ctx:pause()
-        local now = executorAt(address)
+        local now = Obj.at(address)
         local target = now and assignedTo(now)
         if not target or Obj.addr(target) ~= Obj.addr(source) then
             fail("not_applied", "MA3 said OK, but " .. address .. " does not hold " .. kind .. " " .. number .. ".")
@@ -5892,7 +6831,7 @@ end)
 operation("exec.label", "program", "the label", function(ctx, a)
     local address, name = executorAddress(a), cleanName(a.name)
     if not name then fail("bad_argument", "A name is needed.") end
-    local exec = executorAt(address)
+    local exec = Obj.at(address)
     if not exec then fail("not_found", address .. " is empty.") end
     local before, label, renamed = Obj.name(exec), nil, nil
     ctx:openUndo("MCP: label " .. address)
@@ -5948,7 +6887,7 @@ end)
 
 local function executorInUse(a)
     local address = executorAddress(a)
-    local exec = executorAt(address)
+    local exec = Obj.at(address)
     local target = exec and assignedTo(exec)
     if not target then fail("not_found", address .. " is empty.") end
     return address, exec, target
@@ -5961,7 +6900,7 @@ operation("exec.go", "full", "playback", function(ctx, a)
     ctx.summary = word .. " " .. address
     ctx:cmd(word .. " " .. address, true)
     ctx:pause(0.1)
-    return { address = address, action = a.action, assigned = Obj.name(target), is_running = isRunning(exec) or isRunning(target) }
+    return { address = address, action = a.action, assigned = Obj.name(target), is_running = Seq.runs(exec) or Seq.runs(target) }
 end)
 
 operation("exec.fader", "full", "moving a fader", function(ctx, a)
@@ -6020,28 +6959,66 @@ local ASKS = {
     exchange = 3, insert = 2, newshow = 3, oops = 1, paste = 3, reboot = 1, restart = 3, shutdown = 2,
 }
 
+-- The commands of a line in small letters, one by one.
+local function commandsOf(text)
+    local out, start, quoted = {}, 1, false
+    for i = 1, #text + 1 do
+        local c = text:sub(i, i)
+        if c == '"' then quoted = not quoted end
+        if c == "" or (c == ";" and not quoted) then out[#out + 1], start = lower(text:sub(start, i - 1)), i + 1 end
+    end
+    return out
+end
+
+-- Whether a word is this keyword. The console takes them shortened, but not shorter than so many letters.
+local function isWord(word, name, short) return word ~= nil and #word >= short and name:sub(1, #word) == word end
+
 -- Why this line would open such a window and what to do about it, or nil.
 local function asks(text)
-    local low, start, quoted = lower(text) .. ";", 1, false
-    for i = 1, #low do
-        local c = low:sub(i, i)
-        if c == '"' then quoted = not quoted end
-        if (c == ";" and not quoted) or i == #low then
-            local part = low:sub(start, i - 1):gsub('"[^"]*"', '""')
-            start = i + 1
-            local word, rest = part:match("^ *([a-z]+) *(.-) *$")
-            local function is(name, short) return word and #word >= short and name:sub(1, #word) == word end
-            -- MA3 takes /NoConfirmation for the new name here.
-            if is("saveshow", 2) and rest ~= "" then
-                return "Use SaveShow with nothing behind it. With a new name, and also with /NC, MA3 opens a window at the console and waits for somebody to answer it."
+    for _, command in ipairs(commandsOf(text)) do
+        local part = command:gsub('"[^"]*"', '""')
+        local word, rest = part:match("^ *([a-z]+) *(.-) *$")
+        -- MA3 takes /NoConfirmation for the new name here.
+        if isWord(word, "saveshow", 2) and rest ~= "" then
+            return "Use SaveShow with nothing behind it. With a new name, and also with /NC, MA3 opens a window at the console and waits for somebody to answer it."
+        end
+        local answered = false
+        for option in part:gmatch("/ *([a-z]+)") do
+            answered = answered or option == "nc" or ("noconfirmation"):sub(1, #option) == option
+        end
+        for name, short in pairs(ASKS) do
+            if not answered and isWord(word, name, short) then
+                return "Add /NC to the " .. name .. " command. Otherwise MA3 can open a window at the console and wait for somebody to answer it."
             end
-            local answered = false
-            for option in part:gmatch("/ *([a-z]+)") do
-                answered = answered or option == "nc" or ("noconfirmation"):sub(1, #option) == option
-            end
-            for name, short in pairs(ASKS) do
-                if not answered and is(name, short) then
-                    return "Add /NC to the " .. name .. " command. Otherwise MA3 can open a window at the console and wait for somebody to answer it."
+        end
+    end
+    return nil
+end
+
+-- Copying a cue as a whole can stop all playback, see copyCue. Tells why this line must not be run because of
+-- that, or nil. It looks at all cues of the sequences that are copied from: how a line names them is up to MA3.
+local function copiesSplitCue(ctx, text)
+    for _, command in ipairs(commandsOf(text)) do
+        local word, rest = command:match("^ *([a-z]+)(.*)$")
+        local source = (rest or ""):gsub(" at .*$", "")
+        if isWord(word, "copy", 2) and source:find("%f[%a]cue?%f[%A]") and not source:find("%f[%a]part?%f[%A]") then
+            local numbers = {}
+            for no in source:gmatch("%f[%a]seq%a* *(%d+)") do numbers[#numbers + 1] = tonumber(no) end
+            for _, no in ipairs(#numbers > 0 and numbers or { 0 }) do
+                local seq = Seq.resolve(ctx, no)
+                for _, c in ipairs(Seq.cues(seq)) do
+                    local part = {} -- the one that has a channel
+                    for _, p in ipairs(Cue.values(ctx, c.h)) do
+                        for ui in pairs(p.rows) do
+                            local channel = math.floor(ui)
+                            if part[channel] and part[channel] ~= p.no then
+                                return "Sequence " .. seq.no .. " cue " .. cueText(c.k) .. " has values for the same channels in several parts. When such a cue is copied as a whole, "
+                                    .. "MA3 2.5.1 can stop playing any sequence until it is started again. Copy its parts one by one: Copy Sequence " .. seq.no .. " Cue " .. cueText(c.k)
+                                    .. " Part " .. part[channel] .. " At ... Part " .. part[channel] .. " /NC."
+                            end
+                            part[channel] = p.no
+                        end
+                    end
                 end
             end
         end
@@ -6059,19 +7036,40 @@ operation("cmd", "program", "the command", function(ctx, a)
         out.command, out.answer = text, "OK"
         return out
     end
+    -- Values that a command took out of the programmer are not ours any more, see lostOnes.
+    local function forget()
+        local rows = Prog.scan(ctx).rows
+        for ui in pairs(G.ours or {}) do if not rows[ui] then G.ours[ui] = nil end end
+        return rows
+    end
     if kind then
         needNormal()
         local lease = Prog.lease(ctx)
-        local before = kind == "value" and Prog.scan(ctx)
-        ctx.touched = kind == "value"
-        ctx:cmd(text)
-        if before then
-            lease.dirty = true
-            ctx:pause()
-            G.ours = G.ours or {}
-            for ui, v in pairs(Prog.difference(Prog.scan(ctx), before)) do G.ours[ui] = v end
-            ctx:warn(LIVE)
+        if kind ~= "value" then
+            ctx:cmd(text)
+            if kind == "clear" then forget() end
+            return { command = text, answer = "OK" }
         end
+        -- The selection first, to see whose values are on these fixtures. Nobody knows beforehand which
+        -- channels a preset sets.
+        local before, selection, at = Prog.scan(ctx).rows, text:match("^(.-) +([Aa][Tt] +.+)$")
+        if not selection or lower(selection):find("^attribute ") then at = text else ctx:cmd(selection) end
+        local reach = channelsOn(ctx, Fixture.reach(ctx, setOf(Selection.list())))
+        ctx:hold(function()
+            local others = othersOn(ctx, reach, "fixtures")
+            if others then
+                fail("in_use", others .. ". " .. ONLY_ONE .. ", so this command could take theirs away for good. Nothing was set. "
+                    .. "ma3_set_attribute only touches the attribute that you name.")
+            end
+            lease.dirty, ctx.touched = true, true
+            ctx:cmd(at)
+        end)
+        ctx:pause()
+        G.ours = G.ours or {}
+        for ui, v in pairs(Prog.difference(forget(), before)) do
+            if Prog.owner(ctx, ui, v) ~= "not ours" then G.ours[ui] = v end
+        end
+        ctx:warn(LIVE)
         return { command = text, answer = "OK" }
     end
     Mode.require("full", "\"" .. text .. "\"")
@@ -6081,10 +7079,15 @@ operation("cmd", "program", "the command", function(ctx, a)
     end
     local window = asks(text)
     if window then fail("bad_argument", window .. " Nothing was run.") end
+    local split = copiesSplitCue(ctx, text)
+    if split then fail("not_supported", split .. " Nothing was run.") end
     -- Nobody can tell which commands use the programmer, so this counts for all of them. The
     -- playback tools do not need it.
     Profile.check()
     ctx:cmd(text, true)
+    ctx.cleaning = true -- it was run, so nothing may take the answer away
+    ctx:pause()
+    if Prog.environment() == "Normal" then forget() end
     ctx:warn("This was a raw command: it was not checked, backed up or written to the change log.")
     return { command = text, answer = "OK" }
 end, function(a) return ownProgrammerCommand(tostring(a.command or "")) == "clearall" end)
@@ -6188,7 +7191,7 @@ local function storeMacros(first)
         { "MCP stop", "off" }, { "MCP read only", "read" }, { "MCP program", "program" }, { "MCP full access", "full" },
     }
     for i = 0, #macros - 1 do
-        if #Obj.list("Macro " .. (first + i)) > 0 then
+        if Obj.at("Macro " .. (first + i)) then
             return log("macro " .. (first + i) .. " exists already. Nothing was stored. Choose a number with four free macros.")
         end
     end
@@ -6199,7 +7202,7 @@ local function storeMacros(first)
             Cmd("Store " .. address .. " /NoConfirmation")
             Cmd("Label " .. address .. ' "' .. m[1] .. '"')
             Cmd("Store " .. address .. ".1 /NoConfirmation")
-            local line = Obj.list(address .. ".1")[1]
+            local line = Obj.at(address .. ".1")
             if not line then error("the line of " .. address .. " was not created", 0) end
             line:Set("Command", command)
             if Obj.text(line, "Command") ~= command then error(address .. " holds " .. tostring(Obj.text(line, "Command")), 0) end
@@ -6235,7 +7238,7 @@ local function start(override)
     if not stored or stored == "full" then Mode.set("program") end
 
     local user = Station.user()
-    if user ~= G.user then G.lease, G.ours, G.leftAfterClear = nil, nil, nil end -- those were about another programmer
+    if user ~= G.user then G.lease, G.ours = nil, nil end -- those were about another programmer
     G.user = user
     -- Random numbers alone can be the same on two stations that start in the same second.
     local origin = table.concat({ Station.network("HostName") or "?", user or "?", tostring(mine), clock(), math.random() }, " ")

@@ -70,18 +70,20 @@ def idle_console(folder):
 
 @pytest.fixture
 def console(idle_console, agent):
-    """The console with the plugin running. No test may open a window or leave an undo group open."""
+    """The console with the plugin running. No test may open a window, leave an undo group open, or break the console."""
     idle_console.call()
     idle_console.run()
     yield idle_console
     idle_console.freeze()
     assert idle_console.popups == [], "a window would have opened at the console"
     assert idle_console.open_undo == []
+    assert idle_console.frozen == [], "this question freezes the real console for good"
+    assert not idle_console.dead, "copying a cue like this stops all playback of the real console"
 
 
 # What may run outside Preview: switching, making backups, and undoing. Nothing of it uses the
 # programmer or starts anything.
-OUTSIDE = r"^(Preview On|Preview Off|(Copy|Set|Delete) Sequence \d+ Cue .*)$"
+OUTSIDE = r"^(Preview On|Preview Off|(Copy|Set|Delete) Sequence \d+ Cue .*|Assign (Filter|World) \d+ At Sequence \d+ Cue .*)$"
 
 
 @pytest.fixture
@@ -105,9 +107,8 @@ def stage(console):
     assert console.stage_changes == []
     assert (console.stage(), console.operator.live, console.agent.live) == before
     assert console.agent.env.name == "Normal"
-    assert (8, "Dimmer") in console.operator.previewed
-    if not console.quirks.shared_preview:
-        assert console.agent.previewed == {}
+    assert console.operator.previewed == {(8, "Dimmer"): 12}
+    assert console.agent.previewed == {}
     outside = [text for who, env, text in console.commands if who == "MCP" and env == "Normal"]
     assert [text for text in outside if not re.match(OUTSIDE, text)] == []
 
@@ -150,8 +151,9 @@ def change_log(console: Console) -> list[dict]:
 
 
 def edit_as_operator(console: Console, cue=2, sequence=1, what="Fixture 9 At 33") -> None:
-    """The operator adds a value to a cue at the console."""
-    for text in ("ClearAll", what, f'Store Sequence {sequence} Cue {cue} /Merge /CueOnly "Off" /NoConfirmation', "ClearAll"):
+    """The operator adds a value to a cue at the console. what: one command or several"""
+    what = [what] if isinstance(what, str) else what
+    for text in ("ClearAll", *what, f'Store Sequence {sequence} Cue {cue} /Merge /CueOnly "Off" /NoConfirmation', "ClearAll"):
         console.operator.cmd(text)
 
 
@@ -162,7 +164,7 @@ def state(console: Console, sequence=1) -> dict:
         return p.name, times, p.command, p.tracking_distance, {ui: (v.shown, v.preset and v.preset.name) for ui, v in p.values.items()}
 
     def cue(c):
-        return c.trigger, c.trigger_time, c.release, c.breaks, c.asserts, {p.no: part(p) for p in c._kids}
+        return c.trigger, c.trigger_time, c.release, c.breaks, c.asserts, {p.no: part(p) for p in c._kids}, c.allow_duplicates, c.note
 
     return {c.no: cue(c) for c in console.sequence(sequence).cues}
 
@@ -170,7 +172,42 @@ def state(console: Console, sequence=1) -> dict:
 def look_of(console: Console, cue, sequence=1) -> dict[tuple, float]:
     """What a cue looks like on stage: its own values and what tracks in."""
     s = console.sequence(sequence)
-    return {(console.channels[ui][0].ref, console.channels[ui][1]): v for ui, v in s.tracked(s.cue(cue).no).items()}
+    return {(console.channels[int(ui)][0].ref, console.attribute(ui)): v for ui, v in s.tracked(s.cue(cue).no).items()}
+
+
+def play(console: Console, *commands) -> None:
+    """
+    The operator starts or stops something. The console does that a frame later, and what it
+    changes on stage is not counted.
+    """
+    def done():
+        with console.lock:
+            return not any(s.waiting for s in console.pool.Sequences._kids)
+
+    for text in commands:
+        console.operator.cmd(text)
+        console.wait(done)
+    console.stage_changes.clear()
+
+
+def by_agent(console: Console) -> list[str]:
+    """What the agent changed on stage, without what the operator did."""
+    return [why for why in console.stage_changes if why.startswith(("MCP", "SetProgPhaser"))]
+
+
+def in_the_next_frame(console: Console, pattern: str, action) -> None:
+    """
+    Runs action once, in the frame after the next matching command of the plugin. In the frame of
+    the command itself nobody else can do anything, see console.after().
+    """
+    console.commands.clear()
+
+    def look():
+        if console.sent(pattern):
+            console.on_frame.remove(look)
+            action()
+
+    console.on_frame.append(look)
 
 
 def when_reading(console: Console, action, cue=None, nth=1) -> None:

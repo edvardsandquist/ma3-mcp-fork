@@ -15,7 +15,7 @@ from ma3_mcp import __version__
 from ma3_mcp.config import get_command_file, get_user
 from ma3_mcp.errors import MA3Error
 from ma3_mcp.ma3_comm import Answer, connection
-from ma3_mcp.render import clean, group_rows, to_json
+from ma3_mcp.render import clean, group_rows, number, to_json
 
 
 class StrictMCP(FastMCP):
@@ -134,7 +134,7 @@ def _learn(result: Any, sequence: Optional[int] = None) -> None:
     sequence = result.get("sequence", sequence)
     if sequence and "k" in result:
         connection.remember(sequence, result["k"], result.get("print"))
-    for key in ("cues", "prints", "next_cue", "kept_by_break"):
+    for key in ("cues", "prints", "next_cue", "kept_by_break", "taken_back"):
         _learn(result.get(key), sequence)
 
 
@@ -379,8 +379,9 @@ def ma3_set_cue_values(
     Args:
         fixtures: "1 Thru 10 + 15", "Group 5"
         values: Percent for each attribute, for example {"Dimmer": 80, "Pan": 50}.
-            ma3_list_attributes shows the names. Setting one color of a mix also stores the
-            others; the result lists everything.
+            ma3_list_attributes shows the names. Only what you name is stored, so name every
+            color of a mix. "untouched" lists attributes that belong to these and were left
+            alone, for example Tilt when you set Pan.
         cue, sequence, part, name, mode, fade_in, fade_out, cue_only, dry_run, override,
         allow_live, backup: see ma3_apply_preset_to_cue
     """
@@ -485,7 +486,7 @@ def ma3_get_fixture_value(fixture_id: int, attribute: str) -> str:
 
 
 @tool(changes=True)
-def ma3_set_attribute_single(fixture_id: int, attribute: str, value: float) -> str:
+def ma3_set_attribute_single(fixture_id: int, attribute: str, value: float, override: bool = False) -> str:
     """
     LIVE: select one fixture and set an attribute. Changes the stage at once.
 
@@ -495,8 +496,9 @@ def ma3_set_attribute_single(fixture_id: int, attribute: str, value: float) -> s
         fixture_id: The fixture ID (FID)
         attribute: Attribute name
         value: 0-100
+        override: see ma3_set_attribute
     """
-    return _show(_call("prog.set", changes=True, fixture=fixture_id, values=[[attribute, value]]))
+    return _show(_call("prog.set", changes=True, fixture=fixture_id, values=[[attribute, value]], override=override))
 
 
 @tool()
@@ -563,8 +565,8 @@ def _fixtures_of(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 _OWNERS = (
-    'owner "unknown" means that the console does not tell whose value it is: it can show values of other users too. '
-    '"ours" was set by you, "not ours" was still there after you cleared your programmer.'
+    'owner "unknown": MA3 only tells whose value it is while that value is on stage. It is not in Blind, and not under a '
+    "playback with a higher priority."
 )
 
 
@@ -573,7 +575,8 @@ def ma3_list_programmer() -> str:
     """
     List the fixtures with values in the live programmer, whether they are selected or not.
 
-    Values of other users can be included. ma3_list_programmer_detailed shows the values.
+    Values of other users are included. ma3_list_programmer_detailed shows the values and whose
+    they are.
     """
     answer = _call("prog.scan")
     rows = answer.result.pop("rows")
@@ -591,9 +594,9 @@ def ma3_list_programmer_detailed() -> str:
     List every value in the live programmer, whether the fixture is selected or not.
 
     Fixtures with the same values are put together. "active": false marks values that were
-    stored already; MA3 does not store them again. "preset" is the preset that was applied
-    last; MA3 goes on showing it when the value was changed by hand after that. "owner" tells
-    whose value it is, as far as that is known: "ours", "not ours" or "unknown".
+    stored already; MA3 does not store them again. "owner" tells whose value it is: "ours",
+    "not ours" (then "user" is who it belongs to) or "unknown". When two users set the same
+    channel, MA3 only shows and stores the value that was set last.
     """
     answer = _call("prog.scan")
     rows = answer.result.pop("rows")
@@ -614,7 +617,7 @@ def ma3_clear_programmer() -> str:
 
 
 @tool(changes=True)
-def ma3_set_attribute(attribute: str, value: float) -> str:
+def ma3_set_attribute(attribute: str, value: float, override: bool = False) -> str:
     """
     LIVE: set an attribute on the selected fixtures. Changes the stage at once.
 
@@ -623,12 +626,14 @@ def ma3_set_attribute(attribute: str, value: float) -> str:
     Args:
         attribute: "Dimmer", "Pan", "Tilt", "ColorRGB_R", ... (see ma3_list_attributes)
         value: 0-100 (for Pan and Tilt 50 is the center)
+        override: Go on although another user has values on the same channels. MA3 throws
+            theirs away then, and they do not come back when you clear yours. Ask them first.
     """
-    return _show(_call("prog.set", changes=True, values=[[attribute, value]]))
+    return _show(_call("prog.set", changes=True, values=[[attribute, value]], override=override))
 
 
 @tool(changes=True)
-def ma3_set_color(red: float, green: float, blue: float) -> str:
+def ma3_set_color(red: float, green: float, blue: float, override: bool = False) -> str:
     """
     LIVE: set the RGB color of the selected fixtures. Changes the stage at once.
 
@@ -637,13 +642,14 @@ def ma3_set_color(red: float, green: float, blue: float) -> str:
 
     Args:
         red, green, blue: 0-100
+        override: see ma3_set_attribute
     """
     values = [["ColorRGB_R", red], ["ColorRGB_G", green], ["ColorRGB_B", blue]]
-    return _show(_call("prog.set", changes=True, values=values))
+    return _show(_call("prog.set", changes=True, values=values, override=override))
 
 
 @tool(changes=True)
-def ma3_set_position(pan: float, tilt: float) -> str:
+def ma3_set_position(pan: float, tilt: float, override: bool = False) -> str:
     """
     LIVE: set pan and tilt of the selected fixtures. Changes the stage at once.
 
@@ -652,8 +658,9 @@ def ma3_set_position(pan: float, tilt: float) -> str:
 
     Args:
         pan, tilt: 0-100 (50 = center)
+        override: see ma3_set_attribute
     """
-    return _show(_call("prog.set", changes=True, values=[["Pan", pan], ["Tilt", tilt]]))
+    return _show(_call("prog.set", changes=True, values=[["Pan", pan], ["Tilt", tilt]], override=override))
 
 
 # =============================================================================
@@ -843,11 +850,13 @@ def ma3_get_change_log(limit: int = 20) -> str:
     entries = []
     for change in answer.result["changes"]:
         entry = {key: change.get(key) for key in ("id", "time", "client", "summary", "state", "undone_by")}
+        if change.get("to_take_back"):
+            entry["unfinished"] = f"Values that MA3 wrote are still in cue {', '.join(w['cue'] for w in change['to_take_back'])}. Undo {change.get('undo_of')} again."
         if change.get("show") != showfile:
             entry["showfile"] = change.get("show")
         backups = [t["backup"] for t in change.get("targets") or [] if t.get("backup")]
         if backups:
-            entry["backup"] = {"sequence": backups[0]["sequence"], "cue": backups[0]["cue"] / 1000}
+            entry["backup"] = {"sequence": backups[0]["sequence"], "cue": number(str(backups[0]["cue"] / 1000))}
         entries.append(entry)
     answer.result["changes"] = entries
     return _show(answer)
@@ -861,8 +870,9 @@ def ma3_undo_change(
     Put a cue back to how it was before one of your changes.
 
     Only what that change touched goes back: after a change of a time, the values stay as they
-    are. Stops when somebody changed the same things since then. "does" lists what it did. An
-    undo is a change too, so it can be undone with its own change_id.
+    are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
+    again, see "taken_back". Stops when somebody changed the same things since then. "does"
+    lists what it did. An undo is a change too, so it can be undone with its own change_id.
 
     Args:
         change_id: From the result of the change, or from ma3_get_change_log
@@ -876,14 +886,18 @@ def ma3_undo_change(
 
 
 @tool(changes=True)
-def ma3_recover() -> str:
+def ma3_recover(override: bool = False) -> str:
     """
     Clean up after an edit that was interrupted, for example because the console restarted.
 
-    Clears only what that edit left in the Preview programmer, and leaves Preview. Use it
-    when an error or ma3_status says so.
+    Empties your own Preview programmer and leaves Preview. Use it when an error or
+    ma3_status says so.
+
+    Args:
+        override: Also when no edit was interrupted: clears what somebody else left in the
+            Preview programmer of your user. Ask the operator first.
     """
-    return _show(_call("recover", changes=True))
+    return _show(_call("recover", changes=True, override=override))
 
 
 # =============================================================================

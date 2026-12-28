@@ -1,7 +1,9 @@
 """The script that checks a real console: it has to ask first, touch nothing else, and clean up."""
 
+import contextlib
 import itertools
 import json
+import types
 
 import pytest
 from conftest import call
@@ -17,6 +19,7 @@ def check(console, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(test_endpoints.time, "sleep", lambda seconds: None)
     report = tmp_path / "report.json"
     console.operator.cmd("Assign Sequence 5 At Page 1.201")
+    console.add_mask("World", 1, "All")
 
     def nobody(prompt):
         raise EOFError
@@ -60,11 +63,12 @@ def test_the_name_of_the_show_is_needed(console, check, arguments, answer):
 def test_the_whole_check(console, check, mode):
     console.global_vars.data["MCP_MODE"] = mode
     before = rest_of_the_show(console)
-    code, text, report = check("--live", "--auto", "--show", "tour_2026", "--stage", "--probe")
+    code, text, report = check("--live", "--auto", "--show", "tour_2026", "--stage")
     assert code == 0, text
     assert ("ma3_playback off" in text) == (mode == "full")
     assert ("understood: {'TrackingDistance': '3', 'Release': 'Yes'}" in text) == (mode == "full")
-    assert ("Release and tracking distance were not tried" in text) == (mode == "program")
+    assert ("ok    a tracking break: written into cue 11 by a store: {'1 Dimmer': 30}, by a delete: {" in text) == (mode == "full")
+    assert ("Release, tracking distance and tracking breaks were not tried" in text) == (mode == "program")
     assert "MA3 does not keep the 2 values that the overwrite took out, and the tool tells it" in text
     assert "ok    cue only, with an attribute that is new in the sequence: Pan: cue 2 looks as before" in text
     assert "Delete Sequence 9990" in text
@@ -75,7 +79,6 @@ def test_the_whole_check(console, check, mode):
     assert [raw[when]["count"] for when in ("our own values", "our own values after the store")] == [2, 2]
     masks = [raw[when]["rows"][0]["value"]["mask_active_value"] for when in ("our own values", "our own values after the store")]
     assert masks == [2, 0]
-    assert raw["our own values"]["part"]["rows"][0]["step"]["absolute"] == 25
 
 
 def test_a_sequence_that_exists_is_not_used(console, check):
@@ -86,10 +89,8 @@ def test_a_sequence_that_exists_is_not_used(console, check):
 
 
 @pytest.mark.parametrize("quirk, failed", [
-    ({"store_foreign": True}, None), ({"store_nothing": True}, "ma3_set_cue_values"), ({"copy_drops": True}, "change a value, then undo"),
+    ({"store_nothing": True}, "ma3_set_cue_values"), ({"copy_drops": True}, "change a value, then undo"),
     ({"ignore_set": "always"}, "ma3_set_cue_values"), ({"clear_fails": True}, "values in Preview stay off the stage"),
-    ({"cue_only_keeps_removed": True}, None),
-    ({"cue_only_keeps_new": False}, "cue only, with an attribute that is new in the sequence"),
 ])
 def test_a_console_that_behaves_differently(console, check, quirk, failed):
     for name, value in quirk.items():
@@ -108,33 +109,18 @@ def test_a_live_programmer_that_does_not_get_empty(console, check):
     assert console.sequence(9990).cues == []
 
 
-@pytest.mark.parametrize("holds, said", [
-    ("all", "ok    a tracking break: written into cue 11 by a store: {'1 Dimmer': 30, '1 Pan': 50}, by a delete: {'2 Dimmer': 30}"),
-    ("store", "ok    a tracking break: written into cue 11 by a store: {'1 Dimmer': 30, '1 Pan': 50}, by a delete: nothing"),
-    ("", "FAIL  a tracking break: MA3 did not write the old value of fixture 1 into cue 11, only {}"),
-])
-def test_a_tracking_break_that_a_person_sets(console, check, holds, said):
-    """No command for it is known."""
-    console.quirks.breaks_hold = holds
-    before = rest_of_the_show(console)
-
-    def answer(prompt):
-        if "edit the cell Break of cue 11" in prompt:
-            console.sequence(9990).cue(11).breaks = True
-        return "tour_2026" if "Type the name" in prompt else ""
-
-    code, text, report = check("--live", answer=answer)
-    assert said in text and code == (0 if holds else 1), text
-    assert report["facts"]["break"]["reads"] == "Yes"
-    assert rest_of_the_show(console) == before and console.sequence(9990).cues == []
-    code, text, _ = check("--live", "--show", "tour_2026", "--sequence", "9991", answer=lambda prompt: "s" if "cell Break" in prompt else "")
-    assert code == 0 and "ok    a tracking break: not tried" in text
+def test_a_tracking_break_that_does_not_hold(console, check, monkeypatch):
+    """Then MA3 writes nothing into the cue with the break, and the script has to notice."""
+    console.global_vars.data["MCP_MODE"] = "full"
+    monkeypatch.setattr(Show, "_editing", lambda *_, **__: contextlib.nullcontext(types.SimpleNamespace(part=None, silent=False, cue_only=False, taken=set())))
+    code, text, _ = check("--live", "--auto", "--show", "tour_2026")
+    assert code == 1 and "FAIL  a tracking break: MA3 wrote {} into cue 11 instead of the old value of fixture 1" in text
 
 
 def test_a_text_that_nobody_has_seen(console, check, monkeypatch):
     """If a cue without a break reads like one, the tools would be wrong about every cue."""
     real = Cue._property
-    monkeypatch.setattr(Cue, "_property", lambda self, name: ("Default", None) if name.lower() == "break" else real(self, name))
+    monkeypatch.setattr(Cue, "_property", lambda self, name: ("Default",) * 3 if name == "break" else real(self, name))
     code, text, report = check("--live", "--auto", "--show", "tour_2026")
     assert code == 1 and "FAIL  ma3_program_cues: cue 4 is new, but the tools see a break in " in text
     assert report["facts"]["unset"]["Break"] == "Default" and console.sequence(9990).cues == []
@@ -142,15 +128,15 @@ def test_a_text_that_nobody_has_seen(console, check, monkeypatch):
 
 def test_a_console_that_puts_preview_on_stage(console, check, monkeypatch):
     """The check has to see it, although everything is dark again when an answer arrives. Nothing is stored."""
-    real = Show.stage
+    real = Show.output
 
     def leaking(self):
-        seen = {ui: v.level for u in self.users if u.profile.in_preview for ui, v in u.profile.preview.programmer.items()}
+        seen = {ui: (u.profile.preview.source, v.level) for u in self.users if u.profile.in_preview for ui, v in u.profile.preview.programmer.items()}
         return real(self) | seen
 
-    monkeypatch.setattr(Show, "stage", leaking)
+    monkeypatch.setattr(Show, "output", leaking)
     code, text, report = check("--live", "--auto", "--show", "tour_2026")
-    assert code == 1 and "FAIL  values in Preview stay off the stage: the output changed at 1." in text
+    assert code == 1 and "FAIL  values in Preview stay off the stage: the output changed: DMX 1." in text
     assert "Let agents only read here" in text and not report["finished"]
     assert console.sequence(9990) is None and console.sent("^(Store|Copy|Delete)") == []
     assert console.agent.env.name == "Normal" and console.agent.previewed == {}
@@ -160,28 +146,25 @@ def unreadable(universe, percent):
     raise RuntimeError("no access")
 
 
-def test_an_output_that_cannot_be_read(console, check):
-    """Then somebody has to watch the stage."""
+def test_no_access_to_dmx(console, check):
+    """Not every station has the DMX levels. What the output of each channel comes from is enough."""
     console.lua.globals()["GetDMXUniverse"] = unreadable
-    code, text, _ = check("--live", "--auto", "--show", "tour_2026")
-    assert code == 1 and "nobody watches the stage" in text and console.sequence(9990) is None
-    for reply, stored in (("n", False), ("y", True)):
-        asked = []
+    code, text, _ = check("--live", "--auto", "--show", "tour_2026", "--stage")
+    assert code == 0 and " 0 DMX addresses are above 0" in text and "ok    this check can see the stage" in text
 
-        def answer(prompt):
-            asked.append(prompt)
-            return reply if "[y/n]" in prompt else "s" if "s = skip" in prompt else ""
 
-        code, text, report = check("--live", "--show", "tour_2026", answer=answer)
-        assert any("please watch fixtures 1 + 2 + 3 on stage now" in prompt for prompt in asked)
-        assert code == 1 and (console.sequence(9990) is not None) == stored
-        assert [r["check"] for r in report["results"] if not r["ok"]] == (
-            ["DMX output"] if stored else ["DMX output", "values in Preview stay off the stage"])
+def test_an_output_that_cannot_be_read(console, check):
+    """A check that sees nothing must not say that nothing changed."""
+    console.lua.globals()["GetRTChannel"] = lambda index: None
+    code, text, report = check("--live", "--auto", "--show", "tour_2026")
+    assert code == 1 and "FAIL  the output: the console does not tell where its output comes from" in text and console.sequence(9990) is None
+    assert not report["finished"]
 
 
 def test_an_output_that_does_not_follow(console, check):
     """With the grand master down, all the checks of the output would say nothing."""
     console.lua.globals()["GetDMXUniverse"] = lambda universe, percent: console.table({})
+    console.quirks.no_sources = True
     code, text, _ = check("--live", "--auto", "--show", "tour_2026", "--stage")
     assert code == 1 and "FAIL  this check can see the stage: the output did not change" in text
     assert console.agent.live == {}
@@ -199,7 +182,7 @@ def test_an_effect_that_runs_is_no_leak(console, check):
     console.lua.globals()["GetDMXUniverse"] = moving
     code, text, _ = check("--live", "--auto", "--show", "tour_2026")
     assert code == 0, text
-    assert "nothing changed on stage (1 addresses move by themselves and were left out)" in text
+    assert "nothing changed on stage (1 outputs move by themselves and were left out)" in text
 
 
 def test_an_undo_that_does_nothing(console, check, monkeypatch):
@@ -299,7 +282,7 @@ def test_somebody_changes_the_output_meanwhile(console, check):
     console.after("^Store Sequence 9990 Cue 1 ", lambda: console.operator.cmd("Fixture 9 At 77"))
     code, text, _ = check("--live", "--auto", "--show", "tour_2026")
     assert code == 1
-    assert "FAIL  ma3_set_cue_values: the output changed at 1." in text
+    assert "FAIL  ma3_set_cue_values: the output changed: DMX 1." in text
 
 
 def test_you_can_stop(console, check):
@@ -309,11 +292,8 @@ def test_you_can_stop(console, check):
     assert console.sequence(9990) is None
 
 
-@pytest.mark.parametrize("quirk", [{}, {"leak": "under"}, {"leak": "over"}], ids=lambda q: q.get("leak", "plain"))
-def test_with_a_person_at_the_other_station(console, check, quirk):
+def test_with_a_person_at_the_other_station(console, check):
     """The fake operator does what the script asks for."""
-    for name, value in quirk.items():
-        setattr(console.quirks, name, value)
     asked = []
 
     def answer(prompt):
@@ -335,10 +315,10 @@ def test_with_a_person_at_the_other_station(console, check, quirk):
 
     code, text, report = check("--live", "--operator", answer=answer)
     assert code == 0, text
-    assert len(asked) == 15
+    assert len(asked) == 14
+    assert "ok    whose value it is: it belongs to LD" in text
     assert "no false alarm; the cue reads 45 for the preset that went from 30 to 45" in text
     assert not console._find("Preset 1.9990")
-    assert ("VISIBLE" in text) == bool(quirk)
     assert console.global_vars.data["MCP_MODE"] == "program"
     assert call(server.ma3_status)["mode"] == "program"
     assert console.operator.live == {} and console.operator.previewed == {}

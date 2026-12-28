@@ -1,7 +1,10 @@
 """What an edit does to other cues and to the stage: tracking, Cue Only and running sequences."""
 
+import itertools
+import re
+
 import pytest
-from conftest import call, edit_as_operator, error, look_of, spots, state, when_reading
+from conftest import by_agent, call, edit_as_operator, error, look_of, play, spots, state, when_reading
 from fake_ma3 import Value
 
 from ma3_mcp import server
@@ -16,9 +19,8 @@ RED = {"ColorRGB_R": 100, "ColorRGB_G": 0, "ColorRGB_B": 0}
 @pytest.fixture
 def running(console):
     """Sequence 1 runs in cue 3."""
-    console.operator.cmd("Goto Sequence 1 Cue 3")
+    play(console, "Goto Sequence 1 Cue 3")
     console.commands.clear()
-    console.stage_changes.clear()
     for cue in (1, 2, 3, 4.5):
         call(server.ma3_get_cue_values, cue)
     return console
@@ -122,7 +124,7 @@ def test_the_sequence_moves_on_while_cues_are_programmed(running):
 
 
 def test_the_first_cue_comes_after_the_last_one(running):
-    running.operator.cmd("Goto Sequence 1 Cue 4.5")
+    play(running, "Goto Sequence 1 Cue 4.5")
     e = error(server.ma3_set_cue_trigger, 1, "Time", 2)
     assert e.code == "would_change_stage" and "cue 1 is next and would start by itself (trigger Time 2)" in str(e)
     r = call(server.ma3_program_cues, [{"cue": 0.5, "looks": LOOK}])
@@ -135,9 +137,7 @@ def test_the_first_cue_comes_after_the_last_one(running):
 def test_values_that_track_around_the_end(running):
     """Only when somebody switched off that the first cue releases."""
     main = running.sequence(1)
-    for command in ("Goto Sequence 1 Cue 4.5", "Go+ Sequence 1"):
-        running.operator.cmd(command)
-    running.stage_changes.clear()
+    play(running, "Goto Sequence 1 Cue 4.5", "Go+ Sequence 1")
     call(server.ma3_apply_preset_to_cue, "4.2", "1", 2)
     assert running.stage_changes == []
     main._props["releasefirstcue"] = "No"
@@ -155,7 +155,7 @@ def test_values_that_do_not_track_into_the_running_cue(running, ends):
     if ends == "release":
         running.sequence(1).cue(3).release = True
     else:
-        running.sequence(1)._props["tracking"] = "No"
+        running.sequence(1).tracking = "No"
     call(server.ma3_get_cue_values, 2)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
     assert "tracks_into" not in r["cues"][0]
@@ -198,7 +198,7 @@ def test_a_running_sequence_that_does_not_tell_its_cue(running):
 def test_the_operator_empties_a_cue_in_between(running, nth):
     """Cue 3 sets the dimmers, so those of cue 2 do not get into cue 4.5. Without cue 3 they would."""
     main = running.sequence(1)
-    running.operator.cmd("Goto Sequence 1 Cue 4.5")
+    play(running, "Goto Sequence 1 Cue 4.5")
 
     def empty():
         main.cue(3).part(0).values.clear()
@@ -214,15 +214,13 @@ def test_the_operator_empties_a_cue_in_between(running, nth):
     assert running.stage_changes == []
 
 
-@pytest.mark.parametrize("cue_only", [False, True])
 @pytest.mark.parametrize("runs", [1, 3])
-def test_a_new_cue_in_front_of_the_first_one(running, runs, cue_only):
+def test_a_new_cue_in_front_of_the_first_one(running, runs):
     """Cue 1 only releases what comes before it because it is the first cue. It would not be the first any more."""
-    running.operator.cmd(f"Goto Sequence 1 Cue {runs}")
-    running.stage_changes.clear()
-    plan = call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5, cue_only=cue_only, dry_run=True)["cues"][0]
+    play(running, f"Goto Sequence 1 Cue {runs}")
+    plan = call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5, dry_run=True)["cues"][0]
     assert f"running in cue {runs}, where this would change 1 value by tracking" in plan["live_effect"]
-    e = error(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5, cue_only=cue_only)
+    e = error(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5)
     assert (e.code, e.ran) == ("would_change_stage", "no")
     assert running.sequence(1).cue(0.5) is None and running.stage_changes == []
     # Cue 1 sets the dimmers of the spots itself.
@@ -230,39 +228,38 @@ def test_a_new_cue_in_front_of_the_first_one(running, runs, cue_only):
     assert running.stage_changes == []
 
 
-def test_a_release_of_its_own_stays_with_the_first_cue(running):
-    """The console shows "Yes" and not "<Yes>" there, so the cue releases wherever it is."""
-    running.sequence(1).cue(1).release = True
-    running.sequence(1)._props["releasefirstcue"] = "No"
-    call(server.ma3_get_cue_values, 1)
-    call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5)
+def test_cue_only_in_front_of_the_first_cue(running):
+    """MA3 takes care of cue 1 then: it writes a release for the new channel into it."""
+    play(running, "Goto Sequence 1 Cue 1")
+    r = call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5, cue_only=True)
+    assert r["cues"][0]["next_cue"] == {"cue": 1, "changed": True} and "tracks_into" not in r["cues"][0]
+    assert running.sequence(1).cue(1).part(0).values[running.ui(101, "Dimmer")].release
     assert running.stage_changes == []
 
 
-def test_a_release_that_may_come_from_the_sequence(running):
-    """
-    A "Yes" at the first cue of a sequence that releases its first cue. Does the cue keep it when another
-    one becomes the first? It would on this console, but nobody has seen how a real one shows the two.
-    """
+@pytest.mark.parametrize("releases_first", ["Yes", "No"])
+def test_a_release_of_its_own_stays_with_the_first_cue(running, releases_first):
+    """The console shows whether the first cue has it itself or only gets it from the sequence."""
     running.sequence(1).cue(1).release = True
-    running.operator.cmd("Goto Sequence 1 Cue 1")
+    running.sequence(1)._props["releasefirstcue"] = releases_first
+    play(running, "Goto Sequence 1 Cue 1")
     call(server.ma3_get_cue_values, 1)
-    e = error(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and "where this could change 1 value by tracking" in str(e)
+    call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 0.5)
+    assert running.stage_changes == []
 
 
 @pytest.mark.parametrize("distance, reaches", [("3", False), ("Δ+1", False), ("4", False), ("4.5", True), ("Δ+1.5", True), ("99", True)])
 def test_a_tracking_distance_in_between(running, distance, reaches):
     """Cue 3 sets the dimmers. When its values end before cue 4.5, those of cue 1 come back there."""
     running.sequence(1).cue(3).part(0).tracking_distance = distance
-    running.operator.cmd("Goto Sequence 1 Cue 4.5")
+    play(running, "Goto Sequence 1 Cue 4.5")
     assert running.stage()[running.ui(1, "Dimmer")] == (100 if reaches else 80)
     running.stage_changes.clear()
     if reaches:
         call(server.ma3_set_cue_values, "1", {"Dimmer": 20}, 1)
-    else:  # "could", because the distance may have been read wrong
+    else:
         e = error(server.ma3_set_cue_values, "1", {"Dimmer": 20}, 1)
-        assert (e.code, e.ran) == ("would_change_stage", "no") and "this could change 1 value by tracking" in str(e)
+        assert (e.code, e.ran) == ("would_change_stage", "no") and "this would change 1 value by tracking" in str(e)
     assert running.stage_changes == []
 
 
@@ -274,38 +271,46 @@ def test_a_new_last_cue_ends_a_tracking_distance(running):
     main = running.sequence(1)
     main._props["releasefirstcue"] = "No"
     main.cue(4.5).part(0).tracking_distance = "4.5"
-    for text in ("Goto Sequence 1 Cue 4.5", "Go+ Sequence 1"):
-        running.operator.cmd(text)
+    edit_as_operator(running, 3, what=("Fixture 1", 'Attribute "Pan" At Absolute Percent 30'))
+    play(running, "Goto Sequence 1 Cue 4.5", "Go+ Sequence 1")
     assert running.stage()[running.ui(1, "Pan")] == 10
-    running.stage_changes.clear()
     e = error(server.ma3_set_cue_values, "1", {"Dimmer": 50}, 6)
     assert (e.code, e.ran) == ("would_change_stage", "no")
-    assert "running in cue 1, where this could change 1 value by tracking when the sequence has gone round once" in str(e)
+    assert "running in cue 1, where this would change 1 value by tracking when the sequence has gone round once" in str(e)
     assert main.cue(6) is None and running.stage_changes == []
 
 
-@pytest.mark.parametrize("text", ["2", "Auto"])
-def test_a_tracking_distance_is_not_relied_on(running, text):
-    """The values of cue 2 should end there. If that is read wrong, they would change the stage in cue 3."""
-    running.sequence(1).cue(2).part(0)._property = lambda name, real=running.sequence(1).cue(2).part(0)._property: (
-        (text, text) if name.lower() == "trackingdistance" else real(name))
+@pytest.mark.parametrize("text, ends", [("2", True), ("Δ+0.5", True), ("1", False), ("0", False), ("Δ+1", False), ("Auto", False)])
+def test_the_distance_of_the_edited_cue(running, text, ends):
+    """
+    Whether the colors of cue 2 get into cue 3. A distance in front of the cue is no limit, and one that
+    nobody can read does not count, so that the edit is careful.
+    """
+    part = running.sequence(1).cue(2).part(0)
+    part._property = lambda name, real=part._property: (text,) * 3 if name.lower() == "trackingdistance" else real(name)
+    running.note_stage("a distance")
+    running.stage_changes.clear()
     call(server.ma3_get_cue_values, 2)
-    e = error(server.ma3_apply_preset_to_cue, "4.2", "1", 2)
-    assert e.code == "would_change_stage" and "where this could change 2 values by tracking" in str(e)
+    if ends:
+        assert "tracks_into" not in call(server.ma3_apply_preset_to_cue, "4.2", "1", 2)["cues"][0]
+    else:
+        e = error(server.ma3_apply_preset_to_cue, "4.2", "1", 2)
+        assert e.code == "would_change_stage" and "where this would change 2 values by tracking" in str(e)
 
 
 @pytest.mark.parametrize("prepare", ["release", "tracking off"])
-def test_cue_only_writes_into_the_running_cue(running, prepare):
-    """Nothing tracks into cue 3 there. The console can write default values into it all the same."""
+def test_cue_only_where_nothing_tracks_into_the_next_cue(running, prepare):
+    """Cue 3 is running, but there is nothing in it to protect. So MA3 leaves it alone."""
     if prepare == "release":
         running.sequence(1).cue(3).release = True
     else:
-        running.sequence(1)._props["tracking"] = "No"
+        running.sequence(1).tracking = "No"
     running.note_stage(prepare)
     running.stage_changes.clear()
-    e = error(server.ma3_set_cue_values, "1 Thru 5", {"Pan": 20}, 2, cue_only=True)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and "running in cue 3" in str(e)
-    assert running.stage_changes == []
+    before = running.cue_values(1, 3)
+    r = call(server.ma3_set_cue_values, "1 Thru 5", {"Pan": 20}, 2, cue_only=True)
+    assert r["cues"][0]["next_cue"] == {"cue": 3, "changed": False} and "warnings" not in r
+    assert running.cue_values(1, 3) == before and running.stage_changes == []
 
 
 @pytest.mark.parametrize("kind", ["Time", "Follow"])
@@ -314,7 +319,7 @@ def test_the_sequence_switches_itself_off(running, kind):
     running.sequence(1)._kids[0].trigger = kind
     e = error(server.ma3_delete_cue, 4.5)
     assert e.code == "would_change_stage" and f"the OffCue would be next, and it starts by itself (trigger {kind})" in str(e)
-    running.operator.cmd("Goto Sequence 1 Cue 4.5")
+    play(running, "Goto Sequence 1 Cue 4.5")
     e = error(server.ma3_set_cue_values, "1", {"Dimmer": 50}, 5)
     assert e.code == "would_change_stage"
     assert f"the OffCue is next and starts by itself (trigger {kind}), which it would not do any more" in str(e)
@@ -327,8 +332,7 @@ def test_another_sequence_with_the_same_cues(console):
     console.share(2, 1)
     for cue in (1, 2, 3, 4.5):
         call(server.ma3_get_cue_values, cue)
-    console.operator.cmd("Goto Sequence 2 Cue 3")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 2 Cue 3")
     before = state(console)
     head = "Sequence 2, which has the same cues as sequence 1, is running in cue 3"
     for e in (error(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 0}, 3), error(server.ma3_delete_cue, 3), error(server.ma3_set_cue_timing, 3, fade_in=1)):
@@ -337,7 +341,7 @@ def test_another_sequence_with_the_same_cues(console):
     assert f"{head} and cue 4.5 is next and would start by itself" in str(error(server.ma3_set_cue_trigger, 4.5, "Follow"))
     assert state(console) == before and console.stage_changes == []
     call(server.ma3_set_cue_values, "1", {"Dimmer": 20}, 1)
-    console.operator.cmd("Off Sequence 2")
+    play(console, "Off Sequence 2")
     call(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 0}, 3)
 
 
@@ -346,58 +350,62 @@ def test_the_operator_stores_while_shared_cues_are_compared(console, nth):
     """Whether two sequences share their cues is found out by comparing them. This must not make them look different."""
     console.share(2, 1)
     call(server.ma3_get_cue_values, 3)
-    console.operator.cmd("Goto Sequence 2 Cue 3")
+    play(console, "Goto Sequence 2 Cue 3")
     before = console.cue_values(1, 3)
     when_reading(console, lambda: (edit_as_operator(console, 1, what="Fixture 101 At 0"), console.stage_changes.clear()), cue=1, nth=nth)
     e = error(server.ma3_set_cue_values, "1", {"Dimmer": 0}, 3)
     assert e.code == "would_change_stage" and "Sequence 2, which has the same cues as sequence 1, is running in cue 3" in str(e)
-    assert console.cue_values(1, 3) == before and [c for c in console.stage_changes if c.startswith("MCP")] == []
+    assert console.cue_values(1, 3) == before and by_agent(console) == []
 
 
-def test_another_sequence_with_the_same_cues_starts_in_between(console):
-    """In any frame between the backup and the store. At first the console says that it is not running yet."""
+@pytest.mark.parametrize("no, name", [(1, "Sequence 1"), (2, "Sequence 2, which has the same cues as sequence 1,")])
+def test_the_sequence_starts_during_the_edit(console, no, name):
+    """
+    In any frame between the backup and the end of the edit. A start shows up a frame later, so at the
+    worst moment nobody can see it before the store. Then the cue comes up with the new values already in
+    it, and the answer tells about it.
+    """
     console.share(2, 1)
     answers = []
     for n in range(1, 100):
-        for text in ("Goto Sequence 2 Cue 1", "Off Sequence 2"):  # so the current cue changes with the start
-            console.operator.cmd(text)
-        console.wait(lambda: not console.sequence(2).seen_running)
+        play(console, f"Goto Sequence {no} Cue 1", f"Off Sequence {no}")  # so the current cue changes with the start
         call(server.ma3_get_cue_values, 3)
         left = [n]
 
         def frame():
             left[0] -= 1
             if left[0] == 0:
-                console.operator.cmd("Goto Sequence 2 Cue 3")
+                console.operator.cmd(f"Goto Sequence {no} Cue 3")
             if left[0] <= 0:
                 console.on_frame.remove(frame)
 
-        console.stage_changes.clear()
         console.after("^Copy Sequence 1 Cue 3 ", lambda: console.on_frame.append(frame))
         try:
-            call(server.ma3_set_cue_values, "1", {"Dimmer": n}, 3)
-            answers.append("stored")
+            said = " ".join(call(server.ma3_set_cue_values, "1", {"Dimmer": n}, 3).get("warnings", []))
+            answers.append("told" if f"{name} went to cue 3 in the same moment" in said else "stored")
         except MA3Error as e:
-            assert e.code == "would_change_stage" and "Sequence 2, which has the same cues as sequence 1, is running in cue 3" in str(e)
+            assert e.code == "would_change_stage" and f"{name} is running in cue 3" in str(e)
             answers.append("stopped")
         console.wait(lambda: left[0] <= 0)
-        assert [c for c in console.stage_changes if c.startswith("MCP")] == [], f"frame {n}"
+        assert by_agent(console) == [], f"frame {n}"
         if answers[-5:] == ["stored"] * 5:
             break
-    assert answers.count("stopped") > 2 and answers[-1] == "stored"
-def test_cue_only_in_a_sequence_that_tracks_in_another_way(console):
+    assert re.fullmatch("(stopped ){3,}(told ){2,}(stored ){5}", " ".join(answers) + " ")
+
+
+def test_cue_only_behind_the_last_cue(console):
     """
-    Sequence 2 has the same cues, and there the colors of cue 2 track into cue 3. In sequence 1 they do
-    not, so for the console there is nothing to keep in cue 3.
+    Sequence 2 has the same cues, and it goes round without a release. For MA3 there is no cue behind the
+    last one that Cue Only could keep, so the new value would get into cue 1.
     """
-    console.share(2, 1)
-    console.sequence(1)._props["tracking"] = "No"
-    call(server.ma3_get_cue_values, 2)
-    console.operator.cmd("Goto Sequence 2 Cue 3")
-    console.stage_changes.clear()
-    e = error(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and "is running in cue 3, where this could change" in str(e)
-    assert console.cue_values(1, 2) == spots(range(1, 11), RED) and console.stage_changes == []
+    console.share(2, 1)._props["releasefirstcue"] = "No"
+    call(server.ma3_get_cue_values, 4.5)
+    play(console, "Goto Sequence 2 Cue 4.5", "Go+ Sequence 2")
+    before = console.cue_values(1, 4.5)
+    e = error(server.ma3_set_cue_values, "1", {"Pan": 60}, 4.5, cue_only=True)
+    assert (e.code, e.ran) == ("would_change_stage", "no") and "Sequence 2" in str(e)
+    assert "running in cue 1, where this would change 1 value by tracking when the sequence has gone round once" in str(e)
+    assert console.cue_values(1, 4.5) == before and console.stage_changes == []
 
 
 def test_another_sequence_with_other_cues(console):
@@ -407,17 +415,15 @@ def test_another_sequence_with_other_cues(console):
         c = copy.add_cue(cue.no / 1000, name=cue.name)
         c.part(0).values = dict(cue.part(0).values)
     copy.cue(4.5).part(0).values = {console.ui(1, "Pan"): Value(11, None, False)}
-    console.operator.cmd("Goto Sequence 2 Cue 3")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 2 Cue 3")
     call(server.ma3_get_cue_values, 3)
     call(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 0}, 3)
     assert console.stage_changes == []
 
 
 def go(console):
-    """The operator goes on to the next cue."""
+    """The operator goes on to the next cue, while the plugin is busy."""
     console.operator.cmd("Go+ Sequence 1")
-    console.stage_changes.clear()
 
 
 def test_the_live_programmer_is_not_stored_into_the_running_cue(running):
@@ -467,21 +473,22 @@ def test_the_next_cue_would_not_start_by_itself_any_more(running):
 ])
 def test_the_operator_presses_go_while_the_backup_is_made(console, tool, args, kwargs):
     """Cue 2 was harmless to change when the edit began. Now it is the one on stage."""
-    console.operator.cmd("Goto Sequence 1 Cue 1")
+    play(console, "Goto Sequence 1 Cue 1")
     call(server.ma3_get_cue_values, 2)
     call(server.ma3_select, "1")
     call(server.ma3_set_attribute, "Dimmer", 5)
+    console.stage_changes.clear()
     before = state(console)
     console.after("^Copy Sequence 1 Cue 2", lambda: go(console))
     e = error(tool, *args, **kwargs)
     assert e.code == "would_change_stage" and "running in cue 2" in str(e)
-    assert state(console) == before and console.stage_changes == []
+    assert state(console) == before and by_agent(console) == []
 
 
 @pytest.mark.parametrize("nth", [1, 2, 3, 4])
 def test_somebody_deletes_the_cue_that_was_in_between(running, nth):
     """Cue 3 sets the dimmers itself, so cue 1 could be changed. Without cue 3 its dimmers are on stage in cue 4.5."""
-    running.operator.cmd("Goto Sequence 1 Cue 4.5")
+    play(running, "Goto Sequence 1 Cue 4.5")
     before = running.cue_values(1, 1)
     when_reading(running, lambda: running.operator.cmd("Delete Sequence 1 Cue 3 /NoConfirmation"), cue=3, nth=nth)
     running.stage_changes.clear()
@@ -489,12 +496,12 @@ def test_somebody_deletes_the_cue_that_was_in_between(running, nth):
         call(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 20}, 1)
     except MA3Error as e:
         assert (e.code, e.ran) == ("would_change_stage", "no") and running.cue_values(1, 1) == before
-    assert [why for why in running.stage_changes if why.startswith("MCP")] == []
+    assert by_agent(running) == []
 
 
 @pytest.mark.parametrize("tool, args", [(server.ma3_set_cue_timing, (2, 0, 9)), (server.ma3_set_cue_trigger, (3, "Follow"))])
 def test_the_operator_presses_go_while_a_time_is_checked(console, tool, args):
-    console.operator.cmd("Goto Sequence 1 Cue 1")
+    play(console, "Goto Sequence 1 Cue 1")
     for cue in (2, 3):
         call(server.ma3_get_cue_values, cue)
     before = state(console)
@@ -507,17 +514,17 @@ def test_the_operator_presses_go_while_a_time_is_checked(console, tool, args):
 def test_a_sequence_that_never_stays_in_a_cue(console):
     """Every look at it is outdated a moment later. The edit gives up instead of guessing."""
     call(server.ma3_get_cue_values, 2)
-    console.operator.cmd("Goto Sequence 1 Cue 3")
+    play(console, "Goto Sequence 1 Cue 3")
     main, before = console.sequence(1), state(console)
+    cues = itertools.cycle([main.cue(3), main.cue(4.5), main.cue(1)])
 
     def jump():
         if console.sent("^Copy"):
-            main.start(main.cue(3) if main.current.no != 3000 else main.cue(4.5))
+            main.start(next(cues))
 
-    console.seconds_per_read = 0.02
     console.on_frame.append(jump)
     e = error(server.ma3_set_cue_values, "1", {"Dimmer": 1}, 2)
-    assert e.code in ("changed", "would_change_stage")
+    assert (e.code, e.ran) == ("changed", "no") and "went on every time I looked" in str(e)
     assert state(console) == before
 
 
@@ -558,63 +565,48 @@ def test_overwriting_shows_which_cues_change(console):
     assert (before[(1, "Dimmer")], now[(1, "Dimmer")]) == (100, 80)
 
 
-@pytest.mark.parametrize("keeps", [True, False], ids=["kept", "lost"])
-def test_overwriting_with_cue_only(console, keeps):
-    """It is not known whether Cue Only looks after the values that an overwrite takes away."""
-    console.quirks.cue_only_keeps_removed = keeps
+def test_overwriting_with_cue_only(console):
+    """MA3 does not notice what an overwrite takes out of a cue, so Cue Only does not keep that."""
     call(server.ma3_get_cue_values, 3)
-    whole, before = state(console), look_of(console, 4.5)
-    plan = call(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True, dry_run=True)
-    assert "I do not know whether cue_only keeps their values for cue 4.5" in plan["warnings"][0]
-    r = call(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True)
-    cue = r["cues"][0]
-    if keeps:
-        assert look_of(console, 4.5) == before
-        assert "tracks_into" not in cue and not any("did not keep" in w for w in r.get("warnings", []))
-    else:
-        assert look_of(console, 4.5) != before
-        assert cue["tracks_into"]["from_cue"] == 4.5
-        assert "cue_only did not keep 10 values as they were for cue 4.5" in " ".join(r["warnings"])
-    call(server.ma3_undo_change, cue["change_id"])
-    assert state(console) == whole
-
-
-@pytest.mark.parametrize("stops", [True, False], ids=["default-values", "tracks-on"])
-def test_cue_only_with_an_attribute_that_is_new(console, stops):
-    """No earlier cue has a zoom value, so there is nothing that cue 3 could keep."""
-    console.quirks.cue_only_keeps_new = stops
-    call(server.ma3_get_cue_values, 2)
     whole = state(console)
-    plan = call(server.ma3_set_cue_values, "1", {"Zoom": 20}, 2, cue_only=True, dry_run=True)
-    assert "MA3 would write default values for them into cue 3" in plan["warnings"][0]
-    r = call(server.ma3_set_cue_values, "1", {"Zoom": 20}, 2, cue_only=True)
-    zoom = look_of(console, 3)[(1, "Zoom")]
-    if stops:
-        assert zoom == 50 and "so MA3 wrote default values for them into cue 3" in " ".join(r["warnings"])
-    else:
-        assert zoom == 20 and "cue_only did not keep 1 values as they were for cue 3" in " ".join(r["warnings"])
-        assert r["cues"][0]["tracks_into"]["from_cue"] == 3
+    plan = call(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True, dry_run=True)
+    r = call(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True)
+    assert look_of(console, 4.5)[(1, "Dimmer")] == 80
+    for answer in (plan, r):
+        assert answer["cues"][0]["tracks_into"]["from_cue"] == 4.5
+        assert "cue_only does not keep the values that a store takes out of a cue. 10 of them are missing" in " ".join(answer["warnings"])
     call(server.ma3_undo_change, r["cues"][0]["change_id"])
     assert state(console) == whole
 
 
-@pytest.mark.parametrize("cue, runs, values, mode", [(2, 3, {"Zoom": 20}, "merge"), (3, 4.5, {"Pan": 20}, "overwrite")], ids=["new", "removed"])
+def test_cue_only_with_an_attribute_that_is_new(console):
+    """No earlier cue has a zoom value, so there is none that cue 3 could keep. MA3 writes a release into it."""
+    call(server.ma3_get_cue_values, 2)
+    whole = state(console)
+    for dry_run in (True, False):
+        r = call(server.ma3_set_cue_values, "1", {"Zoom": 20}, 2, cue_only=True, dry_run=dry_run)
+        assert "tracks_into" not in r["cues"][0] and "warnings" not in r
+    assert look_of(console, 2)[(1, "Zoom")] == 20 and (1, "Zoom") not in look_of(console, 3)
+    assert console.cue_values(1, 3)[(1, "Zoom")] == "release"
+    call(server.ma3_undo_change, r["cues"][0]["change_id"])
+    assert state(console) == whole
+
+
 @pytest.mark.parametrize("live", [False, True], ids=["Preview", "live"])
-def test_cue_only_does_not_always_protect_the_running_cue(console, cue, runs, values, mode, live):
-    console.quirks.cue_only_keeps_new = False
-    call(server.ma3_get_cue_values, cue)
-    console.operator.cmd(f"Goto Sequence 1 Cue {runs}")
+def test_cue_only_does_not_always_protect_the_running_cue(console, live):
+    """The dimmers of cue 3 are on stage. An overwrite takes them out, and Cue Only does not help."""
+    call(server.ma3_get_cue_values, 3)
+    play(console, "Goto Sequence 1 Cue 4.5")
     before = state(console)
     if live:
         call(server.ma3_select, "1")
-        call(server.ma3_set_attribute, *next(iter(values.items())))
+        call(server.ma3_set_attribute, "Pan", 20)
         console.stage_changes.clear()
-        e = error(server.ma3_store_cue, cue, overwrite=mode == "overwrite", cue_only=True)
+        e = error(server.ma3_store_cue, 3, overwrite=True, cue_only=True)
     else:
-        console.stage_changes.clear()
-        plan = call(server.ma3_set_cue_values, "1", values, cue, mode=mode, cue_only=True, dry_run=True)
-        assert f"running in cue {runs}" in plan["cues"][0]["live_effect"]
-        e = error(server.ma3_set_cue_values, "1", values, cue, mode=mode, cue_only=True)
+        plan = call(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True, dry_run=True)
+        assert "running in cue 4.5" in plan["cues"][0]["live_effect"]
+        e = error(server.ma3_set_cue_values, "1", {"Pan": 20}, 3, mode="overwrite", cue_only=True)
     assert e.code == "would_change_stage"
     assert state(console) == before and console.stage_changes == []
 
@@ -653,9 +645,18 @@ def test_cue_only_protects_no_more_than_the_next_cue(console):
 
 
 def test_somebody_adds_a_cue_behind_it(console):
-    """Cue Only would write into that cue, and nobody has looked at it."""
+    """Then that is the cue that Cue Only takes care of."""
     call(server.ma3_get_cue_values, 2)
     console.after("^At Preset", lambda: edit_as_operator(console, 2.5))
+    cue = call(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)["cues"][0]
+    assert cue["next_cue"] == {"cue": 2.5, "changed": True} and "tracks_into" not in cue
+    assert console.cue_values(1, 2.5) == {(9, "Dimmer"): 33, **spots([1], RED)}
+
+
+def test_somebody_adds_a_cue_behind_it_at_the_last_moment(console):
+    """Nobody has looked at that cue, and Cue Only would write into it."""
+    call(server.ma3_get_cue_values, 2)
+    when_reading(console, lambda: edit_as_operator(console, 2.5), cue=3)
     e = error(server.ma3_apply_preset_to_cue, "4.2", "1", 2, cue_only=True)
     assert (e.code, e.retry_safe) == ("changed", True) and "right behind cue 2" in str(e)
     assert console.cue_values(1, 2.5) == {(9, "Dimmer"): 33}
@@ -668,63 +669,114 @@ def test_somebody_adds_a_cue_behind_it(console):
 @pytest.fixture
 def broken(console):
     """Cue 4.5 has a tracking break: edits in front of it do not change it. Everything was read."""
-    console.sequence(1).cue(4.5).breaks = True
+    console.sequence(1).cue(4.5).breaks = console.everything
     console.sequence(1).add_cue(6, {(101, "Dimmer"): 10}, "End")
     for cue in (1, 2, 3, 4.5, 6):
         call(server.ma3_get_cue_values, cue)
     return console
 
 
-@pytest.mark.parametrize("stops, kept", [(None, 10), ({"ColorRGB_R"}, 5), ({"Dimmer"}, 0)], ids=["all", "only red", "only dimmers"])
-def test_a_tracking_break_keeps_later_cues(broken, stops, kept):
-    """MA3 writes the old colors into cue 4.5. The break can have a filter, and nobody can see that."""
-    broken.sequence(1).cue(4.5).break_filter = stops
+@pytest.mark.parametrize("what, kept", [
+    ({}, 15), ({"attributes": ["ColorRGB_R"]}, 5), ({"attributes": ["Dimmer"]}, 0), ({"fids": [1, 2, 7]}, 6),
+], ids=["all", "only red", "only dimmers", "only three fixtures"])
+def test_a_tracking_break_keeps_later_cues(broken, what, kept):
+    """
+    MA3 writes the old colors into cue 4.5, as far as the filter or the world of the break goes. Also green, which
+    is 0 in both presets: a value with a link to another preset is another one. An undo takes them out.
+    """
+    if what:
+        broken.sequence(1).cue(4.5).breaks = broken.add_mask("World" if "fids" in what else "Filter", 50, "Some", **what)
+        call(server.ma3_get_cue_values, 4.5)
     looks, whole = {cue: look_of(broken, cue) for cue in (4.5, 6)}, state(broken)
     plan = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, dry_run=True)
-    assert plan["cues"][0]["tracks_into"] == {"from_cue": 3, "to_cue": 3, "cues": 1}
-    assert "There is a tracking break in cue 4.5" in plan["warnings"][0] and "I cannot see whether the break has a filter" in plan["warnings"][0]
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
-    cue, said = r["cues"][0], " ".join(r.get("warnings", []))
-    if stops is None:
+    cue, foreseen, said = r["cues"][0], " ".join(plan["warnings"]), " ".join(r["warnings"])
+    if kept == 15:
+        assert cue["tracks_into"] == {"from_cue": 3, "to_cue": 3, "cues": 1}
         assert {cue: look_of(broken, cue) for cue in (4.5, 6)} == looks
-        assert cue["tracks_into"] == plan["cues"][0]["tracks_into"]
+        assert foreseen.endswith("That way nothing changes from there on.")
     else:
         assert cue["tracks_into"] == {"from_cue": 3, "to_cue": 6, "cues": 3}
+        assert "The tracking break in cue 4.5 does not keep out everything, see tracks_into" in foreseen
+        assert "The tracking break in cue 4.5 does not keep out everything, see tracks_into" in said
+    assert plan["cues"][0]["tracks_into"] == cue["tracks_into"]
     if kept:
-        assert cue["kept_by_break"] == [{"cue": 4.5, "values": kept}] and f"MA3 wrote {kept} values into it to keep it as it was. ma3_undo" in said
+        assert "There is a tracking break in cue 4.5, so MA3 would write the old values into it." in foreseen
+        assert cue["kept_by_break"] == [{"cue": 4.5, "values": kept}]
+        assert f"Cue 4.5 has a tracking break, so MA3 wrote {kept} values into it that keep it as it was. ma3_undo_change" in said
         assert error(server.ma3_set_cue_timing, 4.5, fade_in=1).code == "not_read"  # what was known about it is not true any more
     else:
-        assert "kept_by_break" not in cue and "tracking break" not in said
+        assert "kept_by_break" not in cue
+    plan = call(server.ma3_undo_change, cue["change_id"], dry_run=True)
     u = call(server.ma3_undo_change, cue["change_id"])
-    assert {cue: look_of(broken, cue) for cue in (4.5, 6)} == looks
-    assert u["tracks_into"] == cue["tracks_into"]
-    assert {k: v for k, v in state(broken).items() if k != 4500} == {k: v for k, v in whole.items() if k != 4500}
-    assert (f"made MA3 write {kept} values into cue 4.5" in " ".join(u.get("warnings", []))) == (kept > 0)
+    assert state(broken) == whole
+    assert u["tracks_into"] == plan["tracks_into"] == cue["tracks_into"]
+    assert [(w["cue"], w["values"]) for w in u.get("taken_back", [])] == ([(4.5, kept)] if kept else [])
+    assert plan.get("would_take_back", []) == ([{"cue": 4.5, "values": kept}] if kept else [])
 
 
 @pytest.mark.parametrize("runs", [3, 4.5, 6])
 def test_a_tracking_break_in_front_of_the_running_cue(broken, runs):
-    broken.operator.cmd(f"Goto Sequence 1 Cue {runs}")
-    broken.stage_changes.clear()
-    e = error(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and f"this {'would' if runs == 3 else 'could'} change 10 values by tracking" in str(e)
-    if runs != 3:  # the break does its work
-        call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, allow_live=True)
+    play(broken, f"Goto Sequence 1 Cue {runs}")
+    if runs == 3:
+        e = error(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
+        assert (e.code, e.ran) == ("would_change_stage", "no") and "this would change 10 values by tracking" in str(e)
+    else:  # the break does its work
+        call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
     assert broken.stage_changes == []
 
 
-def test_the_old_values_in_a_tracking_break_go_on(broken):
+def test_a_tracking_break_that_follows_rules(broken):
+    """The rules of such a filter cannot be read. So the edit does not count on the break."""
+    broken.sequence(1).cue(4.5).breaks = broken.add_mask("Filter", 50, "Rules", dynamic=True)
+    plan = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, dry_run=True)
+    assert "The tracking break in cue 4.5 is a filter with rules that I cannot read" in " ".join(plan["warnings"])
+    assert plan["cues"][0]["tracks_into"] == {"from_cue": 3, "to_cue": 6, "cues": 3}
+    play(broken, "Goto Sequence 1 Cue 6")
+    e = error(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
+    assert (e.code, e.ran) == ("would_change_stage", "no") and "this could change 10 values by tracking" in str(e)
+    whole = state(broken)
+    r = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, allow_live=True)["cues"][0]
+    assert r["kept_by_break"] == [{"cue": 4.5, "values": 15}] and r["tracks_into"]["to_cue"] == 3  # what really happened
+    call(server.ma3_undo_change, r["change_id"], allow_live=True)
+    assert state(broken) == whole
+
+
+def test_an_overwrite_in_front_of_a_tracking_break(broken):
+    """MA3 does not notice what an overwrite takes out of a cue. So the break does not keep the colors of cue 2."""
+    whole = state(broken)
+    for dry_run in (True, False):
+        r = call(server.ma3_set_cue_values, "1", {"Zoom": 20}, 2, mode="overwrite", dry_run=dry_run)
+        assert r["cues"][0]["tracks_into"] == {"from_cue": 3, "to_cue": 6, "cues": 3}
+        assert "The tracking break in cue 4.5 does not keep out everything" in " ".join(r["warnings"])
+    assert r["cues"][0]["kept_by_break"] == [{"cue": 4.5, "values": 1, "releases": 1}]
+    assert (1, "ColorRGB_R") not in look_of(broken, 6) and (1, "Zoom") not in look_of(broken, 6)
+    u = call(server.ma3_undo_change, r["cues"][0]["change_id"])
+    assert state(broken) == whole and "warnings" not in u
+    play(broken, "Goto Sequence 1 Cue 6")
+    e = error(server.ma3_set_cue_values, "1", {"Zoom": 20}, 2, mode="overwrite")
+    assert (e.code, e.ran) == ("would_change_stage", "no") and "this would change 30 values by tracking" in str(e)
+
+
+def test_a_tracking_break_behind_a_tracking_distance(broken):
     """
-    The dimmers of cue 3 end in cue 4.5. Without cue 3, MA3 writes them into cue 4.5, and from there they
-    go on into the running cue. Unless the break has a filter without dimmers, so this is not certain.
+    The dimmers of cue 3 end in cue 4.5. MA3 does not think of that when somebody deletes cue 3: it writes
+    them into cue 4.5, and from there they go on into the running cue.
     """
     broken.sequence(1).cue(3).part(0).tracking_distance = "4.5"
     call(server.ma3_get_cue_values, 3)
-    broken.operator.cmd("Goto Sequence 1 Cue 6")
-    broken.stage_changes.clear()
+    play(broken, "Goto Sequence 1 Cue 6")
+    whole = state(broken)
     e = error(server.ma3_delete_cue, 3)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and "this could change 10 values by tracking" in str(e)
-    assert broken.stage_changes == []
+    assert (e.code, e.ran) == ("would_change_stage", "no") and "this would change 10 values by tracking" in str(e)
+    assert state(broken) == whole and broken.stage_changes == []
+    play(broken, "Off Sequence 1")
+    plan = call(server.ma3_delete_cue, 3, dry_run=True)
+    r = call(server.ma3_delete_cue, 3)
+    assert r["kept_by_break"] == [{"cue": 4.5, "values": 10}] and look_of(broken, 6)[(1, "Dimmer")] == 100
+    assert r["tracks_into"] == plan["tracks_into"] == {"from_cue": 6, "to_cue": 6, "cues": 1}
+    call(server.ma3_undo_change, r["change_id"])
+    assert state(broken) == whole
 
 
 @pytest.mark.parametrize("ends", ["a release", "values of its own"])
@@ -744,6 +796,21 @@ def test_a_tracking_break_that_nothing_reaches(broken, ends):
     assert broken.cue_values(1, 4.5) != before and "kept_by_break" not in cue
 
 
+def test_the_operator_sets_the_same_channel_in_the_cue_with_the_break(broken):
+    """
+    At the same moment as the edit, and with red the console also stores green and blue. MA3 only writes values
+    that the sequence had before, so others are the work of the operator, and an undo leaves them there.
+    """
+    what = "Fixture 1", 'Attribute "ColorRGB_R" At Absolute Percent 66'
+    broken.after("^Store Sequence 1 Cue 2 ", lambda: edit_as_operator(broken, 4.5, what=what))
+    cue = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)["cues"][0]
+    assert broken.cue_values(1, 4.5)[(1, "ColorRGB_R")] == 66
+    assert cue["kept_by_break"] == [{"cue": 4.5, "values": 12}]
+    call(server.ma3_undo_change, cue["change_id"])
+    now = broken.cue_values(1, 4.5)
+    assert now[(1, "ColorRGB_R")] == 66 and (2, "ColorRGB_R") not in now
+
+
 def test_the_cue_with_the_tracking_break_itself(broken):
     """The break only keeps out what comes from earlier cues."""
     for dry_run in (True, False):
@@ -752,26 +819,20 @@ def test_the_cue_with_the_tracking_break_itself(broken):
     assert look_of(broken, 6)[(1, "Dimmer")] == 20
 
 
-@pytest.mark.parametrize("holds", ["all", "store"])
-def test_deleting_in_front_of_a_tracking_break(broken, holds):
-    """It is not known whether MA3 also writes the old values then."""
-    broken.quirks.breaks_hold = holds
+def test_deleting_in_front_of_a_tracking_break(broken):
     look, whole = look_of(broken, 4.5), state(broken)
     plan = call(server.ma3_delete_cue, 2, dry_run=True)
     assert plan["tracks_into"]["to_cue"] == 3 and "There is a tracking break in cue 4.5" in plan["warnings"][0]
     r = call(server.ma3_delete_cue, 2)
-    if holds == "all":
-        assert r["kept_by_break"] == [{"cue": 4.5, "values": 30}] and r["tracks_into"]["to_cue"] == 3
-        assert look_of(broken, 4.5) == look and error(server.ma3_set_cue_timing, 4.5, fade_in=1).code == "not_read"
-    else:
-        assert "kept_by_break" not in r and r["tracks_into"]["to_cue"] == 6
+    assert r["kept_by_break"] == [{"cue": 4.5, "values": 30}] and r["tracks_into"]["to_cue"] == 3
+    assert look_of(broken, 4.5) == look and error(server.ma3_set_cue_timing, 4.5, fade_in=1).code == "not_read"
     call(server.ma3_undo_change, r["change_id"])
-    assert look_of(broken, 4.5) == look and state(broken)[2000] == whole[2000]
+    assert state(broken) == whole
 
 
-@pytest.mark.parametrize("empty, kept", [(False, {"new": 30, "values": 40}), (True, {"new": 40, "values": 40})], ids=["with values", "empty"])
-def test_deleting_a_release_in_front_of_a_tracking_break(broken, empty, kept):
-    """Cue 3 released what came before it, so more than its own channels change behind it."""
+@pytest.mark.parametrize("empty", [False, True], ids=["with values", "empty"])
+def test_deleting_a_release_in_front_of_a_tracking_break(broken, empty):
+    """Cue 3 released what came before it. MA3 only thinks of the dimmers it had, so the colors of cue 2 get through."""
     cue = broken.sequence(1).cue(3)
     cue.release = True
     if empty:
@@ -780,66 +841,69 @@ def test_deleting_a_release_in_front_of_a_tracking_break(broken, empty, kept):
     whole = state(broken)
     plan = call(server.ma3_delete_cue, 3, dry_run=True)
     r = call(server.ma3_delete_cue, 3)
-    assert "There is a tracking break in cue 4.5" in plan["warnings"][0]
-    assert r["tracks_into"] == plan["tracks_into"] == {"from_cue": 4.5, "to_cue": 6, "cues": 2}  # the colors, which it did not have
-    assert r["kept_by_break"] == [{"cue": 4.5, **kept}]
+    assert r["tracks_into"] == plan["tracks_into"] == {"from_cue": 4.5, "to_cue": 6, "cues": 2}
+    for answer in (plan, r):
+        assert "The tracking break in cue 4.5 does not keep out everything" in " ".join(answer["warnings"])
+    if empty:
+        assert "kept_by_break" not in r
+    else:
+        assert r["kept_by_break"] == [{"cue": 4.5, "values": 10}]
     call(server.ma3_undo_change, r["change_id"])
-    assert state(broken)[3000] == whole[3000]
+    assert state(broken) == whole
 
 
 def test_a_tracking_break_and_an_attribute_that_is_new(broken):
-    """Nothing in front of cue 4.5 has a zoom, so there is no old value that MA3 could write."""
+    """Nothing in front of cue 4.5 has a zoom, so there is no old value. MA3 writes a release then."""
+    whole = state(broken)
     r = call(server.ma3_set_cue_values, "1 Thru 2", {"Zoom": 20, "Dimmer": 20}, 3)
-    assert r["cues"][0]["kept_by_break"] == [{"cue": 4.5, "new": 2, "values": 4}] and look_of(broken, 4.5)[(1, "Zoom")] == 50
-    assert "MA3 wrote 4 values into it to keep it as it was. It had no value for 2 of them before." in " ".join(r["warnings"])
-    u = call(server.ma3_undo_change, r["cues"][0]["change_id"])
-    assert "Before, it had no value for 2 of them, so look at that cue." in u["warnings"][0]
+    assert r["cues"][0]["kept_by_break"] == [{"cue": 4.5, "values": 4, "releases": 2}]
+    assert broken.cue_values(1, 4.5)[(1, "Zoom")] == "release" and (1, "Zoom") not in look_of(broken, 4.5)
+    call(server.ma3_undo_change, r["cues"][0]["change_id"])
+    assert state(broken) == whole
 
 
 def test_undo_in_front_of_a_tracking_break(console):
-    """The break was set after the change. Now the undo makes MA3 write into that cue."""
+    """The break was set after the change. The undo copies the old cue back, and then MA3 does not care about breaks."""
     call(server.ma3_get_cue_values, 2)
+    look = look_of(console, 4.5)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)["cues"][0]
-    console.sequence(1).cue(4.5).breaks = True
+    console.sequence(1).cue(4.5).breaks = console.everything
     call(server.ma3_get_cue_values, 4.5)
-    look = look_of(console, 4.5)
     plan = call(server.ma3_undo_change, r["change_id"], dry_run=True)
-    assert "There is a tracking break in cue 4.5" in plan["warnings"][0] and plan["tracks_into"]["to_cue"] == 3
     u = call(server.ma3_undo_change, r["change_id"])
-    assert u["kept_by_break"] == [{"cue": 4.5, "values": 10}] and look_of(console, 4.5) == look
-    assert u["tracks_into"] == plan["tracks_into"]
-    assert error(server.ma3_set_cue_timing, 4.5, fade_in=1).code == "not_read"
+    for answer in (plan, u):
+        assert answer["tracks_into"] == {"from_cue": 3, "to_cue": 4.5, "cues": 2}
+        assert "The tracking break in cue 4.5 does not keep out everything" in answer["warnings"][0]
+    assert "kept_by_break" not in u and look_of(console, 4.5) == look
 
 
-def test_the_forecast_of_an_undo_in_front_of_a_tracking_break(broken):
-    """The value of cue 3 ends there. A copy of the cue could lose that for a moment, but nobody knows."""
-    part = broken.sequence(1).cue(3).part(0)
-    part.values, part.tracking_distance = {broken.ui(101, "Dimmer"): Value(40, None, False)}, "3"
-    call(server.ma3_get_cue_values, 3)
-    r = call(server.ma3_delete_cue, 3)
-    for dry_run in (True, False):
-        u = call(server.ma3_undo_change, r["change_id"], dry_run=dry_run)
-        assert "tracks_into" not in u and "warnings" not in u
-
-
-def test_undo_brings_a_release_back_in_front_of_a_tracking_break(console):
-    """The colors of cue 2 reach cue 4.5 as long as cue 3 is gone. The break keeps them there."""
+def test_a_release_comes_back_in_front_of_a_tracking_break(console):
+    """
+    The colors of cue 2 reach cue 4.5 as long as cue 3 is gone. When cue 3 is back they do not: MA3 does not
+    care about the break then.
+    """
     console.sequence(1).cue(3).release = True
+    look = look_of(console, 4.5)
     call(server.ma3_get_cue_values, 3)
     r = call(server.ma3_delete_cue, 3)
-    console.sequence(1).cue(4.5).breaks = True
-    look = look_of(console, 4.5)
+    console.sequence(1).cue(4.5).breaks = console.everything
+    assert look_of(console, 4.5) != look
+    plan = call(server.ma3_undo_change, r["change_id"], dry_run=True)
     u = call(server.ma3_undo_change, r["change_id"])
-    assert u["kept_by_break"] == [{"cue": 4.5, "values": 40}] and look_of(console, 4.5) == look
+    assert "kept_by_break" not in u
+    assert u["tracks_into"] == plan["tracks_into"] == {"from_cue": 4.5, "to_cue": 4.5, "cues": 1}
+    for answer in (plan, u):
+        assert "The tracking break in cue 4.5 does not keep out everything" in " ".join(answer["warnings"])
+    assert look_of(console, 4.5) == look
 
 
 def test_an_undo_takes_a_release_away_in_front_of_a_tracking_break(console):
     """The operator set it. What MA3 then writes into cue 3 is not the work of somebody else, so the undo goes on."""
-    console.sequence(1).cue(3).breaks = True
+    console.sequence(1).cue(3).breaks = console.everything
     call(server.ma3_get_cue_values, 3)
     whole = state(console)
     r = call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 2.5, cue_only=True)["cues"][0]
-    assert console.cue_values(1, 3)[(101, "Dimmer")] == 0
+    assert console.cue_values(1, 3)[(101, "Dimmer")] == "release"
     console.sequence(1).cue(2.5).release = True
     assert error(server.ma3_undo_change, r["change_id"]).code == "changed"
     call(server.ma3_undo_change, r["change_id"], override=True)
@@ -853,11 +917,11 @@ def test_the_cue_with_the_break_is_edited_in_the_same_request(broken):
         {"cue": 2, "looks": [{"fixtures": "1 Thru 5", "presets": ["4.2"]}]},
         {"cue": 4.5, "looks": [{"fixtures": "9", "values": {"Dimmer": 33}}]},
     ])
-    between = {k: v for k, v in state(broken).items()}
+    assert broken.cue_values(1, 4.5)[(9, "Dimmer")] == 33
     call(server.ma3_undo_change, r["cues"][1]["change_id"])
-    assert broken.cue_values(1, 4.5) == {(1, "Pan"): 10, **{(f, c): v for f in range(1, 6) for c, v in (("ColorRGB_R", 100), ("ColorRGB_B", 0))}}
+    assert broken.cue_values(1, 4.5) == {(1, "Pan"): 10, **spots(range(1, 6), RED)}
     call(server.ma3_undo_change, r["cues"][0]["change_id"])
-    assert state(broken)[2000] == whole[2000] and between != whole
+    assert state(broken) == whole
 
 
 def test_the_operator_stores_into_the_cue_with_the_break(broken):
@@ -868,25 +932,17 @@ def test_the_operator_stores_into_the_cue_with_the_break(broken):
         {"cue": 4.5, "mode": "overwrite", "looks": [{"fixtures": "9", "values": {"Dimmer": 50}}]},
     ])
     assert e.code == "changed" and "cue 4.5" in str(e)
-    assert e.result["cues"][0]["kept_by_break"] == [{"cue": 4.5, "values": 10}]
+    assert e.result["cues"][0]["kept_by_break"] == [{"cue": 4.5, "values": 15}]
     assert broken.cue_values(1, 4.5)[(9, "Dimmer")] == 33
 
 
 def test_cue_only_in_front_of_a_tracking_break(broken):
     """Nothing gets as far as the break."""
+    whole = state(broken)
     r = call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, cue_only=True)
     assert "kept_by_break" not in r["cues"][0] and "warnings" not in r
-
-
-def test_cue_only_starts_something_new_in_front_of_a_tracking_break(broken):
-    """Cue 3 releases, so nothing of cue 2 gets past it. But MA3 writes default values into cue 3, and those go on."""
-    broken.sequence(1).cue(3).release = True
-    r = call(server.ma3_program_cues, [
-        {"cue": 2, "cue_only": True, "looks": [{"fixtures": "1", "values": {"Zoom": 20}}]},
-        {"cue": 4.5, "looks": [{"fixtures": "9", "values": {"Dimmer": 33}}]},
-    ])
-    assert r["cues"][0]["kept_by_break"] == [{"cue": 4.5, "new": 1, "values": 1}]
-    assert broken.cue_values(1, 3)[(1, "Zoom")] == 50 and broken.cue_values(1, 4.5)[(9, "Dimmer")] == 33
+    call(server.ma3_undo_change, r["cues"][0]["change_id"])
+    assert state(broken) == whole
 
 
 @pytest.mark.parametrize("change", ["cue only", "undo of cue only"])
@@ -895,7 +951,7 @@ def test_an_undo_with_cue_only_and_a_tracking_break(broken, change):
     The cue behind the edited one has a break. When it got its old values back first, MA3 would then
     protect the wrong ones. And what MA3 writes on the way is not the work of somebody else.
     """
-    broken.sequence(1).cue(3).breaks = True
+    broken.sequence(1).cue(3).breaks = broken.everything
     broken.sequence(1).cue(3).part(0).values = {}
     call(server.ma3_get_cue_values, 3)
     whole = state(broken)
@@ -911,26 +967,65 @@ def test_an_undo_with_cue_only_and_a_tracking_break(broken, change):
 
 
 def test_an_undo_of_an_overwrite_in_front_of_a_tracking_break(console):
-    """
-    The break only keeps dimmers, so cue 3 lost its colors. Cue 3 has to be put back last: without its
-    value for the PAR, MA3 would write the one that tracks in from cue 2 into it.
-    """
-    cue = console.sequence(1).cue(3)
-    cue.breaks, cue.break_filter = True, {"Dimmer"}
+    """The break only keeps dimmers, so cue 3 lost its colors. It got a release for the PAR, which has to go."""
+    console.sequence(1).cue(3).breaks = console.add_mask("Filter", 50, "Dimmers", attributes=["Dimmer"])
     call(server.ma3_get_cue_values, 2)
     before = state(console)
     r = call(server.ma3_set_cue_values, "101", {"Dimmer": 50}, 2, mode="overwrite", cue_only=True)["cues"][0]
-    assert console.cue_values(1, 3)[(101, "Dimmer")] == 0 and (1, "ColorRGB_R") not in look_of(console, 3)
+    assert console.cue_values(1, 3)[(101, "Dimmer")] == "release" and (1, "ColorRGB_R") not in look_of(console, 3)
     call(server.ma3_undo_change, r["change_id"])
     assert state(console) == before
 
 
 def test_shared_cues_with_a_tracking_break(broken):
-    """In sequence 2 nothing tracks, so cue 4.5 has no colors there until MA3 writes the old ones into it."""
+    """The break is part of the cue, so it also protects the other sequence with these cues."""
     broken.share(2, 1)
-    broken.sequence(2)._props["tracking"] = "No"
-    broken.operator.cmd("Goto Sequence 2 Cue 4.5")
-    broken.stage_changes.clear()
-    e = error(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
-    assert (e.code, e.ran) == ("would_change_stage", "no") and "Sequence 2" in str(e) and "could change" in str(e)
+    play(broken, "Goto Sequence 2 Cue 4.5")
+    call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2)
     assert broken.stage_changes == []
+
+
+# ---- absolute and relative values -------------------------------------------------------------
+
+
+@pytest.fixture
+def halves(broken):
+    """Cue 1 has an absolute and a relative pan value, and cue 4.5 only an absolute one. The preset sets both."""
+    broken.add_preset("21.2", "Swing", {"Pan": 60, "Pan relative": 7}, fixtures=[1])
+    broken.sequence(1).cue(1).part(0).values |= {broken.ui(1, "Pan"): Value(30, None, False), broken.ui(1, "Pan relative"): Value(5, None, False)}
+    call(server.ma3_get_cue_values, 1)
+    return broken
+
+
+@pytest.mark.parametrize("cue_only", [False, True])
+def test_a_cue_that_has_one_half_of_a_channel_gets_the_other(halves, cue_only):
+    """The relative value tracks into cue 4.5, which only has an absolute one. So MA3 only writes the old relative one there."""
+    whole, looks = state(halves), {cue: look_of(halves, cue) for cue in (4.5, 6)}
+    if cue_only:
+        halves.sequence(1).cue(3).part(0).values[halves.ui(1, "Pan")] = Value(40, None, False)
+        call(server.ma3_get_cue_values, 3)
+        whole, looks = state(halves), {cue: look_of(halves, cue) for cue in (3, 4.5, 6)}
+    r = call(server.ma3_apply_preset_to_cue, "21.2", "1", 2, cue_only=cue_only)["cues"][0]
+    changed = 3 if cue_only else 4.5
+    assert halves.cue_values(1, 2)[(1, "Pan relative")] == 7
+    assert halves.cue_values(1, changed)[(1, "Pan relative")] == 5
+    assert {cue: look_of(halves, cue) for cue in looks} == looks
+    assert r["next_cue"]["changed"] if cue_only else r["kept_by_break"] == [{"cue": 4.5, "values": 1}]
+    after = state(halves)
+    u = call(server.ma3_undo_change, r["change_id"])
+    assert state(halves) == whole
+    call(server.ma3_undo_change, u["change_id"])
+    assert state(halves) == after
+
+
+def test_nothing_is_written_next_to_a_half_when_nothing_tracked_in(broken):
+    """Nothing in front of cue 4.5 has a pan value. It has an absolute one, so MA3 forgets about the new relative one."""
+    broken.add_preset("21.2", "Swing", {"Pan": 60, "Pan relative": 7}, fixtures=[1])
+    whole = state(broken)
+    for dry_run in (True, False):
+        r = call(server.ma3_apply_preset_to_cue, "21.2", "1", 2, dry_run=dry_run)
+        assert r["cues"][0]["tracks_into"] == {"from_cue": 3, "to_cue": 6, "cues": 3} and "kept_by_break" not in r["cues"][0]
+        assert "The tracking break in cue 4.5 does not keep out everything" in " ".join(r["warnings"])
+    assert look_of(broken, 4.5)[(1, "Pan relative")] == 7
+    call(server.ma3_undo_change, r["cues"][0]["change_id"])
+    assert state(broken) == whole

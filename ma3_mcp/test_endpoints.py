@@ -12,9 +12,10 @@ name of the open show file. Use it only when nobody needs the rig.
 
 First it puts a dimmer into Preview and looks whether anything on stage follows. If so, it stops.
 Then it works in a sequence of its own (--sequence), which must not exist yet, and deletes the
-cues at the end. The output on stage must not change, which it checks with the DMX values. Only
---stage also tries the tools that do change the stage. With --operator it tells the person at
-the other station what to type: some values, and a dimmer preset that is deleted again.
+cues at the end. The output on stage must not change, which it checks by itself: where every
+channel gets its value from, and the DMX levels. Only --stage also tries the tools that do
+change the stage. With --operator it tells the person at the other station what to type: some
+values, and a dimmer preset that is deleted again.
 
 The results go to ma3_live_check.json. That file contains names from the show.
 """
@@ -76,8 +77,8 @@ class LiveCheck:
         self.results: list[dict[str, Any]] = []
         self.facts: dict[str, Any] = {}  # raw data, to be looked at later
         self.universes: list[int] = []
-        self.output: dict[str, float] = {}  # DMX output that must stay as it is
-        self.moving: set[str] = set()  # addresses that change by themselves
+        self.output: dict[str, Any] = {}  # what is on stage, and must stay as it is
+        self.moving: set[str] = set()  # what of it changes by itself
         self.created = False
 
     @property
@@ -155,32 +156,28 @@ class LiveCheck:
 
     # ---- the output on stage ------------------------------------------------------------
 
-    def read_output(self) -> dict[str, float]:
-        values = {}
-        for universe in self.universes:
-            levels = server.connection.request("dmx.universe", {"universe": universe}).result["values"]
-            values.update({f"{universe}.{address}": level for address, level in levels.items()})
-        return values
+    def read_output(self) -> dict[str, Any]:
+        """Where each channel gets its output from, and the DMX levels as far as this station can read them."""
+        answer = server.connection.request("output.read", {"universes": self.universes}).result
+        need(answer["readable"], "the console does not tell where its output comes from, so this check would see nothing")
+        return answer["output"]
 
     def watch_output(self) -> str:
-        """Remember the output, and which addresses move without us (effects, running cues)."""
-        for universe in list(self.universes):
-            try:
-                server.connection.request("dmx.universe", {"universe": universe})
-            except MA3Error as error:
-                if error.code != "unreadable":
-                    raise
-                self.universes.remove(universe)
-        need(self.universes, "this station cannot read the output. Watch the stage yourself: nothing on it may change")
+        """Remember the output, and what of it moves without us (effects, running cues)."""
         self.output, self.moving = self.read_output(), set()
         for _ in range(4):
             time.sleep(0.25)
             self.moving |= self.changed(self.read_output())
-        return f"{len(self.universes)} universes, {len(self.output)} addresses above 0, {len(self.moving)} of them move by themselves"
+        levels = sum(not isinstance(value, str) for value in self.output.values())
+        return f"{len(self.output) - levels} channels have a value, {levels} DMX addresses are above 0, {len(self.moving)} of all these move by themselves"
 
-    def changed(self, now: dict[str, float]) -> set[str]:
+    def changed(self, now: dict[str, Any]) -> set[str]:
+        def differs(old: Any, new: Any) -> bool:
+            if isinstance(old, str) or isinstance(new, str):
+                return bool(old != new)
+            return abs((new or 0) - (old or 0)) > 0.5
         before = self.output
-        return {a for a in now.keys() | before.keys() if abs(now.get(a, 0) - before.get(a, 0)) > 0.5} - self.moving
+        return {key for key in now.keys() | before.keys() if differs(before.get(key), now.get(key))} - self.moving
 
     def quiet(self, function: Callable[[], Any]) -> Callable[[], Any]:
         """The same function, but the output has to stay as it is."""
@@ -189,7 +186,7 @@ class LiveCheck:
             now = self.read_output()
             changed = sorted(self.changed(now))
             self.output = now
-            need(not changed, f"the output changed at {', '.join(changed[:8])} ({len(changed)} addresses). Was that somebody else?")
+            need(not changed, f"the output changed: {', '.join(changed[:8])} ({len(changed)} in all). Was that somebody else?")
             return result
         return watched
 
@@ -250,7 +247,7 @@ class LiveCheck:
             # An attribute that is new in the sequence has to end in cue 2, which then gets its default value.
             different = [key for key in look.keys() | after.keys()
                          if look.get(key) != after.get(key) and (key in look or after[key] == values.get(key[1]))]
-            need(bool(different) == any("cue_only did not keep" in w for w in warnings), "the tool does not tell what became of cue 2")
+            need(bool(different) == any(w.startswith("cue_only ") for w in warnings), "the tool does not tell what became of cue 2")
             if not different:
                 return "; ".join(["cue 2 looks as before", *warnings])
             need(mode == "overwrite", f"cue 2 looks different now: {', '.join(f'{f} {a}' for f, a in sorted(different, key=str)[:8])}")
@@ -340,10 +337,10 @@ class LiveCheck:
         found: list[dict[str, Any]] = []
 
         def read() -> str:
-            r = server.connection.request("prog.raw", {"part": self.options.probe}).result
+            r = server.connection.request("prog.raw").result
             self.facts.setdefault("programmer", {})[when] = r
             found.extend(r["rows"])
-            return f"{r['count']} values are visible" + (f", {r['part']['count']} in the programmer object" if "part" in r else "")
+            return f"{r['count']} values are visible"
 
         self.check(f"raw programmer data: {when}", read)
         return found
@@ -356,7 +353,8 @@ class LiveCheck:
             raise Stop(f'The mode is "{self.mode}". Set it with  SetGlobalVariable "MCP_MODE" "program"  and start this check again.')
         if self.exists():
             raise Stop(f"Sequence {self.sequence} exists already. Choose a free number with --sequence.")
-        self.check("DMX output", self.watch_output)
+        if self.check("the output", self.watch_output) is None:
+            raise Stop("Without it nobody would notice when something changes on stage.")
         if self.check("values in Preview stay off the stage", self.try_preview) is None:
             raise Stop("Everything that edits cues relies on this. Let agents only read here until it is clear what happened "
                        '(SetGlobalVariable "MCP_MODE" "read").')
@@ -434,13 +432,17 @@ class LiveCheck:
         self.check("an edit stops when somebody changed the cue", self.quiet(other_client))
         if self.mode == "program":
             self.check("playback is locked", lambda: refused("locked", server.ma3_goto_cue, 1, sequence))
-            print('        Release and tracking distance were not tried. That needs  SetGlobalVariable "MCP_MODE" "full"')
+            print('        Release, tracking distance and tracking breaks were not tried. That needs  SetGlobalVariable "MCP_MODE" "full"')
         else:
             self.check("Release and tracking distance", self.quiet(self.flags))
             self.there_and_back("delete a cue with a tracking distance, then undo", 2, lambda: run(server.ma3_delete_cue, 2, sequence))
             self.there_and_back("delete a cue with Release, then undo", 3, lambda: run(server.ma3_delete_cue, 3, sequence))
-        self.check("a tracking break", self.quiet(self.tracking_break))
+            self.check("a tracking break", self.quiet(self.tracking_break))
         self.raw("after programming")
+
+    def command(self, text: str) -> None:
+        """A raw command, only in mode full."""
+        server.connection.request("cmd", {"command": text}, changes=True)
 
     def unused(self, fixture: int) -> str:
         """An attribute of this fixture that no cue up to cue 4 has a value for, or nothing."""
@@ -458,7 +460,7 @@ class LiveCheck:
             return {(row["fixture"], row["attribute"]) for row in answer["tracked"]}
 
         def put(address: str, name: str, value: str) -> None:
-            server.connection.request("cmd", {"command": f'Set {address} Property "{name}" "{value}"'}, changes=True)
+            self.command(f'Set {address} Property "{name}" "{value}"')
             texts[name] = run(server.ma3_get_property, address, name).get("value")
 
         colors = tracked(4)
@@ -470,55 +472,40 @@ class LiveCheck:
         return f"understood: {texts}"
 
     def tracking_break(self) -> str:
-        """MA3 should write the old values into a cue with a tracking break when something in front of it changes."""
-        if self.options.auto or len(self.fixtures) < 3:
-            return "not tried. It needs a person who sets the break, and three fixtures"
+        """MA3 writes the old values into a cue with a tracking break when something in front of it changes."""
+        if len(self.fixtures) < 3:
+            return "not tried, it needs three fixtures"
         first, second, third = self.fixtures[:3]
         run(server.ma3_program_cues, [
             {"cue": 10, "looks": [{"fixtures": f"{first} + {second}", "values": {"Dimmer": 30}}]},
             {"cue": 11, "looks": [{"fixtures": str(third), "values": {"Dimmer": 30}}]}], self.sequence)
-        if self.wait_for(f"At a console: open sequence {self.sequence}, edit the cell Break of cue 11, and choose a filter with everything in it.\n"
-                         "Press Enter when it is done, s = skip this") == "s":
-            return "not tried"
+        self.command(f"Assign World 1 At Sequence {self.sequence} Cue 11 /NC")  # the world with everything in it
         facts = self.facts["break"] = {"reads": run(server.ma3_get_property, f"Sequence {self.sequence} Cue 11", "Break").get("value")}
         need("break" in run(server.ma3_get_cue_contents, 11, self.sequence), f'it reads "{facts["reads"]}", which the tools do not take for a break')
 
         def written(edit: Callable[[], dict[str, Any]]) -> dict[str, float]:
-            """What MA3 writes into cue 11 because of this edit of cue 10. The edit is taken back, but not that."""
+            """What MA3 writes into cue 11 because of this edit of cue 10. The undo has to take that out again."""
             before, change = self.rows(11), edit()
-            new = {f"{fixture} {name}": row["value"] for (fixture, name), row in self.rows(11).items() if (fixture, name) not in before}
+            new = {f"{fixture} {name}": row.get("value") for (fixture, name), row in self.rows(11).items() if (fixture, name) not in before}
             told = sum(kept["values"] for kept in change.get("kept_by_break", []))
             run(server.ma3_undo_change, change["change_id"])
             need(told == len(new), f"MA3 wrote {new} into cue 11, but the tool tells {told} values")
+            need(self.rows(11) == before, "the undo did not put cue 11 back")
             return new
 
-        values, new = {"Dimmer": 60.0}, self.unused(first)
-        if new:
-            values[new] = 37.0
-        facts["store"] = written(lambda: run(server.ma3_set_cue_values, str(first), values, 10, self.sequence)["cues"][0])
+        facts["store"] = written(lambda: run(server.ma3_set_cue_values, str(first), {"Dimmer": 60}, 10, self.sequence)["cues"][0])
         facts["delete"] = written(lambda: run(server.ma3_delete_cue, 10, self.sequence))
-        need(facts["store"].get(f"{first} Dimmer") == 30, f"MA3 did not write the old value of fixture {first} into cue 11, only {facts['store']}")
-        return f"written into cue 11 by a store: {facts['store'] or 'nothing'}, by a delete: {facts['delete'] or 'nothing'}"
+        need(facts["store"] == {f"{first} Dimmer": 30}, f"MA3 wrote {facts['store']} into cue 11 instead of the old value of fixture {first}")
+        return f"written into cue 11 by a store: {facts['store']}, by a delete: {facts['delete']}, and both taken out again"
 
     def try_preview(self) -> str:
-        """The plugin reads the output while the values are in Preview. Before and after would not show a flash."""
-        blind = not self.universes
-        if blind and self.options.auto:
-            raise Problem("this station cannot read the output, and with --auto nobody watches the stage. Start the check without --auto")
-        if blind:
-            self.wait_for(f"This station cannot read the output, so please watch fixtures {self.spec} on stage now. "
-                          "They get 100 and then 0 in Preview, for 3 seconds each. Press Enter to start.")
+        """The plugin looks at the output while the values are in Preview. Before and after would not show a flash."""
         changed: set[str] = set()
         for level in (100, 0):  # One of them is not what is on stage now.
-            r = server.connection.request("preview.probe", changes=True, args={
-                "fixtures": self.spec, "level": level, "universes": self.universes, "seconds": 3 if blind else 1}).result
+            r = server.connection.request("preview.probe", changes=True, args={"fixtures": self.spec, "level": level, "universes": self.universes, "seconds": 1}).result
             changed.update(r["changed_inside"], r["changed_after"])
-        need(not changed, f"the output changed at {', '.join(sorted(changed)[:8])} ({len(changed)} addresses). "
-                          "If somebody else did that, start the check again")
-        if blind:
-            self.confirm("Did the stage stay as it was?")
-            return "seen by you"
-        return f"nothing changed on stage ({r['moving']} addresses move by themselves and were left out)"
+        need(not changed, f"the output changed: {', '.join(sorted(changed)[:8])} ({len(changed)} in all). If somebody else did that, start the check again")
+        return f"nothing changed on stage ({r['moving']} outputs move by themselves and were left out)"
 
     def store_preset(self) -> str:
         presets = [self.options.preset] if self.options.preset else [p["preset"] for p in run(server.ma3_list_presets)["presets"]]
@@ -551,29 +538,38 @@ class LiveCheck:
         self.check("the plugin at the other station", lambda: self.confirm(
             'Type  Plugin "MCP Server" "status"  at the other station. Does it say that it is not running on this station?'))
         self.please(f"Fixture {one} At 30, and leave it in the programmer.")
-        self.check("DMX output", self.watch_output)
+        self.check("the output", self.watch_output)
         self.check("ma3_clear_programmer", self.quiet(lambda: run(server.ma3_clear_programmer)))
-        visible = any(row["fixture"] == one for row in self.raw("the other user has a value"))
-        print(f"        The value of the other user is {'VISIBLE' if visible else 'not visible'} from here.")
-        self.check("ma3_list_programmer_detailed", lambda: run(server.ma3_list_programmer_detailed))
+        self.raw("the other user has a value")
 
-        def edit(cue: float) -> Callable[[], str]:
+        def theirs() -> str:
+            values = run(server.ma3_list_programmer_detailed)["values"]
+            row = next((v for v in values if v.get("fixtures") == str(one)), {})
+            need(row.get("owner") == "not ours", f"it is listed as {row or 'nothing'}")
+            return f"it belongs to {row['user']}"
+
+        self.check("whose value it is", theirs)
+        self.check("a live tool leaves it alone", self.quiet(lambda: refused("in_use", server.ma3_set_attribute_single, one, "Dimmer", 50)))
+
+        def edit(cue: float, fixtures: list[int]) -> Callable[[], str]:
             def store() -> str:
-                r = run(server.ma3_set_cue_values, self.spec, {"Dimmer": 66}, cue, sequence)
-                need(self.dimmers(cue) == {f: 66 for f in self.fixtures}, f"the cue holds {self.dimmers(cue)}")
+                r = run(server.ma3_set_cue_values, " + ".join(map(str, fixtures)), {"Dimmer": 66}, cue, sequence)
+                need(self.dimmers(cue) == {f: 66 for f in fixtures}, f"the cue holds {self.dimmers(cue)}")
                 return "; ".join(r.get("warnings", [])) or "stored"
             return store
 
-        self.check("edit while the other user has a value", self.quiet(edit(30)))
+        self.check("edit while the other user has a value", self.quiet(edit(30, self.fixtures)))
         self.check("the programmer of the other user", lambda: self.confirm(
             f"Is fixture {one} still at 30 in that programmer, and did nothing change on stage?"))
         self.please(f"Preview On, then Fixture {one} At 40, and stay in Preview.")
         self.raw("the other user is in Preview")
-        # An error "preview_in_use" means that all users share one Preview programmer.
-        self.check("edit while the other user is in Preview", self.quiet(edit(31)))
+        # MA3 keeps one value per channel, also in Preview. An edit of the same one would take theirs away.
+        self.check("edit the same fixture while the other user is in Preview", self.quiet(
+            lambda: refused("preview_in_use", server.ma3_set_cue_values, str(one), {"Dimmer": 66}, 31, sequence)))
+        self.check("edit another fixture while the other user is in Preview", self.quiet(edit(31, self.fixtures[1:])))
         self.check("the Preview of the other user", lambda: self.confirm(f"Is Preview still on there, with fixture {one} at 40?"))
         self.please("ClearAll, then Preview Off, then ClearAll.")
-        self.check("DMX output", self.watch_output)
+        self.check("the output", self.watch_output)
 
         def changed() -> str:
             run(server.ma3_get_cue_values, 30, sequence)
@@ -617,7 +613,7 @@ class LiveCheck:
         one, two = self.fixtures[:2]
         if not self.options.auto:
             self.wait_for(f"Fixtures {one} and {two} will light up now. Press Enter when that is all right, q = stop")
-        self.check("DMX output", self.watch_output)
+        self.check("the output", self.watch_output)
 
         def live() -> str:
             run(server.ma3_select, str(one))
@@ -632,7 +628,7 @@ class LiveCheck:
         def visible() -> str:
             changed = self.changed(self.read_output())
             need(changed, "the output did not change, so this check could not have seen anything on stage before either. Is the grand master down?")
-            return f"it can: {len(changed)} addresses changed"
+            return f"it can: {len(changed)} outputs changed"
 
         def store() -> str:
             r = run(server.ma3_store_cue, 20, "Live", self.sequence)
@@ -750,8 +746,6 @@ def main(arguments: Optional[list[str]] = None) -> int:
     parser.add_argument("--auto", action="store_true", help="do not wait between the checks")
     parser.add_argument("--operator", action="store_true", help="also check what happens while somebody programs at another station")
     parser.add_argument("--stage", action="store_true", help="also try the tools that change the stage, and playback in mode full")
-    parser.add_argument("--probe", action="store_true",
-                        help="also read the programmer as an object; nobody has tried this on a console yet, so save the show first")
     parser.add_argument("--sequence", type=int, default=9990, help="free sequence number to work in (default 9990)")
     parser.add_argument("--fixtures", type=int, nargs="+", default=[], help="fixture IDs with a dimmer (default: the first three)")
     parser.add_argument("--preset", default="", help="preset that fits these fixtures, for example 4.1 (default: the first that fits)")

@@ -1,9 +1,10 @@
 """Noticing the work of others, times and triggers, deleting, backups, and the change log."""
 
 import json
+from pathlib import Path
 
 import pytest
-from conftest import call, change_log, edit_as_operator, error, state, when_reading
+from conftest import by_agent, call, change_log, edit_as_operator, error, in_the_next_frame, play, state, when_reading
 from fake_ma3 import Value
 
 from ma3_mcp import ma3_comm, server
@@ -259,13 +260,12 @@ def test_somebody_starts_the_same_new_sequence(console, cue):
         console.operator.cmd(f'Store Sequence 50 Cue {cue} /CueOnly "Off" /NoConfirmation')
         console.operator.cmd("ClearAll")
         console.operator.cmd(f"Goto Sequence 50 Cue {cue}")
-        console.stage_changes.clear()
 
     console.after("^At Preset", operator)
     e = error(server.ma3_apply_preset_to_cue, "4.1", "1", 1, sequence=50)
     assert (e.code, e.ran, e.retry_safe) == ("changed", "no", True) and "Somebody created sequence 50 just now" in str(e)
     assert state(console, 50).keys() == {cue * 1000} and console.cue_values(50, cue) == {(9, "Dimmer"): 33}
-    assert console.stage_changes == []
+    assert by_agent(console) == []
 
 
 @pytest.mark.parametrize("moment", ["before", "while it is prepared"])
@@ -471,28 +471,26 @@ def test_delete_makes_a_backup(console):
 
 
 def test_the_operator_stops_the_agent_right_after_a_delete(console):
-    """The error has to say what is needed to bring the cue back."""
+    """The answer has to say what is needed to bring the cue back."""
     before = state(console)
     call(server.ma3_get_cue_values, 2)
 
     def stop():
         console.operator.cmd('SetGlobalVariable "MCP_MODE" "read"')
-        console.now += 1  # the frame is over, so the plugin looks at the mode again
 
-    console.after("^Delete", stop)
-    e = error(server.ma3_delete_cue, 2)
-    assert (e.code, e.ran) == ("locked", "yes") and f"change_id: {e.change_id}" in str(e)
-    assert console.sequence(1).cue(2) is None
+    in_the_next_frame(console, "^Delete", stop)
+    r = call(server.ma3_delete_cue, 2)
+    assert r["deleted"] is True and console.sequence(1).cue(2) is None
+    assert error(server.ma3_undo_change, r["change_id"]).code == "locked"
     console.operator.cmd('SetGlobalVariable "MCP_MODE" "program"')
-    call(server.ma3_undo_change, e.change_id)
+    call(server.ma3_undo_change, r["change_id"])
     assert state(console) == before
 
 
 @pytest.mark.parametrize("cue, stops", [(1, False), (2, True), (3, True), (4.5, False)])
 def test_delete_while_the_sequence_runs(console, cue, stops):
     """Runs in cue 3: the colors of cue 2 are on stage, the dimmers of cue 1 are not."""
-    console.operator.cmd("Goto Sequence 1 Cue 3")
-    console.stage_changes.clear()
+    play(console, "Goto Sequence 1 Cue 3")
     call(server.ma3_get_cue_values, cue)
     if stops:
         e = error(server.ma3_delete_cue, cue)
@@ -503,7 +501,7 @@ def test_delete_while_the_sequence_runs(console, cue, stops):
 
 
 def test_deleting_the_next_cue_can_start_the_one_behind_it(console):
-    console.operator.cmd("Goto Sequence 1 Cue 2")
+    play(console, "Goto Sequence 1 Cue 2")
     console.sequence(1).cue(4.5).trigger = "Time"
     call(server.ma3_get_cue_values, 3)
     e = error(server.ma3_delete_cue, 3)
@@ -537,17 +535,17 @@ def test_a_backup_that_holds_the_values_but_no_recipe(console):
     assert state(console) == before
 
 
-def test_the_console_changes_the_next_cue_too(console):
-    """If the store setting "Cue Only" also counts for Copy and Delete, the following cue gets new values."""
-    console.quirks.cue_only_always = True
+def test_the_cue_only_setting_of_the_user_does_not_count(console):
+    """It is also there for a copy over a cue, so without the options of our commands the next cue would get values."""
     console.agent.profile.StorePreferences._props["cueonly"] = "On"
     call(server.ma3_get_cue_values, 2)
-    r = call(server.ma3_delete_cue, 2)
-    assert "MA3 also changed the values of cue 3" in r["warnings"][0]
-    assert console.cue_values(1, 3)[(1, "ColorRGB_R")] == 100
-    call(server.ma3_get_cue_values, 1)
-    console.agent.profile.StorePreferences._props["cueonly"] = "Off"
-    assert "warnings" not in call(server.ma3_delete_cue, 1)
+    before = state(console)
+    r = call(server.ma3_set_cue_values, "1", {"Zoom": 40}, 2)
+    deleted = call(server.ma3_delete_cue, 2, override=True)
+    assert state(console)[3000] == before[3000] and "next_cue" not in deleted
+    for change in (deleted["change_id"], r["cues"][0]["change_id"]):
+        call(server.ma3_undo_change, change)
+    assert state(console) == before
 
 
 def test_backups_go_into_one_sequence(console):
@@ -605,6 +603,34 @@ def test_the_change_log(console):
     assert [line["state"] for line in lines] == ["started", "done", "started", "done", "started", "failed"]
     target = lines[3]["targets"][0]
     assert (target["before"]["props"]["parts"][0]["fade_in"], target["after"]["props"]["parts"][0]["fade_in"]) == (2, 4)
+
+
+def test_a_long_change_log(console):
+    """After a restart of onPC only the file knows the changes. Decoding all of it took 14 seconds."""
+    path = Path(console.global_vars.data["MCP_IPC_DIR"]) / "mcp_changes.log"
+    call(server.ma3_get_cue_values, 2)
+    first = call(server.ma3_set_cue_timing, 2, fade_in=4)["change_id"]
+    undo = call(server.ma3_undo_change, first)["change_id"]
+    redo = call(server.ma3_undo_change, undo)["change_id"]
+    line = json.dumps({"by": "x", "id": "260101-120000-%d", "kind": "cue", "note": "x" * 700, "state": "done", "summary": "Old"}, separators=(",", ":"))
+    with path.open("a") as f:
+        f.writelines(line.replace("%d", str(i)) + "\n" for i in range(3000))
+        f.write(f'{{"by":"x","id":"{redo}","sta\n')  # a line that was cut off. The one before still counts
+    console.kill()
+    console.wait(lambda: not console.calls)
+    console.lua.execute("MCP_SERVER_STATE = nil")
+    console.load_plugin()
+    console.call()
+    call(server.ma3_status)
+    frames = console.frames
+    r = call(server.ma3_get_change_log, 5)
+    assert [c["id"] for c in r["changes"]] == [f"260101-120000-{i}" for i in range(2999, 2994, -1)] and r["total"] == 3003
+    assert console.frames - frames < 60
+    assert error(server.ma3_undo_change, undo).code == "already_undone"  # by the redo
+    assert error(server.ma3_undo_change, "260101-120000-7").code == "cannot_undo"
+    assert error(server.ma3_undo_change, "260101-120000").code == "not_found"
+    call(server.ma3_undo_change, redo)
+    assert console.sequence(1).cue(2).part(0).times["cueinfade"] == 2
 
 
 def test_changes_that_are_refused_are_not_in_the_log(console):

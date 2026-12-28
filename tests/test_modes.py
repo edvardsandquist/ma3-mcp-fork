@@ -1,7 +1,7 @@
 """What agents may do, how the operator controls it, and playback."""
 
 import pytest
-from conftest import build_show, call, change_log, error
+from conftest import build_show, call, change_log, error, play
 from fake_ma3 import Console
 
 from ma3_mcp import server
@@ -137,7 +137,7 @@ def test_the_operator_stops_the_agent_in_any_frame_after_a_change(console, what,
             look = [{"fixtures": "1", "values": {"Dimmer": 20}}]
             tool, args, options = server.ma3_program_cues, ([{"cue": cue, "looks": look, "override": True} for cue in (3, 4.5)],), {}
         elif what == "delete":  # with a tracking break behind it, so that there is something to report
-            console.sequence(1).cue(4.5).breaks, console.sequence(1).cue(4.5).part(0).values = True, {}
+            console.sequence(1).cue(4.5).breaks, console.sequence(1).cue(4.5).part(0).values = console.everything, {}
             console.sequence(1).add_cue(2.5, {(101, "Dimmer"): 20})
             tool, args = server.ma3_delete_cue, (2.5,)
         elif what == "undo":
@@ -157,7 +157,8 @@ def test_the_operator_stops_the_agent_in_any_frame_after_a_change(console, what,
         if left[0]:
             break  # it was finished before that
         left[0] = 0
-    assert stopped > 1 and late > 1
+    # There is nothing left to do after a delete, only to look.
+    assert late > 1 and (stopped > 1 or what == "delete")
 
 
 def test_somebody_else_logs_in_while_values_are_set(console):
@@ -183,9 +184,10 @@ def test_what_happens_right_after_clearing(console):
     r = call(server.ma3_clear_programmer)
     assert r["cleared"] is True and "still_visible" not in r and "user LD is logged in" in r["warnings"][0]
     console.station = console.agent
-    # What was visible then says nothing about our own programmer, where the same value can turn up later.
+    assert call(server.ma3_list_programmer)["owners"] == {"ours": 0, "not_ours": 1, "unknown": 0}
+    # The same value, but now it is that of the agent.
     console.agent.cmd("Fixture 2 At 30")
-    assert call(server.ma3_list_programmer)["owners"] == {"ours": 0, "not_ours": 0, "unknown": 1}
+    assert call(server.ma3_list_programmer)["owners"] == {"ours": 1, "not_ours": 0, "unknown": 0}
 
 
 @pytest.mark.parametrize("command", ['SetGlobalVariable "MCP_MODE" "program"', "Fixture 1 ; SetGlobalVariable mcp_mode full"])
@@ -198,7 +200,7 @@ def test_an_agent_cannot_change_its_own_mode(console, command):
 
 @pytest.mark.parametrize("command", ["ClearAll ; Go+ Sequence 1", "ClearAll Sequence 1", "ClearAll\nGo+", "ClearAll;", "Off Sequence 1"])
 def test_clearing_is_no_way_around_the_mode(console, command):
-    console.operator.cmd("Goto Sequence 1 Cue 1")
+    play(console, "Goto Sequence 1 Cue 1")
     set_mode(console, "read")
     console.commands.clear()
     assert error(server.ma3_command, command).code in ("locked", "bad_argument")
@@ -441,7 +443,8 @@ def test_what_was_known_about_the_programmer_ends_with_another_user(console):
     console.station = console.operator
     console.operator.cmd("Fixture 1 At 50")
     console.call()
-    assert call(server.ma3_list_programmer)["owners"] == {"ours": 0, "unknown": 1, "not_ours": 0}
+    r = call(server.ma3_list_programmer)  # "ours" are those of LD now, and nothing is missing
+    assert r["owners"] == {"ours": 1, "unknown": 0, "not_ours": 0} and "warnings" not in r
     call(server.ma3_select, "2")
 
 

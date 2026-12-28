@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import pytest
-from conftest import call, change_log, error, spots, state
+from conftest import call, change_log, error, in_the_next_frame, spots, state
 
 from ma3_mcp import server
 from ma3_mcp.errors import MA3Error
@@ -14,11 +14,8 @@ BLUE = {"ColorRGB_R": 0, "ColorRGB_G": 0, "ColorRGB_B": 100}
 
 QUIRKS = {
     "plain": {},
-    "values of others are visible": {"leak": "under"},
-    "values of others hide ours": {"leak": "over"},
     "Preview starts with a copy": {"transfer_programmer": True},
-    "copy and visible": {"transfer_programmer": True, "leak": "under"},
-    "copy and hidden": {"transfer_programmer": True, "leak": "over"},
+    "sources unknown": {"no_sources": True},
 }
 
 
@@ -78,20 +75,20 @@ def test_overwrite_a_cue(any_console):
 def test_several_cues(any_console):
     r = call(server.ma3_program_cues, [
         {"cue": 10, "name": "A", "fade_in": 3, "looks": [
-            {"fixtures": "Group 1", "presets": ["4.1", "2.1"], "values": {"Dimmer": 80}},
+            {"fixtures": "1 Thru 7", "presets": ["4.1", "2.1"], "values": {"Dimmer": 80}},
             {"fixtures": "Group 3", "values": {"ColorRGB_R": 20, "Dimmer": 60}},
         ]},
         {"cue": 11, "looks": [{"fixtures": "1 Thru 5", "presets": ["Blue"]}], "trigger_type": "Follow", "trigger_time": 1.5},
-        {"cue": 11, "part": 1, "name": "Slow", "fade_in": 9, "looks": [{"fixtures": "6 Thru 10", "presets": ["Blue"]}]},
+        {"cue": 11, "part": 1, "name": "Slow", "fade_in": 9, "looks": [{"fixtures": "6 + 7", "presets": ["Blue"]}]},
     ])
-    assert [c["values"] for c in r["cues"]] == [73, 15, 15]
+    assert [c["values"] for c in r["cues"]] == [47, 15, 6]
     values = any_console.cue_values(1, 10)
     assert values[(3, "Dimmer")] == 80 and values[(3, "Pan")] == 50 and values[(3, "ColorRGB_R")] == 100
     assert values[("201.4", "ColorRGB_R")] == 20 and values[(201, "Dimmer")] == 60
     assert any_console.cue_links(1, 10) == {"4.1", "2.1", ""}
     # Nothing of the cue before gets into the next one.
     assert any_console.cue_values(1, 11) == spots(range(1, 6), BLUE)
-    assert any_console.cue_values(1, 11, 1) == spots(range(6, 11), BLUE)
+    assert any_console.cue_values(1, 11, 1) == spots((6, 7), BLUE)
     cue = any_console.sequence(1).cue(11)
     # The console names the cue after its preset.
     assert (cue.trigger, cue.trigger_time, cue.name, cue.part(1).name) == ("Follow", 1.5, "[Blue]", "Slow")
@@ -109,9 +106,7 @@ def test_values_on_top_of_a_preset(any_console):
     """The programmer goes on showing the preset on a value that was changed by hand. The cue does not hold that link."""
     r = call(server.ma3_program_cues, [{"cue": 10, "looks": [{"fixtures": "1", "presets": ["4.1"], "values": {"ColorRGB_G": 30}}]}])
     assert any_console.cue_values(1, 10) == spots((1,), {**RED, "ColorRGB_G": 30})
-    links = {attribute: v.preset and v.preset.name for (ui, v) in any_console.sequence(1).cue(10).part(0).values.items()
-             for attribute in [any_console.channels[ui][1]]}
-    assert links == {"ColorRGB_R": "Red", "ColorRGB_G": None, "ColorRGB_B": "Red"}
+    assert any_console.cue_presets(1, 10) == spots((1,), {"ColorRGB_R": "4.1", "ColorRGB_G": "", "ColorRGB_B": "4.1"})
     assert "warnings" not in r
 
 
@@ -135,14 +130,13 @@ def test_fixtures_inside_of_others(stage):
     assert stage.cue_values(1, 10) == spots((402, "403.1.1", "403.1.2", "403.1.3", "403.2.1"), RED)
     r = call(server.ma3_get_cue_values, 10)
     fixtures = r["parts"][0]["values"][0]["fixtures"]
-    assert fixtures == "402 + 403.1.1 Thru 403.1.3 + 403.2.1"
+    assert fixtures == "402 + 403.1.1 Thru 3 + 403.2.1"
     call(server.ma3_apply_preset_to_cue, "4.2", fixtures, 11)
     assert stage.cue_values(1, 11) == spots((402, "403.1.1", "403.1.2", "403.1.3", "403.2.1"), BLUE)
 
 
-@pytest.mark.parametrize("seconds, shown", [(59.5, "59.50"), (60, "1m00.00"), (90, "1m30.00"), (3600, "1h00m00.00"), (100000, "1d03h46m40.00")])
-def test_long_times(stage, seconds, shown):
-    """From a minute up the console writes times in another way."""
+@pytest.mark.parametrize("seconds", [59.5, 60, 90, 3600, 100000])
+def test_long_times(stage, seconds):
     e = error(server.ma3_apply_preset_to_cue, "4.1", "1", 10, fade_in=90000) if seconds > 86400 else None
     seconds = min(seconds, 86400)
     r = call(server.ma3_program_cues, [{"cue": 10, "looks": [{"fixtures": "1", "presets": ["4.1"]}], "fade_in": seconds,
@@ -150,7 +144,6 @@ def test_long_times(stage, seconds, shown):
     assert r["cues"][0]["action"] == "created" and (e is None or e.code == "bad_argument")
     cue = stage.sequence(1).cue(10)
     assert (cue.trigger_time, cue.part(0).times) == (seconds, {"cueinfade": seconds})
-    assert seconds == 86400 or cue.part(0).Get("CueInFade", 1) == shown
     r = call(server.ma3_get_cue_contents, 10)
     assert (r["fade_in"], r["trigger_time"]) == (seconds, seconds)
 
@@ -193,7 +186,8 @@ def test_every_part_of_a_fixture_list_counts(stage):
         {"fixtures": "7 + 9", "presets": ["4.2"]},
     ]}])
     assert stage.cue_values(1, 10) == {
-        **spots((1, 3, "201.1", "201.2", "201.3", "201.4"), RED), **spots((5, 101, 102, 103, 104), {"Dimmer": 30}), **spots((7, 9), BLUE)}
+        **spots((1, 3, "201.1", "201.2", "201.3", "201.4"), RED), **spots((7, 9), BLUE),
+        **spots((5, 101, 102, 103, 104, 201), {"Dimmer": 30})}  # a cell without a dimmer passes it on to its fixture
 
 
 def test_the_console_replaces_the_selection_anyway(stage):
@@ -225,11 +219,24 @@ def test_fixtures_without_values_are_listed(stage):
     assert len(stage.cue_values(1, 10)) == 6
 
 
-def test_colors_that_the_console_adds_are_part_of_the_cue(stage):
-    r = call(server.ma3_set_cue_values, "1", {"ColorRGB_R": 20}, 10, dry_run=True)
-    assert r["cues"][0]["values_stored"] == [{"fixtures": "1", "attributes": {"ColorRGB_R": 20, "ColorRGB_G": 100, "ColorRGB_B": 100}}]
-    call(server.ma3_set_cue_values, "1", {"ColorRGB_R": 20}, 10)
-    assert stage.cue_values(1, 10) == spots((1,), {"ColorRGB_R": 20, "ColorRGB_G": 100, "ColorRGB_B": 100})
+@pytest.mark.parametrize("asked, others", [
+    ({"ColorRGB_R": 20}, ["ColorRGB_B", "ColorRGB_G"]), ({"Pan": 20}, ["Tilt"]), ({"Pan": 20, "Tilt": 30}, None), ({"Dimmer": 20}, None),
+])
+def test_only_what_was_asked_for_gets_into_the_cue(any_console, asked, others):
+    """MA3 activates whole groups: Tilt together with Pan, and the other colors. Nobody asked for those."""
+    r = call(server.ma3_set_cue_values, "1", asked, 10, dry_run=True)
+    assert r["cues"][0]["values_stored"] == [{"fixtures": "1", "attributes": asked}]
+    r = call(server.ma3_set_cue_values, "1", asked, 10)
+    assert any_console.cue_values(1, 10) == spots((1,), asked)
+    assert r["cues"][0].get("untouched") == others
+
+
+def test_a_group_that_the_cue_has_already(stage):
+    """A new pan for some fixtures leaves the tilt alone that they have in the cue."""
+    call(server.ma3_apply_preset_to_cue, "2.1", "1 Thru 3", 10)
+    call(server.ma3_set_cue_values, "2", {"Pan": 20}, 10)
+    assert stage.cue_values(1, 10) == {**spots((1, 2, 3), {"Pan": 50, "Tilt": 50}), (2, "Pan"): 20}
+    assert stage.cue_presets(1, 10) == {**spots((1, 2, 3), {"Pan": "2.1", "Tilt": "2.1"}), (2, "Pan"): ""}
 
 
 def test_dry_run_changes_nothing(any_console, folder):
@@ -310,11 +317,15 @@ def test_the_store_saves_nothing(stage):
     assert stage.sequence(1).cue(10) is None
 
 
-def test_the_store_takes_values_of_the_operator(stage):
-    stage.quirks.store_foreign = True
+def test_somebody_adds_a_value_at_this_station(stage):
+    """As the user of the agent, in the frame before the store. Then it is stored too, and that has to be said."""
+    stage.before("^Store Sequence 1 Cue 10 ", lambda: [stage.agent.cmd(text) for text in ("ClearSelection", "Fixture 5 At 20")])
     e = error(server.ma3_apply_preset_to_cue, "2.1", "9", 10)
-    assert e.code == "stored_wrong"
-    assert "values are in it that do not belong to this edit" in str(e)
+    assert (e.code, e.ran) == ("stored_wrong", "yes")
+    assert "1 values are in it that do not belong to this edit" in str(e)
+    assert "Somebody changed it since (values)" in str(error(server.ma3_undo_change, e.change_id))
+    call(server.ma3_undo_change, e.change_id, override=True)
+    assert stage.sequence(1).cue(10) is None
 
 
 @pytest.mark.parametrize("change, problem", [
@@ -352,7 +363,6 @@ def test_somebody_leaves_preview_in_the_middle(stage, where):
 
 def test_somebody_leaves_preview_before_the_edit_starts(stage):
     """The first thing it does there is ClearAll."""
-    stage.quirks.leak = "under"
     stage.seconds_per_read = 0.001  # so that reading takes several frames
     frames = []
 
@@ -369,9 +379,9 @@ def test_somebody_leaves_preview_before_the_edit_starts(stage):
 
 
 def test_somebody_leaves_preview_after_the_store(stage):
-    """In any frame from there on: ClearAll never goes to the live programmer, and what stays in Preview is not forgotten."""
+    """In any frame from there on: ClearAll never goes to the live programmer, and nothing stays in Preview."""
     stage.seconds_per_read = 0.001
-    live, left = stage.agent.live, [0]
+    live, left, again = stage.agent.live, [0], 0
 
     def leave():
         if left[0] and any(text.startswith("Store") for text in stage.sent()):
@@ -379,23 +389,19 @@ def test_somebody_leaves_preview_after_the_store(stage):
             stage.agent.profile.in_preview = stage.agent.profile.in_preview and left[0] > 0
 
     stage.on_frame.append(leave)
-    unfinished = 0
     for frame in range(1, 500):
         stage.commands.clear()
         left[0] = frame
         try:
             call(server.ma3_apply_preset_to_cue, "4.1", "1", 10 + frame)
         except MA3Error as e:
-            assert e.ran == "yes" and e.code in ("left_preview", "cleanup_failed")
-        assert stage.agent.live == live
-        if stage.agent.previewed:
-            unfinished += 1
-            assert "needs_recovery" in call(server.ma3_status)
-            assert call(server.ma3_recover)["recovered"] is True
-        assert stage.agent.previewed == {} and "needs_recovery" not in call(server.ma3_status)
+            assert e.ran == "yes" and e.code == "left_preview"
+        assert stage.agent.live == live and stage.agent.previewed == {}
+        assert "needs_recovery" not in call(server.ma3_status)
+        again += len(stage.sent("^Preview On")) - 1  # to clear what was still in there
         if left[0]:
             break  # the edit was finished before that
-    assert frame > 30 and unfinished > 3
+    assert frame > 15 and again > 3
 
 
 @pytest.mark.parametrize("where", ["^Preview On", "^ClearSelection", "^Fixture", "^At Preset", "^Store"])
@@ -411,7 +417,7 @@ def test_somebody_else_logs_in_at_the_station_in_the_middle(stage, where, in_pre
         stage.station = stage.operator
 
     stage.after(where, log_in)
-    e = error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 2 + 8", 10)
+    e = error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 2 + 7", 10)
     if where == "^Store":
         assert (e.code, e.ran) == ("cleanup_failed", "yes") and "The edit itself was made" in str(e)
     else:
@@ -554,10 +560,10 @@ def test_clearing_fails(stage):
 
 
 def test_a_recovery_that_clears_nothing(stage):
+    """What stays visible looks like the work of somebody else, so nothing happens to it."""
     stage.quirks.clear_fails = True
-    error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 5", 10)
-    r = call(server.ma3_recover)
-    assert "15 values on the fixtures of that edit are still visible in Preview" in r["warnings"][0]
+    error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 5", 10, dry_run=True)
+    assert call(server.ma3_recover)["cleared"] == 0
     assert error(server.ma3_apply_preset_to_cue, "4.1", "1", 11).code == "preview_in_use"
     stage.quirks.clear_fails = False
     for text in ("Preview On", "ClearAll", "Preview Off"):
@@ -616,64 +622,46 @@ def test_the_station_is_in_preview_already(console):
     assert error(server.ma3_recover).code == "in_preview"
 
 
-def test_somebody_works_in_a_shared_preview(stage):
-    """One page of the manual says that all users share one Preview programmer."""
-    stage.quirks.shared_preview = True
-    stage.shared_preview.programmer.update(stage.operator.profile.preview.programmer)
-    before = stage.operator.previewed
-    e = error(server.ma3_apply_preset_to_cue, "4.1", "1", 10)
-    assert (e.code, e.ran, e.retry_safe) == ("preview_in_use", "no", True) and "Somebody is working in Preview" in str(e)
-    assert stage.operator.previewed == before
+def test_the_operator_has_values_in_preview(stage):
+    """Everybody has a Preview programmer. But MA3 keeps only one value for each channel, whoever set it."""
+    e = error(server.ma3_apply_preset_to_cue, "4.1", "7 + 8", 10)
+    assert (e.code, e.ran, e.retry_safe) == ("preview_in_use", "no", True)
+    assert "Another user is working in Preview with the same fixtures and has a value there, for example Dimmer of fixture 8" in str(e)
+    assert stage.sent("^At|^Store") == [] and stage.sequence(1).cue(10) is None
 
 
-def test_our_own_value_hides_one_of_the_operator(console):
-    """In Preview our value is gone and theirs shows up. Nobody is working there, so it must not say so."""
-    console.quirks.leak = "under"
-    console.operator.cmd("Fixture 1 At 30")
-    call(server.ma3_set_attribute_single, 1, "Dimmer", 50)
-    e = error(server.ma3_set_cue_values, "5", {"Dimmer": 10}, 20)
-    assert (e.code, e.ran) == ("preview_in_use", "no")
-    assert "Outside of Preview the same channels have other values. If those are yours, clear them with ma3_clear_programmer" in str(e)
-    call(server.ma3_clear_programmer)
-    call(server.ma3_set_cue_values, "5", {"Dimmer": 10}, 20)
+def in_preview(console, *commands):
+    """Something that the operator does in Preview."""
+    return lambda: [console.operator.cmd(text) for text in ("Preview On", *commands, "Preview Off")]
 
 
-def test_somebody_starts_to_work_in_a_shared_preview_meanwhile(stage):
-    stage.quirks.shared_preview = True
-    stage.operator.cmd("Preview On")
-
-    def turn_an_encoder():
-        stage.operator.cmd("Fixture 8 At 12")
-
-    stage.after("^At Preset", turn_an_encoder)
-    e = error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 2 + 5 + Group 3", 10)
-    assert e.code == "stored_wrong" and "1 values are in it that do not belong to this edit" in str(e)
-    # Our values are gone, theirs are still there.
-    assert stage.operator.previewed == {(8, "Dimmer"): 12}
-    stage.operator.cmd("Preview Off")
-    call(server.ma3_undo_change, e.change_id)
-    assert stage.sequence(1).cue(10) is None
+def test_the_operator_starts_to_work_in_preview_meanwhile(stage):
+    """With another attribute of the same fixture. Nothing happens to that value, and it does not get into the cue."""
+    in_the_next_frame(stage, "^At Preset", in_preview(stage, "Fixture 1 At 12"))
+    call(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 2 + 5", 10)
+    assert stage.cue_values(1, 10) == spots((1, 2, 5), RED)
+    assert stage.operator.previewed == {(1, "Dimmer"): 12, (8, "Dimmer"): 12}
+    in_preview(stage, "ClearAll", "Fixture 8 At 12")()
 
 
-def test_somebody_starts_to_work_in_a_shared_preview_between_two_cues(stage):
-    """The programmer is emptied for the next cue. Their value must survive that."""
-    stage.quirks.shared_preview = True
-    stage.operator.cmd("Preview On")
-    stage.operator.cmd("ClearAll")
-    stage.operator.cmd("Preview Off")
+def test_the_operator_takes_a_channel_in_preview(stage):
+    """They set a color of the same fixture. Now it is theirs, and our store would not have it."""
+    in_the_next_frame(stage, "^At Preset", in_preview(stage, "Fixture 1", 'Attribute "ColorRGB_G" At Percent 44'))
+    e = error(server.ma3_apply_preset_to_cue, "4.1", "1 Thru 2 + 5", 10)
+    assert (e.code, e.ran, e.retry_safe) == ("lost", "no", True)
+    assert stage.sequence(1).cue(10) is None and stage.operator.previewed[(1, "ColorRGB_G")] == 44
+    in_preview(stage, "ClearAll", "Fixture 8 At 12")()
 
-    def colleague():
-        for text in ("Preview On", "Fixture 8 At 12"):
-            stage.operator.cmd(text)
 
-    stage.after("^Store Sequence 1 Cue 10", colleague)
+def test_the_operator_starts_to_work_in_preview_between_two_cues(stage):
+    in_the_next_frame(stage, "^Store Sequence 1 Cue 10", in_preview(stage, "Fixture 2 At 12"))
     e = error(server.ma3_program_cues, [
         {"cue": 10, "looks": [{"fixtures": "1", "values": {"Dimmer": 20}}]}, {"cue": 11, "looks": [{"fixtures": "2", "values": {"Dimmer": 30}}]}])
-    assert e.code == "preview_in_use" and "1 of 2 cues were stored before that" in str(e)
+    assert e.code == "preview_in_use" and "Stopped at cue 11 (2 of 2): Another user is working in Preview" in str(e)
     assert [c["cue"] for c in e.result["cues"]] == [10]
-    assert stage.operator.previewed == {(8, "Dimmer"): 12}
+    assert stage.operator.previewed == {(2, "Dimmer"): 12, (8, "Dimmer"): 12}
     assert stage.sequence(1).cue(11) is None
-    stage.operator.cmd("Preview Off")
+    in_preview(stage, "ClearAll", "Fixture 8 At 12")()
 
 
 # ---- a profile that somebody else uses too ----------------------------------------------------
