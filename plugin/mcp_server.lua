@@ -8388,6 +8388,635 @@ end
 
 -- begin patch
 do
+    local function patch() -- in a function of its own, because the file has nearly 200 locals already
+        local UNIVERSES, CHANNELS, BREAKS = 1024, 512, 8
+
+        -- What can be changed about a fixture besides its addresses. flag: yes or no; output: it changes what
+        -- goes out as DMX, so it needs the setup permission.
+        local FIELDS = {
+            name = { prop = "Name", text = true }, note = { prop = "Note", text = true },
+            dmx_invert_pan = { prop = "DMXInvertPan", flag = true, output = true }, dmx_invert_tilt = { prop = "DMXInvertTilt", flag = true, output = true },
+            offset_pan = { prop = "OffsetPan", output = true }, offset_tilt = { prop = "OffsetTilt", output = true },
+            encoder_invert_pan = { prop = "EncInvertPan", flag = true }, encoder_invert_tilt = { prop = "EncInvertTilt", flag = true },
+            invert_3d_pan = { prop = "Invert3DPan", flag = true }, invert_3d_tilt = { prop = "Invert3DTilt", flag = true },
+        }
+        local BY_PROP = {}
+        for key, f in pairs(FIELDS) do f.key, BY_PROP[f.prop] = key, f end
+        for i = 1, BREAKS do BY_PROP["Break" .. i] = { prop = "Break" .. i, key = "address", address = i, output = true } end
+
+        -- An address as one number: 1.001 is 0, 2.001 is 512.
+        local function absolute(text)
+            local universe, address = tostring(text):match("^(%d+)%.(%d+)$")
+            universe, address = tonumber(universe), tonumber(address)
+            if not universe or universe < 1 or universe > UNIVERSES or address < 1 or address > CHANNELS then return nil end
+            return math.floor((universe - 1) * CHANNELS + address - 1)
+        end
+
+        local function written(at) return string.format("%d.%03d", at // CHANNELS + 1, at % CHANNELS + 1) end
+
+        -- A property as plain data: an address "1.001" or "", true or false, a number, or a text.
+        local function readNow(h, prop)
+            local f = BY_PROP[prop]
+            if f.address or f.text then return Obj.text(h, prop) or "" end
+            local v = Obj.get(h, prop)
+            if f.flag then return v == true end
+            return tonumber(v) or 0
+        end
+
+        local function same(a, b)
+            if type(a) == "number" and type(b) == "number" then return math.abs(a - b) <= 0.006 end
+            return a == b
+        end
+
+        -- What each break of a mode needs: { { first = 0, last = 53 } }, empty when it has no DMX channels.
+        local function footprint(ctx, h)
+            local mode = Obj.field(h, "ModeDirect")
+            if not Obj.is(mode) then return {} end
+            ctx.footprints = ctx.footprints or {}
+            local key = Obj.addr(mode)
+            local out = key and ctx.footprints[key]
+            if not out then
+                out = {}
+                local list = {}
+                for n in (Obj.text(mode, "DMXFootprint") or ""):gmatch("%-?%d+") do list[#list + 1] = tonumber(n) end
+                for i = 1, BREAKS do
+                    local first, last = list[2 * i - 1], list[2 * i]
+                    if first and last and first >= 0 and last >= first then out[i] = { first = first, last = last } end
+                end
+                if key then ctx.footprints[key] = out end
+            end
+            return out
+        end
+
+        -- The whole patch, without the cells: { sf, h, fid, address, label, name, breaks, at = { [1] = 0 } }
+        --   breaks: see footprint;  at: the address of each break, nil for none
+        local function readPatch(ctx)
+            local rows, byFid = {}, {}
+            for sf = 0, Fixture.count() - 1 do
+                local ok, h = pcall(function() return GetSubfixture(sf) end)
+                if ok and h and Obj.class(h) == "Fixture" then
+                    local okA, address = pcall(function() return h:ToAddr() end)
+                    address = okA and address and trim(address) or ""
+                    local r = { sf = sf, h = h, fid = tonumber(Obj.field(h, "fid")), name = Obj.name(h), breaks = footprint(ctx, h), at = {} }
+                    -- Only an ID leads back to the fixture. "Stage 1.2.39", for one without an ID, is another one.
+                    r.address = r.fid and "Fixture " .. r.fid or address:match("^%a+ %d+$")
+                    r.label = r.fid or r.address or r.name or ("patch index " .. sf)
+                    for i in pairs(r.breaks) do r.at[i] = absolute(Obj.text(h, "Break" .. i) or "") end
+                    rows[#rows + 1] = r
+                    if r.fid then byFid[r.fid] = r end
+                end
+                ctx:work(3)
+            end
+            return rows, byFid
+        end
+
+        local function called(r) return (r.fid and "fixture " or "") .. tostring(r.label) .. (r.name and " (" .. r.name .. ")" or "") end
+
+        -- Every range of addresses in use, in order: { from, to, row, part }.   at: other addresses, by row
+        local function spans(ctx, rows, at)
+            local out = {}
+            for _, r in ipairs(rows) do
+                for i, from in pairs(at and at[r] or r.at) do
+                    local b = r.breaks[i]
+                    if from then out[#out + 1] = { from = from + b.first, to = from + b.last, row = r, part = i } end
+                end
+                ctx:work(1)
+            end
+            table.sort(out, function(a, b)
+                if a.from ~= b.from then return a.from < b.from end
+                if a.row.sf ~= b.row.sf then return a.row.sf < b.row.sf end
+                return a.part < b.part
+            end)
+            return out
+        end
+
+        -- Pairs that use the same addresses: { a, b, from, to }.   counts(span): only pairs with one of these
+        local function overlaps(ctx, list, counts)
+            local out, open = {}, {}
+            for _, s in ipairs(list) do
+                local still = {}
+                for _, o in ipairs(open) do
+                    if o.to >= s.from then
+                        still[#still + 1] = o
+                        if not counts or counts(o) or counts(s) then out[#out + 1] = { a = o, b = s, from = s.from, to = math.min(o.to, s.to) } end
+                    end
+                    ctx:work(1)
+                end
+                still[#still + 1], open = s, still
+            end
+            return out
+        end
+
+        local function range(from, to) return from == to and written(from) or written(from) .. " to " .. written(to) end
+
+        -- The fixtures of a selection in its order, without selecting anything.
+        local function resolve(ctx, text, rows, byFid)
+            local list, place = {}, {}
+            local function add(r, op)
+                if op == "-" then place[r] = nil elseif not place[r] then list[#list + 1], place[r] = r, true end
+            end
+            local function each(from, to, what, op, find)
+                from, to = tonumber(from), tonumber(to)
+                local found = {}
+                for _, r in ipairs(rows) do
+                    local n = find(r)
+                    if n and n >= math.min(from, to or math.huge) and n <= math.max(from, to or math.huge) then found[#found + 1] = { n = n, r = r } end
+                end
+                if #found == 0 then fail("not_found", what .. " does not exist.") end
+                table.sort(found, function(a, b) if to and to < from then return a.n > b.n end return a.n < b.n end)
+                for _, f in ipairs(found) do add(f.r, op) end
+            end
+            local function group(h, what, op)
+                local data = h and Obj.get(h, "SelectionData")
+                if type(data) ~= "table" then fail(h and "unreadable" or "not_found", what .. (h and " cannot be read." or " does not exist.")) end
+                local bySf = {}
+                for _, r in ipairs(rows) do bySf[r.sf] = r end
+                for _, s in ipairs(data) do
+                    local r = bySf[tonumber(s.sf_index)]
+                    if r then add(r, op) elseif op == "+" then
+                        fail("bad_argument", what .. " contains cells of a fixture. Only a whole fixture has an address, so name the fixtures.")
+                    end
+                    ctx:work(1)
+                end
+            end
+
+            local first, last = trim(text or ""):match("^[Mm]ulti[Pp]atch +(%d+) *(.*)$")
+            if first then
+                last = last == "" and first or last:match("^[Tt][Hh][Rr][Uu] +(%d+)$")
+                if not last then fail("bad_argument", "Cannot read \"" .. text .. "\". Write for example Multipatch 1 Thru 4.") end
+                each(first, last, "Multipatch " .. first, "+", function(r) return tonumber((r.address or ""):match("^Multipatch (%d+)$")) end)
+                return list
+            end
+            for _, t in ipairs(Selection.parse(text)) do
+                local from, to = t.text:match("^%a+ ([%d%.]+) Thru *([%d%.]*)$")
+                from = from or t.number
+                if t.kind == "Fixture" and from then
+                    if (from .. (to or "")):find(".", 1, true) then
+                        fail("bad_argument", t.text .. ": a cell has no address of its own. Name the whole fixture.")
+                    end
+                    if to == "" then to = nil elseif not t.range then to = from end
+                    each(from, to, t.text, t.op, function(r) return r.fid end)
+                elseif t.kind == "Fixture" then
+                    local name, any = t.text:match('"(.*)"'), false
+                    for _, r in ipairs(rows) do if r.name == name then add(r, t.op) any = true end end
+                    if not any then fail("not_found", t.text .. " does not exist.") end
+                elseif t.range then
+                    local any
+                    for _, h in ipairs(Obj.children(DataPool().Groups)) do
+                        local no = Obj.no(h)
+                        if no and no >= tonumber(from) and no <= (tonumber(to) or math.huge) then group(h, "Group " .. no, t.op) any = true end
+                    end
+                    if not any then fail("not_found", t.text .. " does not exist.") end
+                else
+                    group(Obj.at(t.text), t.text, t.op)
+                end
+            end
+            local out = {}
+            for _, r in ipairs(list) do if place[r] then out[#out + 1] = r end end
+            if #out == 0 then fail("not_found", "\"" .. tostring(text) .. "\" contains no fixtures.") end
+            return out
+        end
+
+        -- While somebody has the patch menu open, MA3 works on a copy of the patch. Changes from another
+        -- station are refused then, and those from the same station are lost when it is closed.
+        local function openPatch()
+            local ok, data = pcall(ShowData)
+            for _, c in ipairs(ok and data and Obj.children(data) or {}) do
+                if Obj.name(c) == "Patch" and #Obj.children(c) > 0 then
+                    return "Somebody has the patch menu open, so changes to the patch would be refused or lost. Nothing was changed. Ask the operator to close it."
+                end
+            end
+            return nil
+        end
+
+        -- Whether something is playing or set on this fixture now, so that a change of its DMX shows on stage.
+        local function active(ctx, r)
+            local main = Obj.get(r.h, "MultipatchMain")
+            local sf = Obj.is(main) and tonumber(Obj.field(main, "SubfixtureIndex")) or r.sf
+            for i in pairs(Fixture.family(ctx, { [sf] = true })) do
+                for _, ui in ipairs(Channel.list(ctx, i)) do
+                    if Channel.source(ui) or Channel.source(ui + Value.RELATIVE) then return true end
+                    ctx:work(2)
+                end
+            end
+            return false
+        end
+
+        -- ---- reading ----
+
+        local function rowOut(r)
+            local h, out = r.h, { fixture = r.label, name = r.name, note = Obj.text(r.h, "Note") }
+            local kind, layer, class = Obj.field(h, "FixtureType"), Obj.field(h, "Layer"), Obj.field(h, "Class")
+            out.type, out.mode = Obj.is(kind) and Obj.name(kind) or nil, (Obj.text(h, "Mode") or ""):gsub("^%d+ +", "")
+            out.layer, out.class = Obj.is(layer) and Obj.name(layer) or nil, Obj.is(class) and Obj.name(class) or nil
+            local texts, sizes = {}, Json.array({})
+            for i = 1, BREAKS do
+                local b = r.breaks[i]
+                if b then
+                    texts[#texts + 1] = r.at[i] and written(r.at[i]) or "none"
+                    sizes[#sizes + 1] = b.last + 1
+                end
+            end
+            if #texts > 0 then out.address, out.channels = table.concat(texts, ","), #sizes == 1 and sizes[1] or sizes end
+            for key, f in pairs(FIELDS) do
+                if not f.text then
+                    local v = readNow(h, f.prop)
+                    if v ~= false and v ~= 0 then out[key] = v end
+                end
+            end
+            if out.note == "" then out.note = nil end
+            local main = Obj.get(h, "MultipatchMain")
+            if Obj.is(main) then out.multipatch_of = tonumber(Obj.field(main, "fid")) or Obj.name(main) end
+            return out
+        end
+
+        local function conflictsOut(list)
+            local out = Json.array({})
+            for i, c in ipairs(list) do
+                if i > 100 then break end
+                out[i] = { addresses = range(c.from, c.to), fixtures = Json.array({ tostring(c.a.row.label), tostring(c.b.row.label) }) }
+            end
+            return out
+        end
+
+        -- Which addresses of a universe are used, and which are free.
+        local function universeOut(ctx, list, universe)
+            local first, used, free, count = (universe - 1) * CHANNELS, Json.array({}), Json.array({}), 0
+            local last, next = first + CHANNELS - 1, first
+            for _, s in ipairs(list) do
+                if s.to >= first and s.from <= last then
+                    local from, to = math.max(s.from, first), math.min(s.to, last)
+                    used[#used + 1] = { addresses = range(from, to), fixture = s.row.label, name = s.row.name }
+                    if from > next then free[#free + 1] = range(next, from - 1) end
+                    count = count + math.max(0, to - math.max(next, from) + 1)
+                    next = math.max(next, to + 1)
+                    ctx:work(2)
+                end
+            end
+            ctx:work(5)
+            if next <= last then free[#free + 1] = range(next, last) end
+            return { universe = universe, used = used, free = free, used_channels = count, free_channels = CHANNELS - count }
+        end
+
+        operation("patch.read", "read", "the query", function(ctx, a)
+            local rows, byFid = readPatch(ctx)
+            local list = spans(ctx, rows)
+            local text = trim(a.fixtures or "")
+            local out = {}
+            if a.universe then
+                out = universeOut(ctx, list, integer(a.universe, "The universe", 1, UNIVERSES))
+                local first = (out.universe - 1) * CHANNELS
+                out.conflicts = conflictsOut(overlaps(ctx, list, function(s) return s.to >= first and s.from < first + CHANNELS end))
+            end
+            if text ~= "" then
+                local wanted, chosen = resolve(ctx, text, rows, byFid), {}
+                if #wanted > 500 then fail("bad_argument", "These are " .. #wanted .. " fixtures. Ask for at most 500 at once.") end
+                out.patched = Json.array({})
+                for i, r in ipairs(wanted) do
+                    out.patched[i], chosen[r] = rowOut(r), true
+                    ctx:work(10)
+                end
+                out.conflicts = conflictsOut(overlaps(ctx, list, function(s) return chosen[s.row] end))
+            elseif not a.universe then
+                local seen, unpatched = {}, Json.array({})
+                out.universes = Json.array({})
+                for _, s in ipairs(list) do
+                    for universe = s.from // CHANNELS + 1, math.min(s.to // CHANNELS + 1, UNIVERSES) do
+                        if not seen[universe] then
+                            local u = universeOut(ctx, list, universe)
+                            seen[universe] = true
+                            table.insert(out.universes, { universe = universe, fixtures = #u.used, used_channels = u.used_channels, free_channels = u.free_channels })
+                        end
+                    end
+                end
+                for _, r in ipairs(rows) do
+                    if next(r.breaks) and not next(r.at) then unpatched[#unpatched + 1] = r.label end
+                end
+                out.unpatched, out.conflicts = unpatched, conflictsOut(overlaps(ctx, list))
+            end
+            if openPatch() then ctx:warn("Somebody has the patch menu open. What they changed there is not in this answer yet.") end
+            return out
+        end)
+
+        -- ---- addresses for several fixtures ----
+
+        -- Puts fixtures one after the other from an address on. MA3 would let one go on in the next universe,
+        -- where no fixture can follow, so it starts there instead.   sizes: { { first, last }, ... }
+        -- Returns the address of each, or nil when the universes are used up.
+        local function inARow(sizes, from)
+            local out, at = {}, from
+            for i, b in ipairs(sizes) do
+                if at // CHANNELS ~= (at + b.last) // CHANNELS then at = (at // CHANNELS + 1) * CHANNELS end
+                if at + b.last >= UNIVERSES * CHANNELS then return nil end
+                out[i], at = at, at + b.last + 1
+            end
+            return out
+        end
+
+        operation("patch.find", "read", "the search", function(ctx, a)
+            local rows, byFid = readPatch(ctx)
+            local sizes, own = {}, {}
+            if trim(a.fixtures or "") ~= "" then
+                for i, r in ipairs(resolve(ctx, a.fixtures, rows, byFid)) do
+                    sizes[i], own[r] = r.breaks[1] or fail("bad_argument", called(r) .. " has no DMX channels."), true
+                end
+            else
+                local channels = integer(a.channels, "The number of channels", 1, CHANNELS)
+                for i = 1, integer(a.amount, "The amount", 1, 2000, 1) do sizes[i] = { first = 0, last = channels - 1 } end
+            end
+            local used = {}
+            for _, s in ipairs(spans(ctx, rows)) do
+                if not own[s.row] then for at = s.from, s.to do used[at] = true end end
+                ctx:work(3)
+            end
+            local from = (integer(a.universe, "The universe", 1, UNIVERSES, 1) - 1) * CHANNELS
+            while true do
+                local places, taken = inARow(sizes, from), nil
+                if not places then
+                    fail("not_found", "There is no free space for " .. #sizes .. (#sizes == 1 and " fixture" or " fixtures one after the other") .. " from there on.")
+                end
+                for i, at in ipairs(places) do
+                    for c = at + sizes[i].last, at + sizes[i].first, -1 do if used[c] then taken = c break end end
+                    ctx:work(1)
+                    if taken then break end
+                end
+                if not taken then
+                    local out = Json.array({})
+                    for i, at in ipairs(places) do out[i] = written(at) end
+                    return { address = out[1], addresses = out, last_channel = written(places[#places] + sizes[#sizes].last) }
+                end
+                from = taken + 1
+            end
+        end)
+
+        -- ---- changing ----
+
+        -- Carries out a list of { row =, before = { Break1 = "1.001" }, after = { ... } }: the checks, the
+        -- commands and the change log. For edits and undos.
+        --   problems: what speaks against it already, "code" and text
+        local function carryOut(ctx, a, rows, items, summary, more, problems)
+            local moved, output, at = {}, {}, {}
+            for _, it in ipairs(items) do
+                for prop, v in pairs(it.after) do
+                    local f = BY_PROP[prop]
+                    if f.address then
+                        at[it.row] = at[it.row] or setmetatable({}, { __index = it.row.at })
+                        moved[it.row] = moved[it.row] or {}
+                        moved[it.row][f.address] = true
+                        at[it.row][f.address] = v ~= "" and absolute(v) or false
+                    end
+                    if f.output then output[it.row] = true end
+                end
+            end
+            for r, new in pairs(at) do -- pairs() has to see what stays as well
+                local full = {}
+                for i in pairs(r.breaks) do full[i] = new[i] or nil end
+                at[r] = full
+            end
+            local setup = next(output) ~= nil
+            if setup and not a.dry_run then Setup.require(ctx, "changing the patch") end
+
+            local stop, texts = problems or {}, {}
+            local open = openPatch()
+            if open then table.insert(stop, 1, { "busy", open, always = true }) end
+            local hits = next(moved) and overlaps(ctx, spans(ctx, rows, at), function(s) return moved[s.row] and moved[s.row][s.part] end) or {}
+            for i, c in ipairs(hits) do
+                local first, second = c.a, c.b
+                if not (moved[first.row] and moved[first.row][first.part]) then first, second = second, first end
+                if i <= 10 then texts[i] = called(first.row) .. " and " .. called(second.row) .. " would both use " .. range(c.from, c.to) end
+                output[c.a.row], output[c.b.row] = true, true
+            end
+            if #hits > 0 then
+                stop[#stop + 1] = { "occupied", "Addresses are taken: " .. table.concat(texts, "; ") .. (#hits > 10 and "; and " .. #hits - 10 .. " more" or "")
+                    .. ". Nothing was changed. ma3_find_addresses finds free ones. override=True patches them on top of each other." }
+            end
+            local live = Json.array({})
+            local dark, before = {}, ctx.total
+            for _, r in ipairs(rows) do
+                if output[r] then
+                    if active(ctx, r) then live[#live + 1] = r.label else dark[#dark + 1] = r end
+                end
+            end
+            local short = ctx.total - before <= 3 * FRAME_UNITS -- one frame can take the same look again
+            if #live > 0 then
+                local names = {}
+                for i, label in ipairs(live) do if i <= 20 then names[i] = tostring(label) end end
+                stop[#stop + 1] = { "would_change_stage", "A cue or a programmer is controlling these fixtures now, and they can jump or go dark: " .. table.concat(names, ", ")
+                    .. (#live > 20 and " and " .. #live - 20 .. " more" or "") .. ". Nothing was changed. Wait until they are off, or pass allow_live=True if the operator agrees.", live = true }
+            end
+            local function stops(s) return s.always or (s.live and not a.allow_live) or (not s.live and not a.override) end
+
+            local out = { summary = summary, changes = Json.array({}), on_stage_now = #live > 0 and live or nil, collisions = #hits > 0 and conflictsOut(hits) or nil }
+            for i, it in ipairs(items) do
+                local row = { fixture = it.row.label, name = it.row.name, before = {}, after = {} }
+                for prop, v in pairs(it.after) do
+                    local f = BY_PROP[prop]
+                    local key = f.address and f.address > 1 and "address_" .. f.address or f.key
+                    row.before[key], row.after[key] = f.address and it.before[prop] == "" and "none" or it.before[prop], f.address and v == "" and "none" or v
+                end
+                out.changes[i] = row
+            end
+            if a.dry_run then
+                out.dry_run, out.needs_setup = true, setup and not Setup.allowed() or nil
+                for _, s in ipairs(stop) do if stops(s) then out.would_stop = (out.would_stop and out.would_stop .. " " or "") .. s[2] end end
+                return out
+            end
+            for _, s in ipairs(stop) do if stops(s) then fail(s[1], s[2], s.live and { on_stage_now = live } or nil) end end
+            if #items == 0 then out.unchanged = true return out end
+
+            -- Everything in one frame: nobody can get in between, and fixtures that change places never share an address on stage.
+            local entry = { kind = "patch", summary = summary, setup = setup or nil, items = Json.array({}) }
+            for key, v in pairs(more or {}) do entry[key] = v end
+            for i, it in ipairs(items) do entry.items[i] = { address = it.row.address, name = it.row.name, before = it.before, after = it.after } end
+            ctx:hold(function()
+                local gone = openPatch()
+                if gone then fail("busy", gone) end
+                for _, it in ipairs(items) do
+                    local h = Obj.at(it.row.address)
+                    if not h or tonumber(Obj.field(h, "SubfixtureIndex")) ~= it.row.sf then
+                        fail("changed", it.row.address .. " is not the same fixture any more. Nothing was changed.", { retry_safe = true })
+                    end
+                    for prop, was in pairs(it.before) do
+                        if not same(readNow(h, prop), was) then
+                            fail("changed", "Somebody changed " .. called(it.row) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                        end
+                    end
+                end
+                for _, r in ipairs(next(moved) and rows or {}) do
+                    for i in pairs(r.breaks) do
+                        if absolute(Obj.text(r.h, "Break" .. i) or "") ~= r.at[i] then
+                            fail("changed", "Somebody changed the address of " .. called(r) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                        end
+                    end
+                end
+                for _, r in ipairs(short and not a.allow_live and dark or {}) do
+                    if active(ctx, r) then
+                        fail("changed", "A cue or a programmer took control of " .. called(r) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                    end
+                end
+                local _, id = Thing.change(ctx, entry, function()
+                    for i, it in ipairs(items) do
+                        for _, prop in ipairs(sortedKeys(it.after)) do
+                            local v, f = it.after[prop], BY_PROP[prop]
+                            local typed = f.flag and (v and "Yes" or "No") or type(v) == "number" and plain(v) or v
+                            local ok, err = pcall(function() ctx:cmd("Set " .. it.row.address .. ' Property "' .. prop .. '" "' .. typed .. '"', true) end)
+                            local now = readNow(it.row.h, prop)
+                            entry.items[i].after[prop] = now -- also after a refusal: "Illegal value" empties an address
+                            if not ok then error(err, 0) end
+                            if not same(now, v) then
+                                fail("not_applied", "MA3 said OK, but " .. f.key .. " of " .. called(it.row) .. " is \"" .. tostring(now) .. "\" and not \"" .. typed
+                                    .. "\". What was changed before that is in the change log, and ma3_undo_change takes it back.")
+                            end
+                        end
+                    end
+                end)
+                out.change_id = id
+            end)
+            return out
+        end
+
+        -- The addresses for these fixtures as text by break: { [1] = { "1.001", "1.055" } }
+        local function addressesFor(list, text)
+            local out, given = {}, trim(text)
+            if given == "" or lower(given) == "none" then
+                for i = 1, BREAKS do
+                    out[i] = {}
+                    for j, r in ipairs(list) do out[i][j] = r.breaks[i] and "" or nil end
+                end
+                return out
+            end
+            local part = 0
+            for piece in (given .. ","):gmatch("([^,]*),") do
+                local one = trim(piece)
+                part = part + 1
+                if part > BREAKS then break end
+                if one ~= "" then
+                    local from = absolute(one)
+                    if not from then
+                        fail("bad_argument", "\"" .. one .. "\" is not a DMX address. Write universe.address, for example \"3.001\", with universe 1 to " .. UNIVERSES
+                            .. " and address 1 to " .. CHANNELS .. ".")
+                    end
+                    local sizes = {}
+                    for j, r in ipairs(list) do
+                        sizes[j] = r.breaks[part] or fail("bad_argument", called(r) .. " has no DMX channels" .. (part > 1 and " for address number " .. part or "") .. ", so it cannot be patched.")
+                    end
+                    local places = inARow(sizes, from)
+                    if not places then fail("bad_argument", "From " .. one .. " on there are not enough addresses for " .. #list .. " fixtures.") end
+                    if places[1] ~= from then
+                        fail("bad_argument", called(list[1]) .. " needs " .. sizes[1].last + 1 .. " channels, and from " .. one .. " on it would not fit into universe "
+                            .. from // CHANNELS + 1 .. ". The last address for it there is " .. written((from // CHANNELS + 1) * CHANNELS - sizes[1].last - 1) .. ".")
+                    end
+                    out[part] = {}
+                    for j, at in ipairs(places) do out[part][j] = written(at) end
+                end
+            end
+            return out
+        end
+
+        -- "Spot" for three fixtures is Spot 1, Spot 2 and Spot 3, and "Spot 11" is Spot 11, 12 and 13.
+        local function namesFor(n, text)
+            local name = cleanName(text)
+            if not name then fail("bad_argument", "A name is needed. An empty one would be replaced by MA3.") end
+            if n == 1 then return { name } end
+            local head, number = name:match("^(.-)(%d+)$")
+            head, number = head or name .. " ", tonumber(number) or 1
+            local out = {}
+            for i = 1, n do out[i] = head .. math.floor(number + i - 1) end
+            return out
+        end
+
+        operation("patch.set", "program", "changing the patch", function(ctx, a)
+            if type(a.items) ~= "table" or #a.items == 0 then fail("bad_argument", "Nothing to change was given.") end
+            local rows, byFid = readPatch(ctx)
+            local items, known, given = {}, {}, {}
+            for _, item in ipairs(a.items) do
+                local list, any = resolve(ctx, item.fixtures, rows, byFid), false
+                local function want(r, prop, v)
+                    any = true
+                    if not r.address then fail("bad_argument", called(r) .. " has no ID, so it cannot be changed here.") end
+                    local it = known[r]
+                    if not it then
+                        it = { row = r, before = {}, after = {} }
+                        known[r], items[#items + 1] = it, it
+                    end
+                    if it.after[prop] ~= nil then fail("bad_argument", called(r) .. " is in two items with a different " .. BY_PROP[prop].key .. ".") end
+                    it.before[prop], it.after[prop] = readNow(r.h, prop), v
+                end
+                if item.address ~= nil then
+                    for i, texts in pairs(addressesFor(list, item.address)) do
+                        for j, r in ipairs(list) do if texts[j] then want(r, "Break" .. i, texts[j]) end end
+                    end
+                    any = true
+                end
+                local names = item.name ~= nil and namesFor(#list, item.name) or nil
+                for key, f in pairs(FIELDS) do
+                    local v = item[key]
+                    if v ~= nil then
+                        if f.flag then
+                            if type(v) ~= "boolean" then fail("bad_argument", key .. " must be true or false.") end
+                        elseif not f.text then
+                            if type(v) ~= "number" or v ~= v or v < -720 or v > 720 then fail("bad_argument", key .. " must be from -720 to 720 degrees.") end
+                        elseif key == "note" then
+                            v = trim(v)
+                            if v:find('["$' .. CONTROL .. "]") then fail("bad_argument", "Quotes, $ and line breaks are not possible in a note.") end
+                        end
+                        for j, r in ipairs(list) do want(r, f.prop, names and key == "name" and names[j] or v) end
+                    end
+                end
+                if not any then fail("bad_argument", "Nothing to change was given for " .. tostring(item.fixtures) .. ".") end
+                given[#given + 1] = item.fixtures
+                ctx:work(20)
+            end
+            local keys, really = {}, {}
+            for _, it in ipairs(items) do
+                for prop, v in pairs(it.after) do
+                    if same(it.before[prop], v) then it.before[prop], it.after[prop] = nil, nil else keys[(BY_PROP[prop].key:gsub("_", " "))] = true end
+                end
+                if next(it.after) ~= nil then really[#really + 1] = it end
+            end
+            -- One address takes the console 2 ms, and all of them happen in one frame.
+            local many = 0
+            for _, it in ipairs(really) do
+                for prop in pairs(it.after) do if BY_PROP[prop].address then many = many + 1 end end
+            end
+            if many > 200 then fail("bad_argument", "These are " .. many .. " new addresses. Change at most 200 at once, so that the console does not stand still.") end
+            if #really > 1000 then fail("bad_argument", "These are " .. #really .. " fixtures. Change at most 1000 at once.") end
+            return carryOut(ctx, a, rows, really, "Patch of " .. table.concat(given, " + "):sub(1, 120) .. ": " .. table.concat(sortedKeys(keys), ", "))
+        end)
+
+        -- Addresses go back all at once, so it does not matter when they are taken in between, as after a swap.
+        Thing.undo.patch = function(ctx, change, a)
+            local rows = readPatch(ctx)
+            local byAddress, items, newer = {}, {}, {}
+            for _, r in ipairs(rows) do if r.address then byAddress[r.address] = r end end
+            for _, item in ipairs(change.items or {}) do
+                local r = byAddress[item.address]
+                local it = { row = r, before = {}, after = {} }
+                if not r then newer[#newer + 1] = item.address .. " does not exist any more" end
+                for prop, was in pairs(r and item.before or {}) do
+                    local now, f = readNow(r.h, prop), BY_PROP[prop]
+                    if f.address and not r.breaks[f.address] then
+                        newer[#newer + 1] = called(r) .. " has another mode now"
+                    elseif not same(now, was) then
+                        if not same(now, item.after[prop]) then newer[#newer + 1] = f.key .. " of " .. called(r) .. " is \"" .. tostring(now) .. "\" now" end
+                        it.before[prop], it.after[prop] = now, was
+                    end
+                end
+                if next(it.after) ~= nil then items[#items + 1] = it end
+            end
+            local problems = {}
+            if #newer > 0 then
+                problems[1] = { "changed", "Somebody changed the same things since then: " .. table.concat(newer, "; ", 1, math.min(#newer, 20))
+                    .. ". Nothing was undone. To lose the newer values, use override=True." }
+            end
+            local again = tostring(change.summary):match("^Undid: (.*)$")
+            local out = carryOut(ctx, a, rows, items, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""),
+                { undo_of = change.id }, problems)
+            out.undone = not a.dry_run and change.id or nil
+            return out
+        end
+    end
+    patch()
 end
 -- end patch
 
