@@ -13,7 +13,8 @@ Structure, setup and the files that server and plugin exchange are described in 
 - **MA3 answers "OK" even when nothing happened.** After a change read back what the console really has, and `fail()` when
   it is something else. Send commands with `ctx:cmd()`: it checks the mode, the user and Preview before each one.
 - **Long scans call `ctx:work()`**, so that the console keeps running and the operator can stop them.
-- **What is not known about the real console** goes into `Quirks` in `tests/fake_ma3.py`, and the tests run both ways.
+- **`tests/fake_ma3.py` behaves like onPC 2.5.1 was measured to.** Change it only for something that was seen on a real
+  console. Faults that a console can have go into `Quirks`.
 - **A new tool that sends commands gets a line in `tests/test_faults.py`.** There MA3 ignores or refuses each of the
   commands once, and the tool has to notice. For an edit (`EDITS`) the plugin is also killed after each command.
 - The plugin has to load with Lua 5.4 and 5.5: `MA3_LUA=5.4 poetry run pytest`.
@@ -25,7 +26,8 @@ In `plugin/mcp_server.lua`, in the order in which an edit goes through them:
 1. **`Cue.guard`** compares the cue with the fingerprint of what the client has read (`Connection.remember` in
    `ma3_comm.py`). An answer that contains a cue teaches the client its fingerprint. An entry without one makes it forget
    the cue, for example the next one after Cue Only.
-2. **`Backup.copy`** copies the old cue and compares the copy.
+2. **`Backup.copy`** copies the old cue, one part after the other (`copyCue`), and compares the copy. Never copy a cue as a
+   whole, see [Traps](#traps).
 3. **`Preview.run`** builds the look in Preview, and cleans up whatever happens. Before that it writes a note to
    `mcp_state.json`, for `ma3_recover`.
 4. **`Stage.ready`** is the last look before every command that changes a cue: is everything still as this request knows
@@ -37,55 +39,99 @@ In `plugin/mcp_server.lua`, in the order in which an edit goes through them:
 What reaches the running cue is worked out with a **`Book`**: a sequence written down as pages, one for each cue. An edit is
 a list of steps, and `Book.apply` returns the sequence after one of them, together with what MA3 does by itself: Cue Only
 writes into the next cue, and a tracking break gets the old values. `Book.differences` and `Book.later` compare how the cues
-look before and after.
+look before and after. The rules for this are in [What MA3 writes by itself](#what-ma3-writes-by-itself).
 
-Some things cannot be read from the console, like the filter of a tracking break. **`Book.ways`** lists how they may be
-meant. An edit is only harmless when it is in all of these ways. If just one of them changes something, the message says
-"could" instead of "would". A step that the console perhaps does, like losing the Release of a copied cue, is marked
-`perhaps`.
+A start of the sequence shows up a frame or two after the command. So a store in the same frame cannot be stopped, and
+**`Stage.moved`** looks again afterwards and tells it.
 
 An **undo** is planned first (`planUndo`), then judged like an edit with all of its steps, and done one command after the
-other (`doUndo`). No state in between may change the stage either.
+other (`doUndo`). No state in between may change the stage either. Then `takeBack` takes out what MA3 had written into other
+cues because of the change. An undo of that undo puts it in again (`planBack`).
 
 ## Traps
 
-Measured on onPC 2.5.1 by [bdstark/gma3-mcp](https://github.com/bdstark/gma3-mcp) or taken from the manual:
+Measured on onPC 2.5.1.0, some of it by [bdstark/gma3-mcp](https://github.com/bdstark/gma3-mcp):
 
-- After a `Store` the values in the programmer are not active any more. A second `Store` answers OK and writes an empty cue.
+**Things that break the console**
+
+- **`Copy` of a whole cue** in which one part has the absolute and another part the relative value of the same channel.
+  After a few of them every copy is an empty cue, and nothing that sequences play reaches the stage, until onPC is started
+  again. `Copy ... Cue 5 Part 0 At ... Cue 6 Part 0 /CopyCueSource "Content" /CopyCueDestination "Overwrite"` is safe and
+  exact. It brings the properties of the part along, but not those of the cue (Release, Break, Assert, trigger).
+- **`ObjectList` and `GetObject` freeze all Lua** for a cell whose fixture does not exist (`Fixture 99.1`), for
+  `Executor 99.1`, and for ranges of pages or executors. `Fixture.find` goes through the patch instead.
 - `Store`, `Delete`, `Copy`, `Assign`, `Import` and some others can open a window, which blocks the plugin until somebody
-  answers it. They need `/NoConfirmation` at the end. The manual does not list this option for `Move`, `Update` and
-  `Export`. `SaveShow` takes it for a new name of the show, and opens a window to ask about that.
-- A cue holds each attribute of a fixture only once, so a store into one part takes it out of the other parts. The property
-  "Allow Duplicates" of the cue changes that.
-- `/CueOnly "On"` does not protect the next cue from attributes that are new in the sequence. `"OnDefaultNew"` does. Neither
-  protects the cues behind it, which can change when a tracking distance ends there.
-- `Release` of a cue: nothing from earlier cues tracks into it. The setting "Release First Cue" of the sequence does the same
-  for whichever cue is the first, which then reads `<Yes>`.
-- `TrackingDistance` of a part is the number of the last cue that its values track into, or `Δ+2` for "2 more than its own
-  number". Behind that cue the value from before comes back.
-- `Break` of a cue: edits of earlier cues do not get past it, because MA3 writes the old values into this cue. It can have a
-  filter or a world, which the Lua API does not tell. Without a break it reads `#FFFFFFFFFFFFFFFF`.
-- A trigger on the OffCue switches the sequence off after its last cue, also when "Wrap Around" is on.
-- Sequences can share their cues (`Assign Sequence 1 At Sequence 2`), and no property tells that. `Stage` compares them.
-- Right after a `Go`, `HasActivePlayback()` can still say no while `CurrentCue()` is the new cue already.
-- `Oops` answers "Not possible at the moment" while an undo group is open. Close it also after an error (`ctx:closeUndo()`).
+  answers it. They need `/NoConfirmation`. `SaveShow` takes it for a new name of the show, and opens a window about that.
+
+**Programmer**
+
+- **MA3 keeps one value per channel for all users.** Whoever sets it last takes it away from the others for good, live and
+  in Preview alike. A command also takes along what belongs to the same activation group: `Attribute "Pan" At 5` takes Tilt.
+  `GetProgPhaser` returns that one value, no matter whose it is.
+- Whose it is: `GetRTChannel(GetUIChannel(ui).rt_index).info` has `cue_part` (source of the absolute value) and `effect` (of
+  the relative one). Each is a `Programmer`, whose parents lead to the user profile, or the part of a cue.
+- A channel has two halves, absolute and relative. They can come from different users, cues and parts. In a table the
+  relative one has the key channel + 0.5 (`Value.RELATIVE`).
+- After a `Store` the values in the programmer are not active any more. A second `Store` answers OK and writes an empty cue.
+- `Attribute "ColorRGB_R" At ...` takes green and blue off their preset. `SetProgPhaser` only touches one channel, but is
+  not part of an undo group.
+- XYZ displaces Pan and Tilt, and HSB displaces RGB, in the programmer and when a cue is merged. `SetProgPhaser` does not do
+  that, and a store then keeps only one kind.
+- `At` on a phaser changes only its first step.
+- `Fixture 5` adds to the selection as long as no value is active, and replaces it otherwise.
 - `Preview On` switches to another programmer with a selection of its own (`CurrentEnvironment().name`). `Blind On` does not.
-- `GetProgPhaser` can return values of other users. `mask_active_value` tells whether a value would be stored. Bit 64 of
-  `mask_active_phaser` is no sign of that: it may stay after a store.
-- `Fixture 5` adds to the selection as long as no value is active, and replaces it otherwise. A command with both
-  fixtures and cells (`Fixture 1 + 201.1`) is refused.
-- Patch indices, UI channel indices and fixture IDs are three different numbers. Indices start at 0.
-- The `no` of a cue is its number times 1000. Times are texts like `1m04.00`, or `1:04.00`, or with frames instead of
-  hundredths: the user profile decides (`Obj.seconds`). An out time that follows the in time reads `CueTiming`.
-- `ObjectList` with a range of pages or executors hangs onPC. Go through the children instead.
+
+**Cues**
+
+- A cue holds each attribute of a fixture only once, so a store into one part takes it out of the other parts. The property
+  "Allow Duplicates" changes that, and the highest part wins. The trap: if any channel leaves a part completely, single
+  halves of other channels stay in it, until the next store to the same part. `commit` stores twice then.
+- What a part had stays in the data of `GetPresetData` with `has_absolute = 0` or `has_relative = 0`. A release has
+  `abs_release` and a dummy value of 6600.
+- `At Absolute Remove` and `At Relative Remove` with `Store /Merge` take one half out of a part. `Store /Remove` takes both.
+- `Release`: nothing from earlier cues tracks into this cue. "Release First Cue" of the sequence does the same for the first
+  one. Without it, the value that was seen last stays when its tracking distance has ended.
+- `TrackingDistance` of a part: `4` is the number of the last cue that its values track into, `Δ+2` means 2 more than its
+  own number, `+2` means cue 2. With a number in front of its own cue, a part ends with the part of the cue that ends first.
+- `Break`: read it with `Get("Break", Enums.Roles.Display)`, for example `Filter 1 'All'`. Set it with
+  `Assign World 1 At Sequence 1 Cue 5`. What a filter or world covers is in its properties `Attributes` and `SelectionData`.
+- The user's store setting "Cue Only" also counts for `Copy`, unless the command says `/CueOnly "Off"`.
+- A name in brackets, like `[Red]`, is automatic: MA3 changes it when other presets are stored.
+- Sequences can share their cues (`Assign Sequence 1 At Sequence 2`). The cue objects have the same address then.
+- A trigger on the OffCue switches the sequence off after its last cue, also when "Wrap Around" is on.
+- The `no` of a cue is its number times 1000. Times are numbers as raw values and texts like `1m04.00` otherwise. An out time
+  that follows the in time reads `CueTiming`.
+
+**Other**
+
+- A plugin that is started over a terminal connection ends with the connection. `LoadShow` ends every plugin loop.
+- `Oops` answers "Not possible at the moment" while an undo group is open. Close it also after an error (`ctx:closeUndo()`).
+- `Import Plugin Library ...` can answer "Failed" although it worked.
+- Unknown options of a command are ignored, and the answer is OK.
+- `h:Get("NoSuchProperty")` returns no value at all, so `tostring(h:Get(...))` raises an error.
 - An executor has no name. `Label Page 1.201` renames the sequence that is on it.
 - The console removes `\ " $ & * ? , . ; ^ { } | ~` from names, and replaces `$name` in a command by a variable.
-- `handle:Set()` is not part of an undo group, `Cmd(text, undo)` is.
 - The first argument of `Printf` and of `Cmd` is a format, so a `%` in a name raises an error. Use `Printf("%s", text)`,
   and send commands with `ctx:cmd`, which takes care of it.
 - `lower()` and classes like `%s` and `%a` depend on the language settings of a Mac and can split letters like `ö`.
 - Every call of a plugin shares `_G`, and the console runs Cleanup after each of them, also while the loop of another call
-  goes on. `_G` survives `ReloadAllPlugins` and `LoadShow`. `LoadShow` ends the loop, `ReloadAllPlugins` does not.
+  goes on.
+
+## What MA3 writes by itself
+
+When cue k changes, MA3 can write values into later cues, so that they go on looking the same. It only writes releases and
+values that the sequence had before. `Show._editing` in `tests/fake_ma3.py` has these rules as code; they fit 31,800 recorded
+edits except two.
+
+- After copying a part it writes nothing.
+- It only thinks of channels whose row in the edited part is another one now. The same number with a link to another preset
+  is another one. It does not notice what an overwrite takes out.
+- It compares what tracked in before with what the edited part alone makes of it. If the two halves of a channel come from
+  different parts, it only sees one of them.
+- Each cue with a tracking break gets the old values, always into its first part, and a release for what is new. If it, or a
+  cue in between, has one half of a channel, only the other half is written, and only if something tracked in before.
+- A cue in front of the last break that has one half of a channel can get the other one too, even a Release cue.
+- With Cue Only the next cue gets the same treatment, except a Release cue.
 
 ---
 

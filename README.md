@@ -6,9 +6,9 @@ This is a fork of [Pahegi/ma3-mcp](https://github.com/Pahegi/ma3-mcp). The tools
 arguments. What changed is how they work: an agent builds cues without touching the stage, checks what was
 really stored, and stops before it gets in the way of the operator.
 
-> ⚠️ **Not tried on a real console yet.** So far it was only tested with a simulated grandMA3
-> ([how](#development)). Do the [live check](#check-it-on-your-console-first) on a rig that nobody needs before
-> you use it in a show. Use it at your own risk.
+> ⚠️ **Not tried in a session with several stations yet.** It was tested on grandMA3 onPC 2.5.1, with an operator and an
+> agent as two users of one station. Do the [live check](#check-it-on-your-console-first) on a rig that nobody needs
+> before you use it in a show. Use it at your own risk.
 
 ## How the show is protected
 
@@ -19,6 +19,7 @@ really stored, and stops before it gets in the way of the operator.
 | "Cue stored", but the cue is empty | Every cue is read back and compared with what it should hold, links to presets included. |
 | MA3 does not answer | The error says whether the command was never sent or may still run, and `ma3_check_command` finds out what became of it. No command runs twice, and nothing runs that was written before the plugin was started. |
 | The agent overwrites your work | It has to read a cue before it changes it. If you changed the cue since then, the edit stops. |
+| You both set the same channel | MA3 keeps only one value per channel, for all users together, and throws the other one away. The agent's tools stop before that happens, in the live programmer and in Preview. |
 | The cue on stage changes | An edit stops if it reaches the running cue, also by tracking or through a second sequence with the same cues, or if it changes which cue starts by itself next. It only goes on when that was explicitly allowed. |
 | The edit was a mistake | Before values change or a cue is deleted, the old cue is copied to the sequence "MCP Backup". Old names, times and triggers are in the change log. `ma3_undo_change` takes back what the change did and nothing else. It stops if you worked on the same things after that. |
 | Values are left behind | The Preview programmer is cleared after every edit, also after an error. If the console stops in the middle, the next edit waits for `ma3_recover`. |
@@ -61,6 +62,8 @@ SetGlobalVariable "MCP_SHARED_PROFILE" "yes"
    ```text
    Import Plugin Library "MCP Server.xml" At Plugin 1
    ```
+
+   The command line may answer "Failed" although it worked. Look into the plugin pool.
 
 3. Start it at the station of the agent, logged in as the agent's user, and not at your own station. Do this again
    whenever the show was loaded.
@@ -156,6 +159,22 @@ At the station of the agent:
 - If the agent says that it needs `ma3_recover`, an edit was interrupted. Its values are in the Preview programmer of
   the agent's user and do nothing on stage.
 
+## What MA3 2.5.1 does
+
+All of this was measured on onPC 2.5.1. It also matters when no agent is around.
+
+- **Copying a cue can stop all playback.** This happens when one part of a cue has the absolute value of a channel and
+  another part the relative one, for example a position in part 0 and a movement in part 1. After a few copies of such a
+  cue as a whole (`Copy Cue 5 At 6`), nothing that sequences play reaches the stage any more, until onPC is started again.
+  Copying part by part is safe (`Copy Cue 5 Part 0 At Cue 6 Part 0`). This server only does that, and it refuses raw
+  commands that would copy such a cue as a whole.
+- **A channel belongs to whoever set it last.** If you set the dimmer of a fixture that somebody else has in their
+  programmer, theirs is gone, also after you clear yours. This includes attributes that go along, like tilt with pan.
+- **`Oops` takes back the whole cue.** After an edit by the agent, `Oops` at its station puts the cue back as it was
+  before, and what you stored in it since then is lost without a word. `ma3_undo_change` stops in that case.
+- **Tracking breaks make MA3 write into cues.** When a cue changes, the old values go into the next cue with a tracking
+  break, and sometimes into a cue in front of it. After copying a cue MA3 does not do that, so the break does not help then.
+
 ## Tools
 
 Agents get the rules for these tools from the server: read first, prefer presets, build cues in Preview, leave the live
@@ -235,24 +254,20 @@ Environment variables, or a file `.env` in this folder ([example](.env.example))
 
 ## Check it on your console first
 
-The simulation in the tests follows the manual, and
-[measurements on onPC 2.5.1](https://github.com/bdstark/gma3-mcp) with a single user. These things could not be
-confirmed that way. The first one matters most, because everything else builds on it:
+This was measured on one computer with onPC 2.5.1: Preview does not reach the stage or the operator's programmer, and
+cues come back as they were stored. More than 150 random edits, each with undo and redo, did what the tools said, except
+where MA3 itself [damaged values](#what-it-cannot-do). These things were not tried:
 
-- Preview of one user is invisible for everybody else, and does not disturb what they have in Preview.
-- The console shows an agent the programmer values of other users, or it does not. If it does, there may be a way to
-  tell them apart.
-- A cue is read back exactly as it was stored, and a copied cue holds everything the original did.
-- "Cue Only" keeps the next cue as it was, also when the edit adds an attribute that the sequence did not use before.
-- Release, tracking breaks and tracking distances are read as the console means them, and the console writes the old
-  values into a cue with a break.
-- The plugin runs on the station where it was started.
+- a session with two stations, where the operator and the agent sit at different ones,
+- real fixtures and DMX output,
+- a server that reaches the exchange folder over the network,
+- other versions of MA3.
 
-The live check tries all of this. It asks for the name of the show before it starts. Then it puts a few dimmers into
-Preview, and stops if anything on stage follows. From there on it works in a sequence of its own (9990, which must be
-free), compares the DMX output before and after every step, and deletes its cues at the end. Release and tracking
-distances are only tried in the [mode](#at-the-console) "full". With `--operator` it also tells the person at the other
-station what to type.
+The live check asks for the name of the show before it starts. Then it puts a few dimmers into Preview, and stops if
+anything on stage follows. From there on it works in a sequence of its own (9990, which must be free), looks before and
+after every step where the output of each channel comes from, and deletes its cues at the end. Release, tracking
+distances and tracking breaks are only tried in the [mode](#at-the-console) "full". With `--operator` it also tells the
+person at the other station what to type.
 
 ```bash
 poetry run python -m ma3_mcp.test_endpoints                       # explains the options, does nothing
@@ -265,17 +280,20 @@ differently. The file contains names from your show.
 
 ## What it cannot do
 
-- **Say whose values are in the live programmer**, if the console shows values of other users too. They are marked
-  "unknown". That is why cues are not built there.
+- **Always say whose values are in the live programmer.** MA3 only tells that while a value is on stage. In Blind, or
+  under a playback with a higher priority, it is marked "unknown".
 - **Notice every change of a cue.** It compares values, presets, name, times, trigger, command, and how the values
   track, but not notes, for example.
 - **Foresee everything that reaches the stage.** It follows tracking, but not Move in Black: an edit to a later cue can
   still move dark fixtures now. Where it cannot know what the console will do, it stops and says that the edit "could"
-  change something. The filter of a tracking break is such a case. There is one blind spot: somebody starts a sequence
-  again, in the cue where it was last, in the very frame in which a cue of it is stored.
-- **Take back what MA3 adds to a cue with a tracking break.** When something in front of such a cue changes, MA3 writes
-  the old values into it, so that it looks as before. The result names the cue (`kept_by_break`), and an undo leaves these
-  values there.
+  change something. A tracking break with a filter that has rules is such a case.
+  In rare combinations, for example a tracking distance that has ended and a new first cue with Cue Only, the forecast
+  misses a later cue. The answer after the edit names it.
+- **Stop a sequence that you start in the very moment of a store.** MA3 only shows the start a moment later. The cue comes
+  up as the edit left it, so nothing jumps, and the answer tells the agent about it.
+- **Always take back what MA3 wrote into other cues.** With Cue Only or a tracking break MA3 writes old values into a later
+  cue. An undo takes them out again. If MA3 damages other values of that cue on the way, which can happen in cues with
+  several parts, the cue is put back as it was, and the answer says that these values are still there.
 - **Store phasers from plain values.** Use a preset for that.
 - **Undo everything.** Changes to cues can be undone. Raw commands, executors and names of sequences cannot.
 - **Check raw commands.** They are not verified, backed up or logged.
@@ -319,7 +337,7 @@ MA3_LUA=5.4 poetry run pytest       # with the Lua of earlier console versions
 ```
 
 The tests run the real plugin in Lua against `fake_ma3.py`, which has several users, programmers, Preview, tracking,
-playback and stage output. Where it is not known how a real console behaves, they run with every variant.
+playback and stage output. It behaves like onPC 2.5.1 in more than 30,000 recorded edits.
 
 `./deploy.sh` copies the plugin, reloads all plugins over OSC and starts it again. That interrupts every plugin in the
 show, so ask first. It only works for a plugin that is set to *Installed*
