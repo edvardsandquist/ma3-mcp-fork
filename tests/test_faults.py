@@ -200,7 +200,10 @@ def test_a_command_does_nothing(attempt, name, fault):
 @pytest.mark.parametrize("name", [*EDITS, "store", "store a part", "assign", "label", *collect("FAULTS")])
 def test_an_edit_is_one_step_for_oops(attempt, name):
     """Everything that changes the show has to be in the same undo group of MA3."""
-    groups = {group for group, command in attempt(name).sent if re.match("(Store|Set|Copy|Move|Clone|Delete|Label|Assign|Cook) ", command)}
+    sent = attempt(name).sent
+    groups = {group for group, command in sent if re.match("(Store|Set|Copy|Move|Clone|Delete|Label|Assign|Cook) ", command)}
+    if not groups and [command for _, command in sent] == ["Oops /NoConfirmation"]:
+        return  # an undo that is itself the Oops of MA3
     assert len(groups) == 1 and "" not in groups
 
 
