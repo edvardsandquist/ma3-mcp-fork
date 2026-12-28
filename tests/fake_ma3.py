@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import threading
 import time
+import zlib
+from base64 import b64encode
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -675,6 +678,8 @@ class Profile(Handle):
         self.StorePreferences._props = {"storelook": "No", "trackingshield": "Off", "storesource": "Programmer",
                                         "channelfilter": "Active", "cueonly": "Off", "copycueonly": "Off"}
         self.selected_sequence: Sequence | None = None
+        self.Views, self.Cameras = Handle(show, name="Views", parent=self), Handle(show, name="Cameras", parent=self)
+        self.Cameras._kids = [PoolObject(show, i, name, self.Cameras, "Camera") for i, name in enumerate(("Auto", "Front", "FOH"), 1)]
 
 
 class User(Handle):
@@ -704,6 +709,88 @@ class User(Handle):
     @property
     def previewed(self) -> dict[tuple, float]:
         return self._show.named(self.profile.preview.programmer)
+
+
+# ---- the screen --------------------------------------------------------------
+
+
+class Screen(Handle):
+    """
+    One screen of the station that runs the plugin, and what the plugin looks for on it. The view
+    on it is a dict of what matters: the name, and whether it shows the 3D window.
+    """
+
+    SIZE = {"Win3D": (1896, 936), "ScreenScroll": (1900, 760)}  # the 3D view of the plugin is higher than the screen at first
+
+    def __init__(self, show, no):
+        super().__init__(show, no, f"Display {no}", kind="Display")
+        self.view = {"name": "Programming", "3d": False, "rows": 13}
+        self.camera = None  # that the 3D window looks through
+
+    def FindRecursive(self, name):
+        if name not in self.SIZE or (name == "Win3D" and not self.view["3d"]):
+            return None
+        width, height = self.SIZE[name]
+        h = Handle(self._show, name=name, parent=self, kind=name)
+        height = height * self.view["rows"] // 13 if name == "Win3D" else height
+        h._props = {"absrect": self._show.table({"x": 0, "y": 0, "w": width, "h": height}), "windowsettings": WindowSettings(self)}
+        return h
+
+
+class WindowSettings(Handle):
+    def __init__(self, screen):
+        super().__init__(screen._show, name="View3DSettings")
+        self.screen = screen
+
+    def Set(self, name, value, *_):
+        assert name == "Camera"
+        self.screen.camera = value
+
+
+class PoolObject(Handle):
+    """A view, a camera or an image."""
+
+    def Set(self, name, value, *_):
+        if name == "Name":
+            self.name = value
+        else:
+            super().Set(name, value)
+
+    def Import(self, folder, file):
+        text = Path(folder, file).read_text(encoding="utf-8")
+        self.view = {"name": re.search(r'<View Name="(.*?)"', text)[1], "3d": 'Name="Window3D"' in text, "rows": int(re.search(r' H="(\d+)"', text)[1])}
+        widget = PoolObject(self._show, 1, "Window3D", self, "ViewWidget")
+        widget.Set = lambda name, value, *_: self.view.update(rows=value) if name == "H" else None
+        self._kids = [widget]
+        return True
+
+    def Export(self, folder, file):
+        """The console writes a PNG as several blocks of base64, each of them complete."""
+        data = self._props["filecontent"]
+        blocks = "".join(f'<Block Base64="{b64encode(data[i:i + 1000]).decode()}"/>\n' for i in range(0, len(data), 1000))
+        Path(folder, file).write_text(f"<GMA3>\n<UserImage>\n{blocks}</UserImage>\n</GMA3>\n")
+        return True
+
+
+def png(color, width=64, height=32) -> bytes:
+    """A picture in one color."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = (b"\0" + bytes(color) * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+@dataclass
+class Shot:
+    """What a picture showed: the stage as it is, or a cue in Preview."""
+
+    at: float  # seconds
+    cue: tuple[int, int] | None
+    camera: str
+    position: dict
+    width: int
+    flash: str
 
 
 # ---- the show ----------------------------------------------------------------
@@ -749,6 +836,12 @@ class Show:
         self.open_undo: list[Handle] = []
         self.messages: list[str] = []
         self.next_frame: list[Callable] = []  # what the console only does then
+        self.screens = {1: Screen(self, 1)}  # of the station that runs the plugin
+        self.images = Handle(self, 3, "Images")
+        self.flash = Handle(self, name="Screenshot")  # the color that lies over the screen right after a picture
+        self.flash._props = {"rgba": "00FFFF40"}
+        self.previewed_cue: tuple[int, int] | None = None  # sequence and cue that the station has started in Preview
+        self.shots: list[Shot] = []
         self.dead = False  # nothing that sequences play reaches the stage any more, see _copy
         self.starts = 0
         self._stage: dict[int, float] = {}
@@ -960,7 +1053,7 @@ class Show:
         """Splits off the options: Store X /Merge /CueOnly "On" -> (Store X, {merge: "", cueonly: On})"""
         options = {k.lower(): v for k, v in re.findall(r'\s/(\w+)(?:\s+"([^"]*)")?', text)}
         known = {"programmer", "active", "merge", "overwrite", "remove", "noconfirmation", "nc", "cueonly",
-                 "copycuesource", "copycuedestination", "trackingshield"}
+                 "copycuesource", "copycuedestination", "trackingshield", "nooops", "screen", "xresolution"}
         if set(options) - known:
             raise CommandError("Syntax Error")
         rest = re.sub(r'\s/(\w+)(?:\s+"([^"]*)")?', "", text).strip()
@@ -996,6 +1089,8 @@ class Show:
         body, options = self._options(text)
         word, _, rest = body.partition(" ")
         word = word.lower()
+        if word == "preview" or word == "view" or (word in ("store", "delete") and re.match(self.POOLED, rest, re.I)):
+            return self._view(user, word, rest, options, text)
         if word == "oops":
             return self._oops(user, text, options)
         if word in ("fixture", "group"):
@@ -1031,9 +1126,58 @@ class Show:
             return self._play(word, rest, f"{user.name}: {text}")
         raise CommandError("Syntax Error")
 
+    POOLED = r"(view|camera|image 3\.)\s*(\d+)$"
+
+    def _view(self, user, word, rest, options, text):
+        """Views, cameras, pictures of the screen, and cues in Preview."""
+        screen = self.screens.get(int(options.get("screen", 0)))
+        if word == "preview":
+            m = re.fullmatch(r"(off )?sequence (\d+)(?: cue ([\d.]+))?", rest, re.I)
+            seq = m and self.sequence(int(m[2]))
+            if not seq or (not m[1] and not seq.cue(m[3] or "")):
+                raise CommandError("Object not found")
+            assert user.profile.in_preview, "the plugin only does this in Preview"
+            self.previewed_cue = None if m[1] else (seq.no, seq.cue(m[3]).no)
+            seq._props.pop("previewcopy", None)
+            if not m[1]:
+                seq._props["previewcopy"] = Handle(self, seq.no, seq.name)
+            return
+        if word == "view":
+            h = self._find("view " + rest)
+            if not h or not screen:
+                raise CommandError("Object not found")
+            screen.view = dict(h.view)
+            return
+        self._asks(text, options)
+        m = re.match(self.POOLED, rest, re.I)
+        pool = self._pooled(user, m[1])
+        h = next((q for q in pool._kids if q.no == int(m[2])), None)
+        if word == "delete":
+            if h:
+                pool._kids.remove(h)
+                h._valid = False
+            return
+        if not h:
+            h = PoolObject(self, int(m[2]), "", pool, pool.name[:-1])
+            pool._kids.append(h)
+        if pool is user.profile.Views and screen:
+            h.view = dict(screen.view)
+        elif pool is self.images:
+            # The trap: MA3 also answers OK when that screen is not open, and the picture is empty.
+            h._props["filecontent"] = b""
+            if screen and screen.view["3d"]:
+                camera = screen.camera
+                self.shots.append(Shot(self.now, self.previewed_cue, camera.name, dict(camera._props), int(options["xresolution"]), self.flash._props["rgba"]))
+                color = (200, 0, 0) if not self.previewed_cue else (0, 0, self.previewed_cue[1] // 100)
+                h._props["filecontent"] = png(color)
+
+    def _pooled(self, user, kind):
+        return {"view": user.profile.Views, "camera": user.profile.Cameras}.get(kind.lower(), self.images)
+
     def _preview(self, user: User, on: bool):
         if self.quirks.preview_stuck == ("on" if on else "off"):
             return
+        assert on or not self.previewed_cue, "the cue would still be there when somebody goes to Preview again"
         entering = on and not user.profile.in_preview
         user.profile.in_preview = on
         if entering and self.quirks.transfer_programmer:
@@ -1495,6 +1639,8 @@ class Show:
 
     def _find(self, text):
         """Handle for an address like 'Sequence 5', 'Page 1.201' or 'Macro 3.1'."""
+        if m := re.match(self.POOLED, text, re.I):
+            return next((q for q in self._pooled(self.station, m[1])._kids if q.no == int(m[2])), None)
         if m := re.fullmatch(self.CUE, text, re.I):
             seq = self.sequence(int(m[1]))
             cue = seq and seq.cue(m[2])
@@ -1831,6 +1977,11 @@ class Console(Show):
                 h._props["activationgroup"] = groups[ACTIVATION[h.name]]
         root = Handle(self, name="Root")
         root.MANetSocket = self.socket
+        colors = Handle(self, name="Display")
+        colors._kids = [self.flash]
+        root.ColorTheme = Handle(self, name="ColorTheme")
+        root.ColorTheme.ColorGroups = Handle(self, name="ColorGroups")
+        root.ColorTheme.ColorGroups._kids = [colors]
         show_data = Handle(self, name="ShowData")
         show_data.Users = Handle(self, name="Users")
         show_data.Users._kids = self.users
@@ -1857,6 +2008,7 @@ class Console(Show):
             "ObjectList": self._object_list, "GetObject": self._object,
             "SelectionFirst": lambda: next(iter(self.station.env.selection), None), "SelectionNext": self._selection_next,
             "IsObjectValid": lambda h: h._valid, "NeedShowSave": lambda: True, "Time": self._clock,
+            "GetDisplayByIndex": lambda i: self.screens.get(i),
             "HostType": lambda: "onPC", "Version": lambda: "2.5.1.0",
         }
         for name, f in functions.items():

@@ -102,6 +102,22 @@ Measured on onPC 2.5.1.0, some of it by [bdstark/gma3-mcp](https://github.com/bd
 - The `no` of a cue is its number times 1000. Times are numbers as raw values and texts like `1m04.00` otherwise. An out time
   that follows the in time reads `CueTiming`.
 
+**Pictures of the 3D view** (`Viewer` in the plugin)
+
+- `Store Image 3.5 /Screen "1" /Overwrite /NoConfirmation /XResolution "1280"` takes a picture of a whole screen. When the
+  screen is not open the answer is OK as well, and `FileContent` of the image is empty.
+- `image:Export(folder, file)` writes XML with the PNG in several blocks. Each block is base64 of its own, so decode them one
+  by one.
+- MA3 flashes the screen after each picture, which tints the next one. The color of the flash is in
+  `Root().ColorTheme.ColorGroups`, "Display", "Screenshot".
+- `View 5 /Screen "1"` only reaches the screens of the user who sends it, never those of another station.
+- A view that is imported from XML can hold a 3D window, but its camera is reset. Set one from the pool with
+  `window:Get("WindowSettings"):Set("Camera", camera)`. The field of view is the vertical one. Pan 0 looks to the
+  back (+y), pan 90 to +x, and a positive tilt looks down.
+- `Preview Sequence 1 Cue 2` plays a cue only in Preview, and a 3D window with "Follow Preview" shows it a few frames
+  later. The sequence has a property `PreviewCopy` as long as it is there. It does not tell which cue. `Preview Off
+  Sequence 1` ends it.
+
 **Other**
 
 - A plugin that is started over a terminal connection ends with the connection. `LoadShow` ends every plugin loop.

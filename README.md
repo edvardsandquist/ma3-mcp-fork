@@ -151,7 +151,8 @@ At the station of the agent:
 | `Plugin "MCP Server" "stop"` | stops the plugin |
 | `Plugin "MCP Server" "dir=<folder>"` | starts it with another exchange folder |
 
-- For every edit that station switches to Preview for a moment. Do not work there by hand meanwhile. If `Oops` answers
+- For every edit that station switches to Preview for a moment, and for every picture it shows the 3D view.
+  Do not work there by hand meanwhile. If `Oops` answers
   "Not possible at the moment", an edit is running: try again when it is done.
 - All changes are printed in the command line history and written to `mcp_changes.log` in the exchange folder.
 - The copies in "MCP Backup" (sequence 9900 or the next free number) add up. You can delete the sequence at any time;
@@ -197,6 +198,15 @@ With `dry_run=True` a change is only checked: the result shows what would happen
 different because of tracking. With `cue_only=True` the first three keep the next cue as it is, and with it the ones
 behind it. If one of those looks different all the same, for example because of a tracking distance, the result says so.
 
+**See the light**
+
+| Tool | |
+|---|---|
+| `ma3_look` | A picture of the 3D view: a cue, or the stage as it is now. |
+| `ma3_record` | A film of the 3D view as MP4, with an overview picture: cues one after the other, or the stage as it is now. |
+
+More about these [below](#pictures-and-films-of-the-3d-view).
+
 **State**
 
 | Tool | |
@@ -238,6 +248,36 @@ behind it. If one of those looks different all the same, for example because of 
 | `ma3_playback`, `ma3_goto_cue`, `ma3_executor_go`, `ma3_executor_fader` | Need the mode "full". |
 | `ma3_command` | Raw commands. Selecting, `At` and `ClearAll` always work, everything else needs the mode "full". |
 
+## Pictures and films of the 3D view
+
+The agent can look at what it has built. There is nothing to set up: the plugin does it at the station of the agent.
+
+1. It remembers what is on the screen of that station, and opens a 3D view there.
+2. It puts the cue into Preview, so the stage does not change, and waits until the fade is complete.
+3. MA3 itself takes the picture, and the plugin puts the old view back. A picture takes one to five seconds, mostly for
+   the fade of the cue. Your own station does not show any of this.
+
+- The fixtures need their positions in the patch. Without them the 3D view cannot show what the light looks like.
+- Cameras: `front`, `front left`, `left`, `back`, `top` and so on fit the rig into the picture by themselves. Or name a
+  camera from the pool of the agent's user, for example from the seat of the operator.
+- A cue is shown with everything that tracks in, but alone: not together with other sequences that are running. Without a
+  cue number the picture shows the stage as it is, with everything.
+- Screen 1 of that station has to be open. With `screen=2` it uses another one.
+- The mode has to be "program" or "full".
+
+**Films** are saved to `~/Movies/MA3 MCP` (`~/Videos/MA3 MCP` on Windows and Linux), or to `MA3_VIDEO_DIR`. They stay there until you
+delete them. MA3 delivers 10 to 15 pictures per second, which is enough for fades, movement and most effects, but not
+for fast strobes. All cues together can take 60 seconds.
+
+Not every AI model can watch a video. The one that builds the cues gets the overview, nine pictures from the film, and can
+hand the MP4 to another model that watches it. This was tried with GPT-6.3 Astra in Codex, which recognized three
+cues in a clip and when they changed. You can ask for it like this:
+
+> Record cues 2 and 4, then let Astra watch the video and tell you what the light does.
+
+The picture comes from the renderer of MA3. It is good for checking positions, colors, timing and what is dark, but it is
+not a photo of your stage.
+
 ## Settings
 
 Environment variables, or a file `.env` in this folder ([example](.env.example)):
@@ -247,6 +287,7 @@ Environment variables, or a file `.env` in this folder ([example](.env.example))
 | `MA3_IPC_DIR` | `/Users/Shared/MA3`, `C:/ProgramData/MA3` | Exchange folder, as seen from the MCP server |
 | `MA3_USER` | | The MA3 user that agents work as. With any other user nothing is run. |
 | `MA3_TIMEOUT` | `5` | Seconds without a sign of life from the console before a tool gives up |
+| `MA3_VIDEO_DIR` | `~/Movies/MA3 MCP`, `~/Videos/MA3 MCP` | Where `ma3_record` saves its films |
 | `MA3_CLIENT_NAME` | name of the MCP client | Name in the change log |
 | `MA3_PLUGIN_DIR`, `MA3_LIBRARY_DIR` | in `~/MALightingTechnology`, newest version | For `deploy.sh`: where the plugin is copied to |
 | `MA3_PLUGIN_NAME` | `MCP Server` | For `deploy.sh`: its name in the plugin pool |
@@ -258,7 +299,9 @@ This was measured on one computer with onPC 2.5.1: Preview does not reach the st
 cues come back as they were stored. More than 150 random edits, each with undo and redo, did what the tools said, except
 where MA3 itself [damaged values](#what-it-cannot-do). These things were not tried:
 
-- a session with two stations, where the operator and the agent sit at different ones,
+- a session with two stations, where the operator and the agent sit at different ones. Every picture is stored in the show
+  for a moment, so a film may cause traffic in the session,
+- pictures of a large rig, and from a console instead of onPC,
 - real fixtures and DMX output,
 - a server that reaches the exchange folder over the network,
 - other versions of MA3.
@@ -298,6 +341,12 @@ differently. The file contains names from your show.
 - **Undo everything.** Changes to cues can be undone. Raw commands, executors and names of sequences cannot.
 - **Check raw commands.** They are not verified, backed up or logged.
 
+## Updating
+
+Install the plugin and the server together: copy the plugin again (`./deploy.sh --copy`), import it, and start it. Since
+0.3.0 the server needs one more package, so run `poetry lock` and `poetry install --without dev` in this folder. It brings
+its own ffmpeg, nothing else has to be installed.
+
 ## Coming from the original version
 
 - Install the plugin and the server together. Each of them refuses to work with an old counterpart.
@@ -318,6 +367,7 @@ differently. The file contains names from your show.
 ma3_mcp/
 ├── server.py           the tools
 ├── ma3_comm.py         requests, answers, and the lock between several clients
+├── pictures.py         makes PNG and MP4 files of what MA3 exports
 ├── render.py           puts values into a readable form
 ├── config.py           settings
 ├── errors.py           MA3Error
@@ -350,6 +400,7 @@ show, so ask first. It only works for a plugin that is set to *Installed*
 | `mcp_command.txt` | One request, with its length and a checksum. The plugin takes it and empties the file. If nobody takes it in time, the server removes it, so that it does not run later. |
 | `mcp_response.txt` | The answer. During a long edit it shows every second that the plugin is still working. |
 | `mcp_client.lock` | The MCP client whose turn it is. |
+| `mcp_frame_*.xml`, `mcp_view.xml` | Pictures and the 3D view, only for a moment. |
 | `mcp_plugin.txt` | The station that runs the plugin. |
 | `mcp_state.json` | Not empty while an edit is in Preview, for `ma3_recover`. |
 | `mcp_changes.log` | One line of JSON before and after every change. |

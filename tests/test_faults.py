@@ -103,6 +103,7 @@ TOOLS = EDITS | {
     "go": (playing, lambda _: call(server.ma3_playback, "go", 1)),
     "off": (playing, lambda _: call(server.ma3_playback, "off", 1)),
     "goto": (playing, lambda _: call(server.ma3_goto_cue, 3)),
+    "picture of a cue": (None, lambda _: json.loads(server.ma3_look(cue=2)[0])),
     "executor": (assigned, lambda _: call(server.ma3_executor_go, 1, 201)),
 }
 
@@ -159,7 +160,9 @@ class Attempt:
             cues = {s.no: (s.name, state(self.console, s.no), s.running, s.current and s.current.no)
                     for s in pool.Sequences._kids if s.no != 9900}
             executors = {(p.no, e.no): e.target.no for p in pool.Pages._kids for e in p._kids}
-            return (cues, executors, agent.live), agent.previewed, agent.env.name, list(agent.env.selection)
+            pools = [(h.no, h.name) for pool in (agent.profile.Views, agent.profile.Cameras, self.console.images) for h in pool._kids]
+            screen = self.console.screens[1].view["name"], self.console.flash._props["rgba"], pools
+            return (cues, executors, agent.live, screen), agent.previewed, agent.env.name, list(agent.env.selection)
 
     @staticmethod
     def changes():

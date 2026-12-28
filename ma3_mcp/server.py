@@ -6,12 +6,12 @@ from inspect import cleandoc, signature
 from typing import Any, Callable, Literal, Optional
 
 import anyio
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import Tool, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ma3_mcp import __version__
+from ma3_mcp import __version__, pictures
 from ma3_mcp.config import get_command_file, get_user
 from ma3_mcp.errors import MA3Error
 from ma3_mcp.ma3_comm import Answer, connection
@@ -67,18 +67,17 @@ mcp = StrictMCP(
        Then always end with ma3_clear_programmer, also after an error.
     3. Read a cue before you change it (ma3_get_cue_values). If a tool says that it changed
        since then, the operator is probably working on it: read it again and check that your
-       edit still makes sense. Pass override=True or allow_live=True only when the operator
+       edit makes sense. Pass override=True or allow_live=True only when the operator
        agrees.
     4. Playback, faders and most raw commands are locked until the operator unlocks them at the
-       console. When something is locked, say what you need. Do not look for another way.
+       console. When something is locked, say what you need. Look for no other way.
     5. Errors say whether something was changed ("ran"). After "ran: unknown" it may still run:
-       call ma3_check_command with the request_id first. Never blindly repeat a store or a
-       playback command.
+       call ma3_check_command with the request_id first. Never blindly repeat a command.
 
     USUAL STEPS
     ma3_status -> ma3_get_sequence_overview -> ma3_get_cue_values -> a tool from rule 1 (large
-    edits: dry_run=True first) -> tell the operator what changed. ma3_undo_change takes a
-    change back.
+    edits: dry_run=True first) -> ma3_look (movement: ma3_record) -> tell the operator what
+    changed. ma3_undo_change takes a change back.
 
     NOTATION
     - Fixtures: "1", "1 Thru 10 + 15", "Group 5 + Group 7". Use +, not a comma.
@@ -104,20 +103,22 @@ def _client_name() -> Optional[str]:
         return None
 
 
-def tool(*, changes: bool = False, destructive: bool = False) -> Callable:
+def tool(*, changes: bool = False, destructive: bool = False, pictures: bool = False) -> Callable:
     """
     Register a tool. It runs in a thread, so that waiting for the console does not block the
     server. The plain function stays usable from Python.
+
+    pictures: it returns a list of a text and pictures, not only a text
     """
 
-    def register(function: Callable[..., str]) -> Callable[..., str]:
+    def register(function: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(function)
-        async def run(*args: Any, **kwargs: Any) -> str:
+        async def run(*args: Any, **kwargs: Any) -> Any:
             connection.name = connection.name or _client_name()
             return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs))
 
         hints = ToolAnnotations(readOnlyHint=not changes, destructiveHint=destructive, openWorldHint=False)
-        mcp.add_tool(run, annotations=hints)
+        mcp.add_tool(run, annotations=hints, structured_output=False if pictures else None)
         mcp.arguments[function.__name__] = list(signature(function).parameters)
         return function
 
@@ -1142,6 +1143,85 @@ def ma3_get_sequence_overview(
     answer = _call("seq.overview", sequence=sequence, **{"from": first, "to": last})
     connection.forget_missing(answer.result["sequence"], {c["k"] for c in answer.result["cues"]}, first or 0, last or math.inf)
     return _show(answer)
+
+
+# =============================================================================
+# Seeing the light
+# =============================================================================
+
+
+def _view(changes: bool = True, **args: Any) -> Answer:
+    """Let the plugin take pictures. They are deleted when it fails."""
+    pictures.remove(None)
+    try:
+        return _call("view", changes=changes, **args)
+    except MA3Error as error:
+        pictures.remove(error.request_id)
+        raise
+
+
+@tool(changes=True, pictures=True)
+def ma3_look(cue: Optional[float] = None, sequence: int = 0, camera: str = "front", screen: int = 1, width: int = 1280) -> list:
+    """
+    See the light: a picture of the 3D view of the console.
+
+    With a cue number, the cue is shown in Preview when its fade is complete. The stage does not
+    change. The picture shows this cue with everything that tracks in, but no other sequence that
+    may run next to it. Without a cue, you see the stage as it is now.
+
+    For a moment the 3D view is on a screen of your own station, then the old view comes back.
+    Use it after an edit to check what you built, and before and after to compare. Exact values
+    are in ma3_get_cue_values: colors and levels in a picture are only an impression.
+
+    Args:
+        cue: Cue number. Without it: what is on stage now
+        sequence: 0 = selected sequence
+        camera: front, front left, left, back left, back, back right, right, front right or top. All of
+            these fit the fixtures into the picture. Or the name or number of a camera from your camera pool
+        screen: Screen of your station that shows the 3D view for a moment
+        width: Width of the picture in pixels, 320 to 1920
+    """
+    answer = _view(sequence=sequence, cues=[_thousandths(cue)] if cue is not None else [], camera=camera, screen=screen, width=width)
+    try:
+        png = pictures.still(answer.request_id)
+    finally:
+        pictures.remove(answer.request_id)
+    return [_show(answer), Image(data=png, format="png")]
+
+
+@tool(changes=True, pictures=True)
+def ma3_record(
+    cues: list[float] = [], seconds: float = 5, sequence: int = 0, camera: str = "front", screen: int = 1, width: int = 960
+) -> list:
+    """
+    Film the 3D view of the console, to judge fades, movement and effects.
+
+    The cues are played one after the other in Preview, each for the given time. The stage does
+    not change. The first one fades in from dark. Without cues, the stage is filmed as it is now.
+
+    Returns the path of an MP4 file and an overview with pictures from the film. If you can watch
+    videos, open the file. If you cannot, use the overview, or give the path to an agent that can.
+    The film has 10 to 15 pictures per second and no sound: do not judge fast strobes by it.
+
+    Args:
+        cues: Cue numbers in the order to play them, for example [1, 2, 3]. Empty: the stage as it is now
+        seconds: Time for each cue. All together can take 60 seconds. Longer than the fade of the cue, to see the result
+        sequence: 0 = selected sequence
+        camera: Like in ma3_look
+        screen: Screen of your station that shows the 3D view meanwhile
+        width: Width of the video in pixels, 320 to 1920. Less gives more pictures per second
+    """
+    answer = _view(sequence=sequence, cues=[_thousandths(cue) for cue in cues], seconds=seconds, camera=camera, screen=screen, width=width)
+    result = answer.result
+    times, total = result.pop("times"), seconds * max(1, len(cues))
+    name = f"Sequence {result['sequence']} Cue {' '.join(c['cue'] for c in result['cues'][:5])}" if cues else "Stage"
+    try:
+        video, sheet, shown = pictures.film(answer.request_id, times, total, name)
+    finally:
+        pictures.remove(answer.request_id)
+    text = _show(answer, video=str(video), seconds=total, pictures_per_second=round(len(times) / total, 1),
+                 overview=f"3 pictures per line, taken at these seconds: {', '.join(map(str, shown))}")
+    return [text, Image(data=sheet, format="png")]
 
 
 # =============================================================================

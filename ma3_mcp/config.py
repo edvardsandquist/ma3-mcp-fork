@@ -80,6 +80,14 @@ def get_client_name() -> Optional[str]:
     return os.environ.get("MA3_CLIENT_NAME", "").strip() or None
 
 
+def get_video_dir() -> Path:
+    """Where ma3_record puts its videos, on the computer of the MCP server."""
+    folder = os.environ.get("MA3_VIDEO_DIR", "").strip()
+    if folder:
+        return Path(folder).expanduser()
+    return Path.home() / ("Movies" if platform.system() == "Darwin" else "Videos") / "MA3 MCP"
+
+
 def get_ma3_plugin_dir() -> Optional[Path]:
     """
     Get the MA3 plugin directory.

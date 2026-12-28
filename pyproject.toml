@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "ma3-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python client for controlling grandMA3 via MCP shared file system"
 authors = ["Paul Hermann"]
 readme = "README.md"
@@ -13,6 +13,7 @@ classifiers = [
 python = "^3.11"
 python-dotenv = "^1.0.0"
 mcp = "^1.26.0"
+imageio-ffmpeg = "^0.6.0"  # makes the videos, comes with its own ffmpeg
 
 [tool.poetry.group.dev.dependencies]
 black = "^26.1.0"

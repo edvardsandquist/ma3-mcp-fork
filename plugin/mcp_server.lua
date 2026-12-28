@@ -41,7 +41,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 ================================================================================
 --]]
 
-local VERSION = "3.0.0"
+local VERSION = "3.1.0"
 local PROTOCOL = 2
 
 local POLL_SECONDS = 0.1        -- how often the command file is read
@@ -3469,6 +3469,312 @@ do
         return { recovered = true, cleared = n, interrupted = journal.what, started = journal.started,
             message = "The Preview programmer of user " .. tostring(G.user) .. " is empty now."
                 .. (journal.what and " Read the cue again before you repeat the edit: " .. journal.what .. "." or "") }
+    end
+end
+
+
+-- =============================================================================
+-- THE 3D VIEW: PICTURES FOR AGENTS
+-- =============================================================================
+
+-- The console draws its 3D view only in a window on one of its screens, and "Store Image /Screen"
+-- takes a picture of that screen. So this shows a view with nothing but the 3D window at the station of
+-- the agent, takes the pictures, and puts back what was on the screen. The 3D window follows Preview,
+-- so a cue can be looked at without playing it.
+--
+-- The view, the camera and the picture need places in the pools for that time. They are deleted
+-- afterwards. What is left after a crash is found by its name and used again.
+local Viewer = {}
+do
+    local VIEW, BEFORE, CAMERA = "MCP 3D", "MCP before 3D", "MCP camera"
+    local ROWS, COLUMNS = 13, 36      -- size of the window at first, in fields of the screen
+    local HALF_FOV = math.rad(22.5)   -- the camera sees 45 degrees from top to bottom
+    local MARGIN = 1.15               -- room around the fixtures in the picture
+    local MAX_FPS = 15
+    Viewer.LONGEST_FADE = 20
+
+    -- Where the camera looks to, seen from above: 0 is from the audience to the back, 90 from stage right.
+    local ANGLES = {
+        front = 0, frontleft = 45, left = 90, backleft = 135, back = 180, backright = -135, right = -90, frontright = -45, top = 0,
+    }
+
+    local XML = [[<?xml version="1.0" encoding="UTF-8"?>
+<GMA3 DataVersion="2.5.1.0">
+    <View Name="%s" ScreenContentMask="1" RequestedW="Default" RequestedH="Default">
+        <ViewWidget Name="Window3D" Display="1" X="0" Y="0" W="%d" H="%d" MinW="4" MinH="4">
+            <View3DSettings ShowTitleBar="No" ShowToolBar="No" FollowPreview="Yes" ShowSelection="No" PointOfOrigin="No" MarkUnpatched="No" ShowFPS="No" ShowLabel="No" ShowLabOnEnd="No" Setup="No">
+                <Stage>All</Stage>
+            </View3DSettings>
+        </ViewWidget>
+    </View>
+</GMA3>
+]]
+
+    -- A free number at the end of a pool with 1,000 places. What an earlier run left behind there goes.
+    --   prefix: "View ", "Camera " or "Image 3."
+    local function place(ctx, prefix, name)
+        for no = 999, 900, -1 do
+            local h = Obj.at(prefix .. no)
+            if h and name and Obj.name(h) == name then
+                ctx:cmd("Delete " .. prefix .. no .. " /NoConfirmation /NoOops")
+                h = Obj.at(prefix .. no)
+            end
+            if not h then return prefix .. no end
+        end
+        fail("no_place", "The numbers 900 to 999 of the pool \"" .. trim((prefix:gsub("[%d%.]", ""))) .. "\" are all in use, and I need a free one for a moment. Nothing was changed.")
+    end
+
+    -- The color of the flash on the screen after each picture. It would tint the next one.
+    local function flashColor()
+        local ok, found = pcall(function()
+            for _, group in ipairs(Obj.children(Root().ColorTheme.ColorGroups)) do
+                if Obj.name(group) == "Display" then
+                    for _, color in ipairs(Obj.children(group)) do
+                        if Obj.name(color) == "Screenshot" then return color end
+                    end
+                end
+            end
+        end)
+        return ok and found or nil
+    end
+
+    local function displayOf(screen)
+        local ok, d = pcall(function() return GetDisplayByIndex(screen) end)
+        return ok and Obj.is(d) and d or nil
+    end
+
+    local function inside(display, name)
+        local ok, h = pcall(function() return display:FindRecursive(name) end)
+        return ok and Obj.is(h) and h or nil
+    end
+
+    -- Width and height of something on the screen, in pixels.
+    local function size(h)
+        local r = h and Obj.get(h, "AbsRect")
+        local w, high = type(r) == "table" and tonumber(r.w), type(r) == "table" and tonumber(r.h)
+        if w and high and w > 0 and high > 0 then return w, high end
+        return nil
+    end
+
+    -- The box around all fixtures, from the floor up, in meters. Second result: how many have a position.
+    local function stage(ctx)
+        local box, n = nil, 0
+        for sf = 0, Fixture.count() - 1 do
+            local ok, h = pcall(function() return GetSubfixture(sf) end)
+            if ok and h and (tonumber(Obj.field(h, "fid")) or tonumber(Obj.field(h, "cid"))) then
+                local at, up, depth = { 0, 0, 0 }, h, 0
+                while up and depth < 8 do -- a position is relative to the grouping fixture above
+                    for i, key in ipairs({ "PosX", "PosY", "PosZ" }) do at[i] = at[i] + (tonumber(Obj.field(up, key)) or 0) end
+                    up, depth = Obj.parent(up), depth + 1
+                end
+                if at[1] ~= 0 or at[2] ~= 0 or at[3] ~= 0 then
+                    n = n + 1
+                    box = box or { low = { at[1], at[2], 0 }, high = { at[1], at[2], 0 } }
+                    for i = 1, 3 do box.low[i], box.high[i] = math.min(box.low[i], at[i]), math.max(box.high[i], at[i]) end
+                end
+            end
+            ctx:work(4)
+        end
+        box = box or { low = { -5, -4, 0 }, high = { 5, 4, 5 } }
+        for i = 1, 3 do box.low[i], box.high[i] = box.low[i] - (i < 3 and 0.7 or 0), box.high[i] + 0.7 end
+        return box, n
+    end
+
+    -- Position and direction of a camera that has the whole box in its picture.
+    --   aspect: width of the picture divided by its height
+    function Viewer.frame(box, angle, aspect)
+        local pan, tilt = math.rad(ANGLES[angle]), math.rad(angle == "top" and 90 or 8)
+        local forward = { math.sin(pan) * math.cos(tilt), math.cos(pan) * math.cos(tilt), -math.sin(tilt) }
+        local right = { math.cos(pan), -math.sin(pan), 0 }
+        local up = { math.sin(pan) * math.sin(tilt), math.cos(pan) * math.sin(tilt), math.cos(tilt) }
+        local center, distance = {}, 1
+        for i = 1, 3 do center[i] = (box.low[i] + box.high[i]) / 2 end
+        local tall = math.tan(HALF_FOV) / MARGIN
+        for corner = 0, 7 do
+            local x, y, z = 0, 0, 0
+            for i = 1, 3 do
+                local p = (corner // 2 ^ (i - 1) % 2 == 1 and box.high[i] or box.low[i]) - center[i]
+                x, y, z = x + p * right[i], y + p * up[i], z + p * forward[i]
+            end
+            distance = math.max(distance, math.abs(y) / tall - z, math.abs(x) / (tall * aspect) - z)
+        end
+        return {
+            PosX = center[1] - forward[1] * distance, PosY = center[2] - forward[2] * distance, PosZ = center[3] - forward[3] * distance,
+            Pan = ANGLES[angle], Tilt = angle == "top" and 90 or 8, Roll = 0, FOV = 45, Zoom = 0.5,
+        }
+    end
+
+    -- What was asked for: the name of an angle, or a camera from the pool of this user by name or number.
+    local function cameraFor(text)
+        local angle = lower(text):gsub("[^a-z]", "")
+        if ANGLES[angle] and not text:find("%d") then return angle end
+        local names = {}
+        local ok, cameras = pcall(function() return CurrentProfile().Cameras end)
+        for _, h in ipairs(ok and cameras and Obj.children(cameras) or {}) do
+            local name = Obj.name(h)
+            if Obj.no(h) == tonumber(text) or name and lower(name) == lower(text) then return nil, h end
+            if name and #names < 30 then names[#names + 1] = name end
+        end
+        fail("bad_argument", "There is no camera \"" .. text .. "\". Use front, front left, left, back left, back, back right, right, front right or top, "
+            .. "or a camera from the pool of user " .. tostring(Station.user()) .. ": " .. table.concat(names, ", ") .. ".")
+    end
+
+    local function attempt(fn, ...)
+        local ok, problem = pcall(fn, ...)
+        if ok then return nil end
+        return type(problem) == "table" and problem.message or tostring(problem)
+    end
+
+    -- Puts back what was on the screen, and deletes everything that was needed for the pictures.
+    local function close(ctx, v)
+        local cleaning, problem, left = ctx.cleaning, nil, {}
+        ctx.cleaning, ctx.guard = true, nil
+        if v.color then attempt(function() v.color:Set("RGBA", v.flash) end) end
+        if v.shown then
+            problem = attempt(ctx.cmd, ctx, v.before .. ' /Screen "' .. v.screen .. '"')
+            if not problem and not v.had3D and not ctx:waitFor(1, function() return not inside(displayOf(v.screen), "Win3D") end) then
+                problem = "MA3 said OK, but the 3D view is still there"
+            end
+        end
+        for _, address in ipairs({ v.image or false, v.view or false, v.camera or false, not problem and v.before or false }) do
+            if address and Obj.at(address) then
+                attempt(ctx.cmd, ctx, "Delete " .. address .. " /NoConfirmation /NoOops")
+                if Obj.at(address) then left[#left + 1] = address end
+            end
+        end
+        ctx.cleaning, G.viewer = cleaning, nil
+        if problem then
+            ctx:warn("The view that was on screen " .. v.screen .. " before could not be put back (" .. problem .. "). It is stored as " .. v.before .. " \"" .. BEFORE .. "\".")
+        end
+        if #left > 0 then ctx:warn("These could not be deleted and are of no use any more: " .. table.concat(left, ", ") .. ".") end
+    end
+
+    local function open(ctx, v, wanted)
+        local angle, own = cameraFor(wanted)
+        local display = displayOf(v.screen)
+        if not display then fail("no_screen", "This station has no open screen " .. v.screen .. ". Nothing was changed.") end
+        local on = ' /Screen "' .. v.screen .. '"'
+
+        ctx.step = "opening the 3D view"
+        v.had3D = inside(display, "Win3D") ~= nil
+        v.before = place(ctx, "View ", BEFORE)
+        ctx:cmd("Store " .. v.before .. on .. " /NoConfirmation /NoOops")
+        if not Obj.at(v.before) then fail("no_3d", "MA3 did not store what is on screen " .. v.screen .. ", so I could not put it back later. Nothing was changed.") end
+        ctx:cmd("Label " .. v.before .. ' "' .. BEFORE .. '" /NoOops')
+        v.view = place(ctx, "View ", VIEW)
+        ctx:cmd("Store " .. v.view .. on .. " /NoConfirmation /NoOops")
+        local file, h = "mcp_view.xml", Obj.at(v.view)
+        local written = Files.write(Files.dir .. "/" .. file, string.format(XML, VIEW, COLUMNS, ROWS))
+        local ok, imported = pcall(function() return h:Import(Files.dir, file) end)
+        pcall(os.remove, Files.dir .. "/" .. file)
+        local widget = h and Obj.first(h)
+        if not (written and ok and imported and widget) then fail("no_3d", "The console did not take over the 3D view, so there is no picture.") end
+
+        local window
+        local function show()
+            v.shown = true
+            ctx:cmd(v.view .. on)
+            ctx:waitFor(3, function() window = inside(display, "Win3D") return size(window) ~= nil end)
+            if not size(window) then fail("no_3d", "The 3D window did not open on screen " .. v.screen .. ".") end
+        end
+        show()
+        -- The size of the screen decides how many fields are visible. What sticks out would be cut off.
+        local w, tall = size(window)
+        local seenW, seenH = size(inside(display, "ScreenScroll"))
+        if seenW then
+            local columns = math.max(4, math.min(COLUMNS, math.floor(COLUMNS * seenW / w + 0.02)))
+            local rows = math.max(4, math.floor(ROWS * seenH / tall + 0.02))
+            if columns ~= COLUMNS or rows ~= ROWS then
+                widget:Set("W", columns)
+                widget:Set("H", rows)
+                show()
+                ctx:waitFor(1, function() window = inside(display, "Win3D") or window local now = size(window) return now and now ~= w end)
+                w, tall = size(window)
+            end
+        end
+
+        local box, positioned = stage(ctx)
+        if positioned == 0 then
+            ctx:warn("No fixture has a position in the patch, so the 3D view cannot show what the light looks like. The positions belong in the 3D settings of the patch.")
+        end
+        if angle then
+            v.camera = place(ctx, "Camera ", CAMERA)
+            ctx:cmd("Store " .. v.camera .. " /NoConfirmation /NoOops")
+            own = Obj.at(v.camera)
+            if not own then fail("no_3d", "The console did not store a camera.") end
+            own:Set("Name", CAMERA)
+            for key, value in pairs(Viewer.frame(box, angle, w / tall)) do own:Set(key, value) end
+        end
+        window:Get("WindowSettings"):Set("Camera", own)
+
+        v.image = place(ctx, "Image 3.")
+        v.color = flashColor()
+        v.flash = v.color and Obj.get(v.color, "RGBA")
+        if v.flash then v.color:Set("RGBA", "00000000") else v.color = nil end
+        ctx:pause(0.7) -- the camera flies to its place
+        v.angle = angle and wanted or Obj.name(own)
+    end
+
+    -- Opens the 3D view, runs body(v), and always puts the screen back.
+    function Viewer.run(ctx, screen, camera, body)
+        local old = G.viewer
+        if old then -- the plugin was ended in the middle of it
+            -- In another show, these numbers belong to something else.
+            local h = old.show == ctx.show and old.before and Obj.at(old.before)
+            if h and Obj.name(h) == BEFORE then close(ctx, old) else G.viewer = nil end
+        end
+        local v, result = { screen = screen, pictures = 0, show = ctx.show }, nil
+        G.viewer = v
+        local ok, err = pcall(function()
+            open(ctx, v, camera)
+            result = body(v)
+        end)
+        close(ctx, v)
+        if not ok then error(err, 0) end
+        return result
+    end
+
+    -- Takes a picture and writes it into the exchange folder.
+    function Viewer.picture(ctx, v, width)
+        ctx:cmd("Store " .. v.image .. ' /Screen "' .. v.screen .. '" /Overwrite /NoConfirmation /NoOops /XResolution "' .. width .. '"')
+        ctx:pause(0.02)
+        local h
+        local there = ctx:waitFor(2, function()
+            h = Obj.at(v.image)
+            local content = h and Obj.get(h, "FileContent")
+            return content ~= nil and #tostring(content) > 0
+        end)
+        if not there then
+            fail("no_picture", "The console said OK, but the picture of screen " .. v.screen .. " is empty. Is that screen open at the station " .. tostring(Station.network("HostName")) .. "?")
+        end
+        local file = string.format("mcp_frame_%s_%04d.xml", v.id, v.pictures + 1)
+        local ok, done = pcall(function() return h:Export(Files.dir, file) end)
+        if not (ok and done) then fail("unwritable", "The picture could not be written to " .. Files.dir .. ".") end
+        v.pictures = v.pictures + 1
+    end
+
+    -- How long a cue takes until it is complete, as far as its own times say.
+    function Viewer.duration(props)
+        local longest = 0
+        for _, p in ipairs(props.parts) do
+            longest = math.max(longest, (p.fade_in or 0) + (p.delay_in or 0), (p.fade_out or 0) + (p.delay_out or 0))
+        end
+        return longest
+    end
+
+    -- Films for some seconds. at(t) is called before every picture. Returns the time of each picture.
+    function Viewer.film(ctx, v, seconds, width, at)
+        local times, start = Json.array({}), clock()
+        while true do
+            local t = clock() - start
+            if t >= seconds then return times end
+            at(t)
+            t = clock() - start
+            Viewer.picture(ctx, v, width)
+            times[#times + 1] = round(t)
+            local rest = t + 1 / MAX_FPS - (clock() - start)
+            if rest > 0.005 then ctx:pause(rest) end
+        end
     end
 end
 
@@ -7091,6 +7397,92 @@ operation("cmd", "program", "the command", function(ctx, a)
     ctx:warn("This was a raw command: it was not checked, backed up or written to the change log.")
     return { command = text, answer = "OK" }
 end, function(a) return ownProgrammerCommand(tostring(a.command or "")) == "clearall" end)
+
+
+-- ---- pictures of the 3D view -----------------------------------------------
+
+-- One picture, or a film when there are "seconds" (for each cue).
+--   cues: numbers in thousandths. None: what is on stage now
+operation("view", "program", "pictures of the 3D view", function(ctx, a)
+    local screen = integer(a.screen, "The screen", 1, 7, 1)
+    local width = integer(a.width, "The width", 320, 1920, 1280)
+    local seconds = tonumber(a.seconds)
+    local cues, seq = {}, nil
+    local out = { cues = Json.array({}), screen = screen }
+    if type(a.cues) == "table" and #a.cues > 0 then
+        seq = Seq.resolve(ctx, a.sequence)
+        out.sequence, out.sequence_name = seq.no, seq.name
+        for i, k in ipairs(a.cues) do
+            k = cueNumber(k)
+            local props = Cue.props(Cue.need(seq, k))
+            cues[i] = { k = k, takes = Viewer.duration(props) }
+            out.cues[i] = { cue = cueText(k), name = props.name, takes = round(cues[i].takes) }
+        end
+    end
+    if seconds and (seconds <= 0 or seconds * math.max(1, #cues) > 60) then
+        fail("bad_argument", "A film can be up to 60 seconds long, all cues together.")
+    end
+    ctx.summary = (seconds and "Filmed " or "Took a picture of ")
+        .. (seq and "sequence " .. seq.no .. " cue " .. cueText(cues[1].k) .. (#cues > 1 and " to " .. cueText(cues[#cues].k) or "") .. " in Preview" or "the stage in 3D")
+
+    if seq then
+        Preview.needClean()
+    elseif Prog.environment() ~= "Normal" then
+        fail("in_preview", "This station is in Preview, and not because of me, so the 3D view does not show the stage. Leave it at the console (Preview Off), then try again.",
+            { retry_safe = true })
+    end
+
+    local function start(i, t)
+        ctx:cmd("Preview Sequence " .. seq.no .. " Cue " .. cueText(cues[i].k))
+        if not Obj.is(Obj.get(seq.h, "PreviewCopy")) then fail("not_applied", "MA3 said OK, but it did not start cue " .. cueText(cues[i].k) .. " in Preview.") end
+        out.cues[i].at = round(t)
+    end
+    local function shoot(v)
+        v.id = ctx.id
+        ctx.step = seconds and "filming the 3D view" or "taking the picture"
+        if seconds then
+            local nextCue = 1
+            if seq then
+                -- The 3D window follows a few frames later. Until then it would still show the stage.
+                start(1, 0)
+                nextCue = 2
+                ctx:pause(0.15)
+            end
+            out.times = Viewer.film(ctx, v, seconds * math.max(1, #cues), width, function(t)
+                if cues[nextCue] and t >= (nextCue - 1) * seconds then start(nextCue, t) nextCue = nextCue + 1 end
+            end)
+            return
+        end
+        if seq then
+            start(1)
+            if cues[1].takes > Viewer.LONGEST_FADE then
+                ctx:warn("The cue takes " .. plain(cues[1].takes) .. " seconds. The picture was taken after " .. Viewer.LONGEST_FADE .. ", so it is not complete there.")
+            end
+            ctx:pause(math.min(cues[1].takes, Viewer.LONGEST_FADE) + 0.6)
+        end
+        Viewer.picture(ctx, v, width)
+    end
+
+    Viewer.run(ctx, screen, trim(a.camera or "front"), function(v)
+        if seq then
+            Preview.run(ctx, ctx.summary, function()
+                local ok, err = pcall(shoot, v)
+                -- Takes the sequence out of Preview again. When somebody left Preview, there is nothing to do.
+                if Preview.active() then
+                    ctx.cleaning = true
+                    pcall(ctx.cmd, ctx, "Preview Off Sequence " .. seq.no)
+                    ctx.cleaning = false
+                end
+                if not ok then error(err, 0) end
+            end)
+        else
+            shoot(v)
+        end
+        out.camera, out.pictures = v.angle, v.pictures
+    end)
+    out.shows = seq and "the cues in Preview, alone and without anything else that is running" or "the stage as it is now"
+    return out
+end)
 
 
 -- =============================================================================

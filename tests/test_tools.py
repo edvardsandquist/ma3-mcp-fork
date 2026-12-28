@@ -81,7 +81,7 @@ def test_old_names_and_arguments_still_work(tools, name):
 
 
 def test_every_tool_is_described(tools):
-    assert len(tools) == 48
+    assert len(tools) == 50
     for t in tools.values():
         assert len(t.description or "") > 30, t.name
         function = inspect.signature(getattr(server, t.name))
