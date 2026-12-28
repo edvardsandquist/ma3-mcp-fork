@@ -1253,6 +1253,92 @@ def ma3_record(
 # =============================================================================
 
 # begin patch
+
+
+class PatchEdit(BaseModel):
+    """What to change about some fixtures. Everything that is left out stays as it is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixtures: str = Field(description='For example "1 Thru 10 + 15", "Group 5" or "Multipatch 1"')
+    name: Optional[str] = Field(default=None, description='For several fixtures it gets numbers: "Spot" or "Spot 11"')
+    address: Optional[str] = Field(default=None, description=(
+        'universe.address, for example "3.001". Several fixtures follow one after the other from there. "3.001,4.001" is for a fixture with two '
+        'addresses; an empty place keeps that one. "none" unpatches.'))
+    dmx_invert_pan: Optional[bool] = None
+    dmx_invert_tilt: Optional[bool] = None
+    offset_pan: Optional[float] = Field(default=None, description="Degrees, 0 for none")
+    offset_tilt: Optional[float] = Field(default=None, description="Degrees, 0 for none")
+    encoder_invert_pan: Optional[bool] = Field(default=None, description="Only how the encoder turns, not the output")
+    encoder_invert_tilt: Optional[bool] = Field(default=None, description="Only how the encoder turns, not the output")
+    invert_3d_pan: Optional[bool] = Field(default=None, description="Only the 3D view")
+    invert_3d_tilt: Optional[bool] = Field(default=None, description="Only the 3D view")
+    note: Optional[str] = Field(default=None, description='"" removes it')
+
+
+@tool()
+def ma3_get_patch(fixtures: str = "", universe: Optional[int] = None) -> str:
+    """
+    Read the patch: names, types, DMX addresses, inverts, offsets, layers, classes and notes.
+
+    Without arguments you get an overview: how full each universe is, which fixtures have no
+    address, and which use the same addresses ("conflicts").
+
+    Args:
+        fixtures: "1 Thru 10 + 15", "Group 5" or "Multipatch 1 Thru 4": all patch data of
+            these. "channels" is how many DMX channels one needs. A list there, and an address
+            like "3.001,4.001", is a fixture with several DMX addresses.
+        universe: What is used and what is free in this universe
+    """
+    return _show(_call("patch.read", fixtures=fixtures, universe=universe))
+
+
+@tool()
+def ma3_find_addresses(fixtures: str = "", channels: Optional[int] = None, amount: int = 1, universe: int = 1) -> str:
+    """
+    Find the next free DMX addresses where fixtures fit one after the other.
+
+    "address" is what ma3_set_patch needs for them. No fixture is split over two universes.
+
+    Args:
+        fixtures: Fixtures of the show that need a new place, for example "1 Thru 10". Their
+            own addresses count as free.
+        channels: Instead of fixtures: how many DMX channels one fixture needs
+        amount: With channels: how many fixtures
+        universe: Start looking in this universe
+    """
+    if bool(fixtures.strip()) == (channels is not None):
+        raise MA3Error("Give either fixtures or channels.", code="bad_argument")
+    return _show(_call("patch.find", fixtures=fixtures, channels=channels, amount=amount, universe=universe))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+    """
+    Change the patch of fixtures that exist: name, note, DMX address, inverts and offsets.
+
+    Addresses, dmx_invert_... and offset_... change the DMX output at once, so the operator has
+    to unlock them at the console first (MCP_SETUP). Use dry_run=True before that: it shows
+    what would change, which addresses are taken, and which fixtures are in use on stage now.
+    All items are done at the same moment, so two fixtures can swap their addresses in one
+    call. ma3_undo_change takes the call back.
+
+    Args:
+        items: One entry for each group of fixtures, for example
+            [{"fixtures": "1 Thru 4", "address": "3.001"}, {"fixtures": "7", "name": "Front",
+            "dmx_invert_pan": true}]. Only what is given changes. Several fixtures get addresses
+            one after the other, each with the room it needs. One that does not fit into the
+            rest of a universe starts the next one. address="none" unpatches.
+        dry_run: Only tell what would happen
+        override: Also use addresses that another fixture has. Both then follow the same DMX
+            channels. Ask the operator first.
+        allow_live: Also change fixtures that a cue or a programmer is controlling now. They can
+            jump or go dark. Ask the operator first.
+    """
+    return _show(_call("patch.set", changes=not dry_run, items=[item.model_dump(exclude_none=True) for item in items],
+                       dry_run=dry_run, override=override, allow_live=allow_live))
+
+
 # end patch
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from areas import collect
 from conftest import call, error, state
 from fake_ma3 import PLUGIN
 from lupa import lua54, lua55
@@ -205,8 +206,9 @@ def test_every_tool_that_changes_cues_can_do_a_dry_run(console, tools):
         "ma3_store_cue_part": (2, 1), "ma3_set_cue_timing": (2, 0, 7), "ma3_set_cue_trigger": (2, "Time", 3), "ma3_delete_cue": (2,),
         "ma3_undo_change": (change,),
     }
-    assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]}
-    others = {"ma3_assign_to_executor", "ma3_recover", "ma3_set_attribute", "ma3_set_attribute_single", "ma3_set_color", "ma3_set_position"}
+    parts = set(collect("ARGUMENTS"))  # they have tests of their own
+    assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]} - parts
+    others = parts | {"ma3_assign_to_executor", "ma3_recover", "ma3_set_attribute", "ma3_set_attribute_single", "ma3_set_color", "ma3_set_position"}
     assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - others
     before = state(console)
     for name, args in calls.items():
