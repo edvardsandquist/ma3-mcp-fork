@@ -1426,6 +1426,42 @@ def ma3_list_matricks() -> str:
 # =============================================================================
 
 # begin clone
+@tool(changes=True, destructive=True)
+def ma3_clone(
+    source: str,
+    target: str,
+    scope: str = "",
+    mode: Literal["MergeLowPriority", "MergeHighPriority", "Overwrite"] = "MergeLowPriority",
+    no_dependencies: bool = False,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    save_show: bool = True,
+) -> str:
+    """
+    Clone: give fixtures the same programming as others, in groups, worlds, presets and cues.
+
+    Needs the setup permission, except for dry_run. Always do a dry_run first and show the
+    operator its "pairs" and counts: add, replace, remove, and keep (what the target has and keeps).
+
+    Args:
+        source: The fixtures to copy from, as "101 Thru 108" or "Group 5". IDs of whole fixtures or groups
+        target: The fixtures that get it, none of them in source. Paired in the order written. When there
+            are more targets than sources, it starts again with the first source
+        scope: "" = everything in the data pool. Or only "Sequence 1 Thru 5 + 8", "Sequence 9 Cue 2",
+            "Preset 4 + Preset 2.1", "Group 3", "World 2"
+        mode: MergeLowPriority keeps what the target has, MergeHighPriority replaces it where the source
+            has something, Overwrite makes the target exactly like the source: it also leaves
+            cues, presets and groups that the source is not in
+        no_dependencies: With a scope, MA3 also clones in the presets and groups that its cues use.
+            True leaves them alone
+        dry_run: Only tell what would happen
+        override: Allow replacing and removing what the target has
+        allow_live: Allow changing what is on stage now. Only if the operator agrees
+        save_show: Save the show file first, the safest way back
+    """
+    return _show(_call("clone.run", changes=not dry_run, source=source, target=target, scope=scope, mode=mode, no_dependencies=no_dependencies,
+                       dry_run=dry_run, override=override, allow_live=allow_live, save_show=save_show))
 # end clone
 
 

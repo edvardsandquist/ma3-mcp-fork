@@ -206,10 +206,10 @@ def test_every_tool_that_changes_cues_can_do_a_dry_run(console, tools):
         "ma3_store_cue_part": (2, 1), "ma3_set_cue_timing": (2, 0, 7), "ma3_set_cue_trigger": (2, "Time", 3), "ma3_delete_cue": (2,),
         "ma3_undo_change": (change,),
     }
-    areas = set(collect("ARGUMENTS"))  # these have such a test in the file of their area
-    assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]} - areas
+    calls |= {name: args for name, args in collect("ARGUMENTS").items() if "dry_run" in tools[name].inputSchema["properties"]}
+    assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]}
     others = {"ma3_assign_to_executor", "ma3_recover", "ma3_set_attribute", "ma3_set_attribute_single", "ma3_set_color", "ma3_set_position"}
-    assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - others - areas
+    assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - others
     before = state(console)
     for name, args in calls.items():
         assert call(getattr(server, name), *args, dry_run=True)["dry_run"] is True, name
