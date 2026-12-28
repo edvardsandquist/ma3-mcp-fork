@@ -6834,6 +6834,13 @@ local function doUndo(ctx, seq, step, touched, allowLive)
             fail("changed", "Cue " .. cueText(k) .. " was deleted by someone else while I was putting it back.")
         end
     end
+    -- MA3 drops what a recipe makes from the copy of a part as long as another part of the cue makes the same.
+    if step.source == "backup" and #snap.parts > 0 and snap.print.values ~= t.before.print.values then
+        local from = { no = t.backup.sequence, h = Seq.find(ctx, t.backup.sequence) }
+        local source, recipes = Cue.find(from, t.backup.cue), false
+        for _, p in ipairs(source and Cue.parts(source) or {}) do recipes = recipes or Cue.recipes(ctx, p.h) ~= nil end
+        if recipes then change(function() copyCue(ctx, Cue.address(from, t.backup.cue), source, address, true, true) end, source) end
+    end
     if next(fieldNames(step.wanted, fieldsOf(snap.props))) ~= nil then
         watched(function() putFields(ctx, seq, k, step.wanted) end)
         look()
@@ -7738,7 +7745,9 @@ do
         local values = refersTo(h, "Values")
         return {
             line = i, name = Obj.name(h), group = numbered(refersTo(h, "Selection")),
-            preset = values and trim((Preset.ref(values) or "") .. " " .. (Obj.name(values) or "")) or nil,
+            -- A phaser of the console has a generator there, for example "Sine", and that is no preset.
+            preset = values and (Obj.class(values) == "Preset" and trim((Preset.ref(values) or "") .. " " .. (Obj.name(values) or ""))
+                or Obj.name(values)) or nil,
             matricks = numbered(refersTo(h, "MAtricks")), filter = numbered(refersTo(h, "Filter")),
             enabled = lower(Obj.text(h, "Enabled") or "yes") == "yes", settings = fieldsOn(h),
             makes_nothing = lower(Obj.text(h, "EmptyLastCooking") or "") == "yes" or nil,
@@ -7915,10 +7924,13 @@ do
                     summary = what .. " in sequence " .. seq.no .. " cue " .. cueText(k) .. (part > 0 and " part " .. part or "") })
                 local old = {}
                 for _, p in ipairs(snap and snap.parts or {}) do old[p.no] = Cue.valuesPrint(ctx, { p }) end
-                for _, p in ipairs(new.parts) do
-                    if (p.no == part or old[p.no]) and old[p.no] ~= Cue.valuesPrint(ctx, { p }) then
-                        copyPart(ctx, address, Cue.address(seq, k), p.no, true)
-                    end
+                -- This part comes first: as long as it cooks the same values, MA3 drops them from a copy of another one.
+                local order = { part }
+                for _, p in ipairs(new.parts) do if p.no ~= part then order[#order + 1] = p.no end end
+                local now = {}
+                for _, p in ipairs(new.parts) do now[p.no] = Cue.valuesPrint(ctx, { p }) end
+                for _, no in ipairs(order) do
+                    if old[no] ~= now[no] then copyPart(ctx, address, Cue.address(seq, k), no, true) end
                 end
             end)
             final = settled(ctx, seq, k)
@@ -7967,6 +7979,15 @@ do
         for key, v in pairs(now) do if old[key] ~= v then changed = changed + 1 end end
         for key in pairs(old) do if now[key] == nil then changed = changed + 1 end end
         out.part, out.values_changed, out.change_id, out.backup = part > 0 and part or nil, changed, entry.id, backupInfo(backup)
+        local replaced = 0
+        for _, p in ipairs(snap and snap.parts or {}) do
+            local rows = Cue.rowsOf(final, p.no)
+            for ui, v in pairs(p.rows) do if not v.cooked and (not rows[ui] or rows[ui].cooked) then replaced = replaced + 1 end end
+        end
+        if replaced > 0 then
+            ctx:warn(replaced .. " values that were stored in the cue without a recipe are gone, the recipe makes them now. Deleting the recipe does not bring"
+                .. " them back, ma3_undo_change does.")
+        end
         local names = snap and fieldNames(fieldsOf(snap.props), fieldsOf(final.props)) or {}
         if #names > 0 then ctx:warn("Somebody or MA3 also changed " .. table.concat(names, ", ") .. " of the cue. Please look at it.") end
         if out.recipe and out.recipe.enabled and changed == 0 then
@@ -8018,9 +8039,13 @@ do
         end
     end
 
-    -- Cooks everything again. A line that goes away or is switched off does not bring back what it had taken out
-    -- of other parts of the cue.
-    local function cook(ctx, draft, k)
+    -- MA3 cooks by itself, but there are two things that it only does with this command: a line takes the place of
+    -- values that were stored by hand, and what a line had taken out of other parts comes back when it goes away.
+    -- It replaces the values by hand under every line of the cue. So this is not sent without need.
+    --   new: the line has another group or preset now
+    local function cook(ctx, draft, k, new)
+        local h = Cue.find(draft, k)
+        if not new and not (h and #Cue.parts(h) > 1) then return end
         ctx:cmd("Cook " .. Cue.address(draft, k) .. " /Merge /NoConfirmation", true)
     end
 
@@ -8031,7 +8056,10 @@ do
         if preset then preset.text = "Preset " .. preset.ref end
         local noMatricks = a.matricks ~= nil and lower(trim(a.matricks)) == "none"
         local matricks = a.matricks ~= nil and not noMatricks and pooled("MAtricks", "MAtricks", a.matricks) or nil
-        local fields = wantedFields(a.set)
+        local fields = {}
+        for _, w in ipairs(wantedFields(a.set)) do
+            if a.line or w.value ~= false then fields[#fields + 1] = w end -- a new line has nothing to clear
+        end
         if not a.line and not (group and preset) then fail("bad_argument", "A new recipe line needs a group and a preset.") end
         if a.line and not (group or preset or matricks or noMatricks or a.enabled ~= nil or #fields > 0) then
             fail("bad_argument", "There is nothing to change: pass what line " .. a.line .. " should get.")
@@ -8074,7 +8102,7 @@ do
                 set("Enabled", a.enabled and "Yes" or "No", function() return (lower(Obj.text(h, "Enabled") or "") == "yes") == a.enabled end)
             end
             if preset then assign(ctx, line, h, preset, "Values") end
-            cook(ctx, draft, k)
+            cook(ctx, draft, k, group or preset)
             return { line = no, does = does }
         end)
     end)
@@ -8231,7 +8259,9 @@ do
         if not h then fail("not_applied", "MA3 said OK, but there is no preset " .. p.ref .. ".") end
         if p.name then
             ctx:cmd("Label Preset " .. p.ref .. ' "' .. p.name .. '"', true)
-            if not ctx:waitFor(0.5, function() return Obj.name(h) == p.name end) then ctx:warn("MA3 did not take the name \"" .. p.name .. "\".") end
+            if not ctx:waitFor(0.5, function() return Obj.name(h) == p.name end) then
+                ctx:warn("The preset is called \"" .. tostring(Obj.name(h)) .. "\": MA3 adds a number when the pool has \"" .. p.name .. "\" already.")
+            end
         end
         entry.print = presetPrint(ctx, h)
         local now, wrong = presetRows(ctx, h), {}
@@ -8279,22 +8309,24 @@ do
         return out
     end)
 
-    -- Where a preset is used, as texts. The first few are enough.
+    -- Where a preset is used, as texts. The first few are enough. Second result: whether a backup uses it.
     local function usersOf(ctx, h)
-        local address, out = Obj.addr(h), {}
+        local address, out, kept = Obj.addr(h), {}, false
         for _, s in ipairs(Obj.children(Seq.pool(ctx))) do
-            for _, c in ipairs(Obj.name(s) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(s), h = s }) or {}) do
+            local backups = Obj.name(s) == BACKUP_SEQUENCE_NAME
+            for _, c in ipairs(Seq.cues({ no = Obj.no(s), h = s })) do
                 local hit = false
                 for _, p in ipairs(Cue.values(ctx, c.h)) do
                     for _, v in pairs(p.rows) do hit = hit or Value.presets(v)[address] ~= nil end
                     hit = hit or Cue.usesPreset(p.h, address)
                 end
-                if hit then out[#out + 1] = "sequence " .. Obj.no(s) .. " cue " .. cueText(c.k) end
-                if #out >= 5 then return out end
+                kept = kept or (hit and backups)
+                if hit and not backups then out[#out + 1] = "sequence " .. Obj.no(s) .. " cue " .. cueText(c.k) end
+                if #out >= 5 then return out, kept end
                 ctx:work(5)
             end
         end
-        return out
+        return out, kept
     end
 
     -- Undo takes the preset away, and the undo of that stores it again from what is in the change log.
@@ -8312,12 +8344,16 @@ do
         elseif not h then
             fail("changed", "Preset " .. p.ref .. " does not exist any more. There is nothing to undo.")
         else
-            local users = usersOf(ctx, h)
+            local users, kept = usersOf(ctx, h)
+            if kept then
+                ctx:warn("Backups in the sequence \"" .. BACKUP_SEQUENCE_NAME .. "\" use preset " .. p.ref
+                    .. ". Without it, undoing older changes brings the cues back without these values.")
+            end
             if change.print and presetPrint(ctx, h) ~= change.print then
                 problem = "Somebody changed preset " .. p.ref .. " since then. Nothing was undone. To delete it anyway, use override=True."
             elseif #users > 0 then
                 problem = "Preset " .. p.ref .. " is used in " .. table.concat(users, ", ") .. ". Nothing was undone. Take it out there first."
-                    .. " With override=True and allow_live=True it is deleted, and these cues lose their link to it."
+                    .. " With override=True and allow_live=True it is deleted, and these cues lose the values from it."
             end
             if problem and not a.dry_run and not (a.override and (#users == 0 or a.allow_live)) then fail(#users > 0 and "in_use" or "changed", problem) end
         end

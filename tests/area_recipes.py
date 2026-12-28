@@ -144,10 +144,11 @@ def spread(line, name, i, n):
     return first + (last - first) * (place if wing % 2 == 0 else size - 1 - place) / size
 
 
-def cook(console, part, alone=False):
+def cook(console, part, command=False):
     """
     The console does this by itself after every change of a line. What a part cooks goes out of the other parts of the
-    cue. The trap: it does not come back when the line goes away, only when the whole cue is cooked.
+    cue. The traps: it does not come back when the line goes away, only when the whole cue is cooked. And values that were
+    stored by hand hide those of a line, until the command Cook replaces them all.
     """
     fake = handles()
     cooked = {}
@@ -173,16 +174,16 @@ def cook(console, part, alone=False):
         line.empty = not found
         if line.enabled:
             cooked |= found
-    by_hand = {ui: v for ui, v in part.values.items() if not v.cooked}
+    by_hand = {ui: v for ui, v in part.values.items() if not v.cooked and not (command and ui in cooked)}
     part.values = by_hand | {ui: v for ui, v in cooked.items() if ui not in by_hand}
-    for other in part._parent._kids if not alone else ():
+    for other in part._parent._kids:
         if other is not part:
             other.values = {ui: v for ui, v in other.values.items() if ui not in cooked}
 
 
 def cook_cue(console, cue):
     for part in cue._kids:
-        cook(console, part)
+        cook(console, part, command=True)
 
 
 # ---- for the general tests -----------------------------------------------------
@@ -336,9 +337,12 @@ def command(console, user, word, rest, options, text):
         cook(console, line._parent)
         return None
     if word == "delete" and (gone := re.fullmatch(r"preset \d+\.\d+", rest, re.I) and console._known(rest)):
-        for line in (q for s in console.pool.Sequences._kids for c in s.cues for p in c._kids for q in p._kids):
-            line.values = None if line.values is gone else line.values
-        return NotImplemented
+        console._delete(rest, options, text)
+        for part in (p for s in console.pool.Sequences._kids for c in s.cues for p in c._kids if p._kids):
+            for line in part._kids:
+                line.values = None if line.values is gone else line.values
+            cook(console, part)
+        return None
     if word == "cook" and (m := re.fullmatch(PART, rest, re.I)):
         console._asks(text, options)
         cue = cue_of(console, m[1], m[2])[1]
@@ -352,6 +356,12 @@ def command(console, user, word, rest, options, text):
         for p in source._kids:
             if (q := target.part(p.no)) and (m[3] is None or p.no == int(m[3])):
                 q._kids = [line.copy(q) for line in p._kids]
+                # The trap: of two parts that cook the same, only the later one keeps it, also when that is replaced next.
+                for other in target._kids:
+                    for low, high in ((q, other), (other, q)) if other is not q else ():
+                        if low.no < high.no:
+                            low.values = {ui: v for ui, v in low.values.items()
+                                          if not (v.cooked and ui in high.values and high.values[ui].cooked)}
         return None
     return NotImplemented
 

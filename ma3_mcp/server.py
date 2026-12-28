@@ -1288,8 +1288,10 @@ def ma3_set_recipe(
     Add a recipe line to a cue or change one: an effect that the operator can still edit by hand.
     Creates the cue if needed. The values are made in a copy first, so nothing half done is on stage.
 
-    A wave: a phaser preset (ma3_store_phaser) on a group with phase=[0, 360]; with wings=2 both halves mirror
-    each other. The order is that of the group. A later line wins over an earlier one.
+    A wave: a phaser preset (ma3_store_phaser) on a group with phase=[0, 360]. A higher phase comes later, so it
+    runs from the first fixture to the last. From the center out: wings=2, phase=[360, 0]. The order is the
+    selection grid of the group, X in a row. A later line wins over an earlier one. A new line also replaces
+    values of the cue that were stored without a recipe.
 
     Args:
         cue, sequence, part: Where. sequence 0 = the selected one

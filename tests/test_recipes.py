@@ -3,6 +3,7 @@
 import pytest
 from area_recipes import cooked, lines, show
 from conftest import call, change_log, error, look_of, play, state
+from fake_ma3 import Value
 
 from ma3_mcp import server
 
@@ -64,13 +65,13 @@ def test_what_to_read_has_to_be_clear(console):
 
 
 def test_a_wave_from_the_center_in_a_new_cue(recipes, stage):
-    r = call(server.ma3_set_recipe, 20, "Spots", "21.2", phase=[0, 360], wings=2, speed=15)
-    assert lines(recipes, 1, 20) == [(1, "Wave", None, True, {"PhaseFromX": 0, "PhaseToX": 360, "XWings": 2, "SpeedFromX": 15})]
+    r = call(server.ma3_set_recipe, 20, "Spots", "21.2", phase=[360, 0], wings=2, speed=15)
+    assert lines(recipes, 1, 20) == [(1, "Wave", None, True, {"PhaseFromX": 360, "PhaseToX": 0, "XWings": 2, "SpeedFromX": 15})]
     values = cooked(recipes, 1, 20)
     assert len(values) == 10 == r["values_changed"]
     assert {v[0] for v in values.values()} == {(0, 100)} and {v[2] for v in values.values()} == {0.25}
-    assert [values[f, "Dimmer"][1] for f in range(1, 11)] == [0, 72, 144, 216, 288, 288, 216, 144, 72, 0]
-    assert r["recipe"]["settings"] == {"PhaseFromX": 0, "PhaseToX": 360, "XWings": 2, "SpeedFromX": 15}
+    assert [values[f, "Dimmer"][1] for f in range(1, 11)] == [0, 288, 216, 144, 72, 72, 144, 216, 288, 0], "a higher phase is later"
+    assert r["recipe"]["settings"] == {"PhaseFromX": 360, "PhaseToX": 0, "XWings": 2, "SpeedFromX": 15}
     assert r["line"] == 1 and "warnings" not in r
 
 
@@ -122,6 +123,20 @@ def test_a_line_in_a_new_part(recipes, stage):
     assert (1, "Dimmer") not in cooked(recipes, 1, 5), "the part behind takes the values over"
     call(server.ma3_delete_recipe, 5, 1, part=1, override=True)
     assert len(cooked(recipes, 1, 5)) == 40, "they come back"
+
+
+def test_values_by_hand_make_room_for_a_new_line(recipes, stage):
+    before = state(recipes)
+    r = call(server.ma3_set_recipe, 1, "Spots", "1.1", override=True)
+    assert set(cooked(recipes, 1, 1).values()) == {(50, None, None)} and "10 values that were stored" in r["warnings"][0]
+    call(server.ma3_undo_change, r["change_id"])
+    assert state(recipes) == before
+
+
+def test_values_by_hand_over_a_line_stay_when_a_setting_changes(recipes, stage):
+    recipes.sequence(1).cue(5).part(0).values[recipes.ui(1, "Dimmer")] = Value(33.0, active=False)
+    r = call(server.ma3_set_recipe, 5, line=1, wings=2, override=True)
+    assert "warnings" not in r and recipes.cue_values(1, 5)[1, "Dimmer"] == 33
 
 
 def test_later_cues_are_named(recipes):
@@ -332,6 +347,8 @@ def test_undo_of_a_phaser_that_was_changed_or_is_used(recipes):
     call(server.ma3_set_recipe, 20, "PARs", "21.40")
     e = error(server.ma3_undo_change, done["change_id"], override=True)
     assert e.code == "in_use" and "sequence 1 cue 20" in e.message
+    call(server.ma3_set_recipe, 20, line=1, wings=2, override=True)
+    assert "Backups" in str(call(server.ma3_undo_change, done["change_id"], dry_run=True)["warnings"])
     assert 40 in presets(recipes) and "cue 20" in call(server.ma3_undo_change, done["change_id"], dry_run=True)["would_stop"]
 
 
