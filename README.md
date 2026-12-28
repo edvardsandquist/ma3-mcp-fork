@@ -1,194 +1,348 @@
 # MA3-MCP
 
-> ⚠️ **Prototype / Proof of Concept**  
-> This project is an experimental implementation demonstrating AI-assisted lighting control via MCP.
-> It is not intended for production use. Use at your own risk.
+An MCP server that lets an AI agent work in a grandMA3 show **next to the person who is programming it**.
 
-MCP server for controlling grandMA3 lighting consoles via AI assistants (Claude Desktop, VS Code Copilot, etc.).
+This is a fork of [Pahegi/ma3-mcp](https://github.com/Pahegi/ma3-mcp). The tools kept their names and
+arguments. What changed is how they work: an agent builds cues without touching the stage, checks what was
+really stored, and stops before it gets in the way of the operator.
 
-## Features
+> ⚠️ **Not tried on a real console yet.** So far it was only tested with a simulated grandMA3
+> ([how](#development)). Do the [live check](#check-it-on-your-console-first) on a rig that nobody needs before
+> you use it in a show. Use it at your own risk.
 
-- Execute MA3 console commands directly
-- Control fixtures (dimmer, color, position, gobo, etc.)
-- Store and manage cues with timing and triggers
-- Playback control (Go, Back, Off, etc.)
-- Executor fader and button control
-- Query sequences, cues, and programmer contents
-- Read DMX output
-- Group support with batch operations
+## How the show is protected
 
-## Project Structure
+| What could go wrong | What happens |
+|---|---|
+| An edit is visible on stage | Cues are built in Preview, which has a programmer without output. The live programmer is not used. |
+| The agent starts something | Playback, faders and raw commands are locked until you [unlock them at the console](#at-the-console). The plugin enforces this, not the agent. |
+| "Cue stored", but the cue is empty | Every cue is read back and compared with what it should hold, links to presets included. |
+| MA3 does not answer | The error says whether the command was never sent or may still run, and `ma3_check_command` finds out what became of it. No command runs twice, and nothing runs that was written before the plugin was started. |
+| The agent overwrites your work | It has to read a cue before it changes it. If you changed the cue since then, the edit stops. |
+| The cue on stage changes | An edit stops if it reaches the running cue, also by tracking or through a second sequence with the same cues, or if it changes which cue starts by itself next. It only goes on when that was explicitly allowed. |
+| The edit was a mistake | Before values change or a cue is deleted, the old cue is copied to the sequence "MCP Backup". Old names, times and triggers are in the change log. `ma3_undo_change` takes back what the change did and nothing else. It stops if you worked on the same things after that. |
+| Values are left behind | The Preview programmer is cleared after every edit, also after an error. If the console stops in the middle, the next edit waits for `ma3_recover`. |
+| Two agents work at the same time | They take turns, and only one of them can use the live programmer. |
+| The plugin runs at your station by mistake | It runs on one station only, and it stops changing things when somebody else logs in there. |
+| Another show is opened | The next change is refused, and the agent is told which show is open now. What it had read before does not count any more. |
 
+## Set up
+
+### 1. A user for the agent
+
+Agents work as the user who is logged in at the station where the plugin runs. Give that station a user of its own
+**with a user profile of its own** ([manual](https://help.malighting.com/grandMA3/2.5/HTML/user_create.html)). The users
+that come with a new show all have the same profile.
+
+Programmer, selection and Preview belong to the profile. With a shared one, an agent would clear and store what somebody
+else is working on. In a session it therefore cannot program anything, or send raw commands, while another user has the
+same profile. If you are certain that nobody works as that other user, you can allow it:
+
+```text
+SetGlobalVariable "MCP_SHARED_PROFILE" "yes"
 ```
-ma3_mcp/
-├── config.py      # Configuration management
-├── ma3_comm.py    # File-based IPC with grandMA3
-├── server.py      # MCP tools (@mcp.tool() definitions)
-└── __init__.py
 
-plugin/
-├── mcp_server.lua    # grandMA3 Lua plugin
-└── MCP Server.xml    # Plugin configuration
-```
+### 2. The plugin
 
-## Quick Start
+1. Copy it into the folders of grandMA3 on that station:
 
-### 1. Install Python Dependencies
+   ```bash
+   cp .env.example .env     # only needed when the paths are not the usual ones
+   ./deploy.sh --copy
+   ```
+
+   By hand: `plugin/mcp_server.lua` and `plugin/MCP Server.xml` go to
+   `MALightingTechnology/gma3_library/datapools/plugins/mcp_server/`, and `MCP Server.xml` also to
+   `.../datapools/plugins/`.
+
+2. Import it into the show, once, as a user with Admin or Setup rights. Take any free number instead of 1, or edit an
+   empty field of the plugin pool and tap *Import*.
+
+   ```text
+   Import Plugin Library "MCP Server.xml" At Plugin 1
+   ```
+
+3. Start it at the station of the agent, logged in as the agent's user, and not at your own station. Do this again
+   whenever the show was loaded.
+
+   ```text
+   Plugin "MCP Server"
+   ```
+
+4. Make yourself a stop button. This stores four macros from number 901 on, one for each [mode](#at-the-console). They
+   work on every station. Take another number if these are not free.
+
+   ```text
+   Plugin "MCP Server" "macros=901"
+   ```
+
+### 3. The MCP server
+
+It needs Python 3.11 or newer and [Poetry](https://python-poetry.org).
 
 ```bash
-poetry install
+poetry install --without dev
 ```
 
-### 2. Deploy the Lua Plugin to MA3
-
-Copy `.env.example` to `.env` and configure your paths:
+Put the name of the agent's user into `.env`. If somebody starts the plugin at the wrong station, nothing is run:
 
 ```bash
-cp .env.example .env
-# Edit .env with your MA3 installation path
+MA3_USER=MCP
 ```
 
-Then deploy:
+**Claude Code**
 
 ```bash
-./deploy.sh
+claude mcp add grandMA3 -- poetry -C /path/to/ma3-mcp-fork run ma3-mcp
 ```
 
-Or manually copy `plugin/mcp_server.lua` to your MA3 plugins folder:
-- **macOS**: `~/MALightingTechnology/gma3_X.X.X/shared/resource/lib_plugins/mcp_server/`
-- **Windows**: `%USERPROFILE%\MALightingTechnology\gma3_X.X.X\shared\resource\lib_plugins\mcp_server\`
-
-### 3. Start the Plugin in MA3
-
-1. In MA3, go to **Menu → Plugins**
-2. Create or select the "MCP Server" plugin
-3. Start the plugin (it will poll for commands in the background)
-
-### 4. Configure Your AI Assistant
-
-**For VS Code (GitHub Copilot):**
-
-The workspace settings are already configured. Just open the project in VS Code.
-
-**For Claude Desktop:**
-
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+**Claude Desktop**, in `claude_desktop_config.json`
 
 ```json
 {
   "mcpServers": {
     "grandMA3": {
       "command": "poetry",
-      "args": ["run", "python", "-m", "ma3_mcp.server"],
-      "cwd": "/path/to/MA3-MCP"
+      "args": ["-C", "/path/to/ma3-mcp-fork", "run", "ma3-mcp"]
     }
   }
 }
 ```
 
-## Configuration
+**VS Code**: open this folder, the settings are included.
 
-All configuration is done via environment variables. Copy `.env.example` to `.env`:
+Then ask the agent to call `ma3_status` and `ma3_whoami`. They show the mode, and the user, station and show file it
+works with.
+
+### When the console is another computer
+
+Server and plugin talk through files in one folder: `/Users/Shared/MA3` on a Mac, `C:/ProgramData/MA3` on Windows.
+Share that folder on the station that runs the plugin, connect to it where the MCP server runs, and name it in `.env`:
 
 ```bash
-# IPC paths (defaults work for most setups)
-MA3_IPC_DIR=/Users/Shared/MA3
-
-# Plugin deployment path
-MA3_PLUGIN_DIR=~/MALightingTechnology/gma3_2.3.2/shared/resource/lib_plugins/mcp_server
-
-# OSC reload settings
-MA3_OSC_HOST=127.0.0.1
-MA3_OSC_PORT=8000
+MA3_IPC_DIR=/Volumes/MA3
 ```
 
-### Platform Defaults
+Whoever can write to that folder can control the console within the current mode, so do not share it with everybody.
 
-| Platform | IPC Directory | 
-|----------|---------------|
-| macOS    | `/Users/Shared/MA3/` |
-| Windows  | `C:/ProgramData/MA3/` |
+## At the console
 
-## Communication Architecture
+You decide what agents may do, and they cannot raise it themselves. This works on every station in the session, also
+while an agent is working:
 
-Uses file-based IPC for reliable cross-process communication:
+| Mode | Command | Agents may |
+|---|---|---|
+| off | `SetGlobalVariable "MCP_MODE" "off"` | do nothing. A running edit stops and cleans up. |
+| read | `SetGlobalVariable "MCP_MODE" "read"` | look at everything |
+| program | `SetGlobalVariable "MCP_MODE" "program"` | also change cues, use their own programmer and assign free executors. **This is the default.** |
+| full | `SetGlobalVariable "MCP_MODE" "full"` | also run playback, move faders and send any command |
 
+In every mode they can clear their own live programmer, so that nothing of theirs has to stay on stage. The mode is saved
+with the show, except that "full" goes back to "program" when the plugin is started.
+
+At the station of the agent:
+
+| Command | |
+|---|---|
+| `Plugin "MCP Server" "status"` | version, mode, user, last change |
+| `Plugin "MCP Server" "stop"` | stops the plugin |
+| `Plugin "MCP Server" "dir=<folder>"` | starts it with another exchange folder |
+
+- For every edit that station switches to Preview for a moment. Do not work there by hand meanwhile. If `Oops` answers
+  "Not possible at the moment", an edit is running: try again when it is done.
+- All changes are printed in the command line history and written to `mcp_changes.log` in the exchange folder.
+- The copies in "MCP Backup" (sequence 9900 or the next free number) add up. You can delete the sequence at any time;
+  changes from before that cannot be undone any more.
+- If the agent says that it needs `ma3_recover`, an edit was interrupted. Its values are in the Preview programmer of
+  the agent's user and do nothing on stage.
+
+## Tools
+
+Agents get the rules for these tools from the server: read first, prefer presets, build cues in Preview, leave the live
+programmer alone. `sequence=0` means the sequence that is selected at the station of the agent.
+
+**Change cues without touching the stage**
+
+| Tool | |
+|---|---|
+| `ma3_apply_preset_to_cue` | Put a preset into a cue. The cue stays linked to the preset. |
+| `ma3_set_cue_values` | Put attribute values into a cue. |
+| `ma3_program_cues` | Build several cues, or one with several looks or parts, in one go. |
+| `ma3_set_cue_timing` | Times and name. |
+| `ma3_set_cue_trigger` | Go, Time, Follow, Sound or BPM. |
+| `ma3_delete_cue` | Delete a cue, with a backup. |
+| `ma3_get_change_log` | What was changed through this server. |
+| `ma3_undo_change` | Take back one of these changes. This works for an undo, too. |
+
+With `dry_run=True` a change is only checked: the result shows what would happen, and which later cues would look
+different because of tracking. With `cue_only=True` the first three keep the next cue as it is, and with it the ones
+behind it. If one of those looks different all the same, for example because of a tracking distance, the result says so.
+
+**State**
+
+| Tool | |
+|---|---|
+| `ma3_status` | Is the console there, which mode, does something need attention? |
+| `ma3_whoami` | User, profile, station, session, and who shares the profile. |
+| `ma3_check_command` | What became of a command after a timeout. |
+| `ma3_recover` | Clean up after an interrupted edit. |
+
+**Read the show**
+
+| Tool | |
+|---|---|
+| `ma3_get_sequence_overview` | The cues of a sequence, or a range of them. |
+| `ma3_get_cue_values` | The fixture values stored in a cue, on request with everything that tracks in. |
+| `ma3_get_cue_contents` | Name, times, trigger, command and parts of a cue. |
+| `ma3_get_sequence_status`, `ma3_get_current_cue` | Is it running, and in which cue? |
+| `ma3_list_presets`, `ma3_get_preset_usage` | Presets, and the cues that use one. |
+| `ma3_list_groups`, `ma3_list_fixtures`, `ma3_list_attributes` | What there is to work with. |
+| `ma3_get_attribute`, `ma3_get_fixture_value`, `ma3_get_fixture_status` | Programmer values and DMX output of a fixture. |
+| `ma3_list_executors` | What is on the executors of a page. |
+| `ma3_query`, `ma3_get_property`, `ma3_get_all_properties`, `ma3_list_children` | Any other object. |
+
+**Live programmer: visible on stage at once**
+
+| Tool | |
+|---|---|
+| `ma3_select`, `ma3_get_selection` | Select fixtures. |
+| `ma3_set_attribute`, `ma3_set_attribute_single`, `ma3_set_color`, `ma3_set_position` | Set values. |
+| `ma3_list_programmer`, `ma3_list_programmer_detailed` | Every value in it, whether the fixture is selected or not. |
+| `ma3_store_cue`, `ma3_store_cue_part` | Store it, then read the cue back. |
+| `ma3_clear_programmer` | Clear it. |
+
+**Executors and playback**
+
+| Tool | |
+|---|---|
+| `ma3_assign_to_executor`, `ma3_label_executor` | Stops when something else is on the executor. A label renames the sequence itself. |
+| `ma3_playback`, `ma3_goto_cue`, `ma3_executor_go`, `ma3_executor_fader` | Need the mode "full". |
+| `ma3_command` | Raw commands. Selecting, `At` and `ClearAll` always work, everything else needs the mode "full". |
+
+## Settings
+
+Environment variables, or a file `.env` in this folder ([example](.env.example)):
+
+| Name | Default | |
+|---|---|---|
+| `MA3_IPC_DIR` | `/Users/Shared/MA3`, `C:/ProgramData/MA3` | Exchange folder, as seen from the MCP server |
+| `MA3_USER` | | The MA3 user that agents work as. With any other user nothing is run. |
+| `MA3_TIMEOUT` | `5` | Seconds without a sign of life from the console before a tool gives up |
+| `MA3_CLIENT_NAME` | name of the MCP client | Name in the change log |
+| `MA3_PLUGIN_DIR`, `MA3_LIBRARY_DIR` | in `~/MALightingTechnology`, newest version | For `deploy.sh`: where the plugin is copied to |
+| `MA3_PLUGIN_NAME` | `MCP Server` | For `deploy.sh`: its name in the plugin pool |
+| `MA3_OSC_HOST`, `MA3_OSC_PORT` | `127.0.0.1`, `8000` | For `deploy.sh`: OSC input of the station that runs it |
+
+## Check it on your console first
+
+The simulation in the tests follows the manual, and
+[measurements on onPC 2.5.1](https://github.com/bdstark/gma3-mcp) with a single user. These things could not be
+confirmed that way. The first one matters most, because everything else builds on it:
+
+- Preview of one user is invisible for everybody else, and does not disturb what they have in Preview.
+- The console shows an agent the programmer values of other users, or it does not. If it does, there may be a way to
+  tell them apart.
+- A cue is read back exactly as it was stored, and a copied cue holds everything the original did.
+- "Cue Only" keeps the next cue as it was, also when the edit adds an attribute that the sequence did not use before.
+- Release, tracking breaks and tracking distances are read as the console means them, and the console writes the old
+  values into a cue with a break.
+- The plugin runs on the station where it was started.
+
+The live check tries all of this. It asks for the name of the show before it starts. Then it puts a few dimmers into
+Preview, and stops if anything on stage follows. From there on it works in a sequence of its own (9990, which must be
+free), compares the DMX output before and after every step, and deletes its cues at the end. Release and tracking
+distances are only tried in the [mode](#at-the-console) "full". With `--operator` it also tells the person at the other
+station what to type.
+
+```bash
+poetry run python -m ma3_mcp.test_endpoints                       # explains the options, does nothing
+poetry run python -m ma3_mcp.test_endpoints --live                # step by step
+poetry run python -m ma3_mcp.test_endpoints --live --operator     # with somebody at the other station
 ```
-MCP Client (Python)                    grandMA3 (Lua Plugin)
-       │                                       │
-       ├── Write command ──────────────────────┤
-       │   mcp_command.txt                     │
-       │                                       ├── Poll & Execute
-       │                                       │
-       ├── Read response ◄─────────────────────┤
-           mcp_response.txt                    │
-```
 
-## Available Tools
+The results are in `ma3_live_check.json`, with the raw data that is needed to adapt the plugin if your console behaves
+differently. The file contains names from your show.
 
-### Fixture Control
-- `ma3_list_fixtures` - List all patched fixtures
-- `ma3_select` - Select fixtures by ID, range, or group
-- `ma3_set_attribute` - Set attribute on selection
-- `ma3_set_color` - Set RGB color on selection
-- `ma3_set_position` - Set pan/tilt on selection
+## What it cannot do
 
-### Cue Management
-- `ma3_store_cue` - Store cue with timing and name
-- `ma3_store_cue_part` - Store cue part for complex timing
-- `ma3_set_cue_timing` - Modify existing cue timing
-- `ma3_set_cue_trigger` - Set cue trigger mode (Go/Time/Follow)
-- `ma3_delete_cue` - Delete a cue
-- `ma3_goto_cue` - Jump to a specific cue
+- **Say whose values are in the live programmer**, if the console shows values of other users too. They are marked
+  "unknown". That is why cues are not built there.
+- **Notice every change of a cue.** It compares values, presets, name, times, trigger, command, and how the values
+  track, but not notes, for example.
+- **Foresee everything that reaches the stage.** It follows tracking, but not Move in Black: an edit to a later cue can
+  still move dark fixtures now. Where it cannot know what the console will do, it stops and says that the edit "could"
+  change something. The filter of a tracking break is such a case. There is one blind spot: somebody starts a sequence
+  again, in the cue where it was last, in the very frame in which a cue of it is stored.
+- **Take back what MA3 adds to a cue with a tracking break.** When something in front of such a cue changes, MA3 writes
+  the old values into it, so that it looks as before. The result names the cue (`kept_by_break`), and an undo leaves these
+  values there.
+- **Store phasers from plain values.** Use a preset for that.
+- **Undo everything.** Changes to cues can be undone. Raw commands, executors and names of sequences cannot.
+- **Check raw commands.** They are not verified, backed up or logged.
 
-### Playback Control
-- `ma3_playback` - Control sequence (go, back, off, top)
-- `ma3_executor_fader` - Set executor fader level
-- `ma3_executor_go` - Trigger executor actions
-- `ma3_assign_to_executor` - Assign sequence to executor (with optional name)
-- `ma3_label_executor` - Set or change executor label/name
+## Coming from the original version
 
-### Inspection Tools
-- `ma3_get_sequence_overview` - List all cues in a sequence
-- `ma3_get_cue_contents` - Get cue details and timing
-- `ma3_get_fixture_status` - Get fixture programmer/output values
-- `ma3_list_programmer_detailed` - Detailed programmer contents
-
-### Query Functions
-- `ma3_query` - Query any MA3 object
-- `ma3_get_property` - Get object property
-- `ma3_get_all_properties` - Get all properties as JSON
-- `ma3_list_children` - List object children
+- Install the plugin and the server together. Each of them refuses to work with an old counterpart.
+- In a folder where the original version was installed, run `poetry lock` before `poetry install`.
+- The old plugin has no stop command. Delete it from the pool, import the new one, save the show, load it again, then
+  start the plugin.
+- Agents cannot program in a session while their user shares a profile with [another user](#1-a-user-for-the-agent).
+- Existing cues must be read before they are changed, or the call needs `override=True`.
+- An argument that a tool does not have is refused. Before, it was ignored.
+- Without a sequence number, `ma3_get_cue_contents`, `ma3_get_sequence_status` and `ma3_get_sequence_overview` now use the
+  selected sequence like all other tools. That was sequence 1 before. `ma3_playback` still uses sequence 1.
+- Problems are errors now, not texts that look like a result.
+- In Python, `cmd()` is still there and raises `MA3Error`. `send()` is gone.
 
 ## Development
 
-### Deploy Changes
-
-Use the deploy script to copy the Lua plugin and reload:
-
-```bash
-./deploy.sh
+```
+ma3_mcp/
+├── server.py           the tools
+├── ma3_comm.py         requests, answers, and the lock between several clients
+├── render.py           puts values into a readable form
+├── config.py           settings
+├── errors.py           MA3Error
+└── test_endpoints.py   the live check
+plugin/
+├── mcp_server.lua      runs inside grandMA3 and does the work
+└── MCP Server.xml      for the import
+tests/
+├── fake_ma3.py         the simulated console
+└── test_*.py
 ```
 
-This will:
-1. Copy `plugin/mcp_server.lua` to MA3
-2. Send OSC command to reload the plugin
+```bash
+poetry install
+poetry run pytest                   # never talks to a console
+MA3_LUA=5.4 poetry run pytest       # with the Lua of earlier console versions
+```
 
-### VS Code Integration
+The tests run the real plugin in Lua against `fake_ma3.py`, which has several users, programmers, Preview, tracking,
+playback and stage output. Where it is not known how a real console behaves, they run with every variant.
 
-The project includes VS Code settings for:
-- MCP server configuration
-- Terminal profiles for MA3 Command Line and System Monitor
-- Auto-approve for deploy script
+`./deploy.sh` copies the plugin, reloads all plugins over OSC and starts it again. That interrupts every plugin in the
+show, so ask first. It only works for a plugin that is set to *Installed*
+([forum](https://forum.malighting.com/forum/thread/68211-grandma3-vscode-workflow/)).
 
-### Plugin Reload Setup
+### How server and plugin talk
 
-For the deploy script to hot-reload the plugin, you need to configure the plugin correctly in MA3.
-See this forum thread for detailed instructions:
-- [grandMA3 VSCode Workflow](https://forum.malighting.com/forum/thread/68211-grandma3-vscode-workflow/)
+| File in the exchange folder | |
+|---|---|
+| `mcp_command.txt` | One request, with its length and a checksum. The plugin takes it and empties the file. If nobody takes it in time, the server removes it, so that it does not run later. |
+| `mcp_response.txt` | The answer. During a long edit it shows every second that the plugin is still working. |
+| `mcp_client.lock` | The MCP client whose turn it is. |
+| `mcp_plugin.txt` | The station that runs the plugin. |
+| `mcp_state.json` | Not empty while an edit is in Preview, for `ma3_recover`. |
+| `mcp_changes.log` | One line of JSON before and after every change. |
+
+Notes about the Lua API and traps of the console are in
+[.github/copilot-instructions.md](.github/copilot-instructions.md).
 
 ## License
 
-This project is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-or-later).
+[GNU Affero General Public License v3.0 or later](LICENSE), like the
+[original](https://github.com/Pahegi/ma3-mcp) by Paul Hermann.
 
-If you run a modified version of this software to provide a service over a network, you must make the complete corresponding source code available to the users of that service.
+If you run a modified version of this software to provide a service over a network, you must make the complete
+corresponding source code available to the users of that service.

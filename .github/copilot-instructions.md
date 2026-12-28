@@ -1,23 +1,98 @@
+# Working on this project
+
+Structure, setup and the files that server and plugin exchange are described in [README.md](../README.md).
+
+## Rules
+
+- **Never touch a console.** `poetry run pytest` is offline. `python -m ma3_mcp.test_endpoints --live` and `./deploy.sh`
+  reach a real show, so run them only when the user says that the rig is free.
+- **The work is done in the plugin.** A tool in `server.py` calls one operation of `plugin/mcp_server.lua`:
+  `operation(name, level, what, run)`. The level is the mode that it needs. "off" and "read" must not change anything.
+- **Cues are built in Preview** (`Preview.run`), never in the live programmer. Only tools whose description starts with
+  "LIVE" may change the stage.
+- **MA3 answers "OK" even when nothing happened.** After a change read back what the console really has, and `fail()` when
+  it is something else. Send commands with `ctx:cmd()`: it checks the mode, the user and Preview before each one.
+- **Long scans call `ctx:work()`**, so that the console keeps running and the operator can stop them.
+- **What is not known about the real console** goes into `Quirks` in `tests/fake_ma3.py`, and the tests run both ways.
+- **A new tool that sends commands gets a line in `tests/test_faults.py`.** There MA3 ignores or refuses each of the
+  commands once, and the tool has to notice. For an edit (`EDITS`) the plugin is also killed after each command.
+- The plugin has to load with Lua 5.4 and 5.5: `MA3_LUA=5.4 poetry run pytest`.
+
+## How an edit is checked
+
+In `plugin/mcp_server.lua`, in the order in which an edit goes through them:
+
+1. **`Cue.guard`** compares the cue with the fingerprint of what the client has read (`Connection.remember` in
+   `ma3_comm.py`). An answer that contains a cue teaches the client its fingerprint. An entry without one makes it forget
+   the cue, for example the next one after Cue Only.
+2. **`Backup.copy`** copies the old cue and compares the copy.
+3. **`Preview.run`** builds the look in Preview, and cleans up whatever happens. Before that it writes a note to
+   `mcp_state.json`, for `ma3_recover`.
+4. **`Stage.ready`** is the last look before every command that changes a cue: is everything still as this request knows
+   it, and would the command change the stage now? The console waits from there on, so the command has to follow without a
+   pause. Otherwise the operator could still get in between.
+5. **`Edit.verify`** reads the cue back. `withoutOthers` keeps what somebody else did in the same moment out of the change
+   log, so that an undo does not throw it away.
+
+What reaches the running cue is worked out with a **`Book`**: a sequence written down as pages, one for each cue. An edit is
+a list of steps, and `Book.apply` returns the sequence after one of them, together with what MA3 does by itself: Cue Only
+writes into the next cue, and a tracking break gets the old values. `Book.differences` and `Book.later` compare how the cues
+look before and after.
+
+Some things cannot be read from the console, like the filter of a tracking break. **`Book.ways`** lists how they may be
+meant. An edit is only harmless when it is in all of these ways. If just one of them changes something, the message says
+"could" instead of "would". A step that the console perhaps does, like losing the Release of a copied cue, is marked
+`perhaps`.
+
+An **undo** is planned first (`planUndo`), then judged like an edit with all of its steps, and done one command after the
+other (`doUndo`). No state in between may change the stage either.
+
+## Traps
+
+Measured on onPC 2.5.1 by [bdstark/gma3-mcp](https://github.com/bdstark/gma3-mcp) or taken from the manual:
+
+- After a `Store` the values in the programmer are not active any more. A second `Store` answers OK and writes an empty cue.
+- `Store`, `Delete`, `Copy`, `Assign`, `Import` and some others can open a window, which blocks the plugin until somebody
+  answers it. They need `/NoConfirmation` at the end. The manual does not list this option for `Move`, `Update` and
+  `Export`. `SaveShow` takes it for a new name of the show, and opens a window to ask about that.
+- A cue holds each attribute of a fixture only once, so a store into one part takes it out of the other parts. The property
+  "Allow Duplicates" of the cue changes that.
+- `/CueOnly "On"` does not protect the next cue from attributes that are new in the sequence. `"OnDefaultNew"` does. Neither
+  protects the cues behind it, which can change when a tracking distance ends there.
+- `Release` of a cue: nothing from earlier cues tracks into it. The setting "Release First Cue" of the sequence does the same
+  for whichever cue is the first, which then reads `<Yes>`.
+- `TrackingDistance` of a part is the number of the last cue that its values track into, or `Δ+2` for "2 more than its own
+  number". Behind that cue the value from before comes back.
+- `Break` of a cue: edits of earlier cues do not get past it, because MA3 writes the old values into this cue. It can have a
+  filter or a world, which the Lua API does not tell. Without a break it reads `#FFFFFFFFFFFFFFFF`.
+- A trigger on the OffCue switches the sequence off after its last cue, also when "Wrap Around" is on.
+- Sequences can share their cues (`Assign Sequence 1 At Sequence 2`), and no property tells that. `Stage` compares them.
+- Right after a `Go`, `HasActivePlayback()` can still say no while `CurrentCue()` is the new cue already.
+- `Oops` answers "Not possible at the moment" while an undo group is open. Close it also after an error (`ctx:closeUndo()`).
+- `Preview On` switches to another programmer with a selection of its own (`CurrentEnvironment().name`). `Blind On` does not.
+- `GetProgPhaser` can return values of other users. `mask_active_value` tells whether a value would be stored. Bit 64 of
+  `mask_active_phaser` is no sign of that: it may stay after a store.
+- `Fixture 5` adds to the selection as long as no value is active, and replaces it otherwise. A command with both
+  fixtures and cells (`Fixture 1 + 201.1`) is refused.
+- Patch indices, UI channel indices and fixture IDs are three different numbers. Indices start at 0.
+- The `no` of a cue is its number times 1000. Times are texts like `1m04.00`, or `1:04.00`, or with frames instead of
+  hundredths: the user profile decides (`Obj.seconds`). An out time that follows the in time reads `CueTiming`.
+- `ObjectList` with a range of pages or executors hangs onPC. Go through the children instead.
+- An executor has no name. `Label Page 1.201` renames the sequence that is on it.
+- The console removes `\ " $ & * ? , . ; ^ { } | ~` from names, and replaces `$name` in a command by a variable.
+- `handle:Set()` is not part of an undo group, `Cmd(text, undo)` is.
+- The first argument of `Printf` and of `Cmd` is a format, so a `%` in a name raises an error. Use `Printf("%s", text)`,
+  and send commands with `ctx:cmd`, which takes care of it.
+- `lower()` and classes like `%s` and `%a` depend on the language settings of a Mac and can split letters like `ö`.
+- Every call of a plugin shares `_G`, and the console runs Cleanup after each of them, also while the loop of another call
+  goes on. `_G` survives `ReloadAllPlugins` and `LoadShow`. `LoadShow` ends the loop, `ReloadAllPlugins` does not.
+
+---
+
 # grandMA3 Lua Plugin API Reference
 
-> **Version**: grandMA3 2.0  
-> **Lua Version**: 5.4.4  
-> **Source**: https://help.malighting.com/grandMA3/2.0/HTML/plugins.html
-
-## Project Structure
-
-```
-ma3_mcp/
-├── server.py      # MCP tools (@mcp.tool() definitions)
-├── ma3_comm.py    # File-based IPC (send/cmd functions)
-└── __init__.py
-
-plugin.lua         # grandMA3 Lua plugin (command dispatcher)
-```
-
-Communication uses file IPC:
-- Commands: `/Users/Shared/MA3/mcp_command.txt`
-- Responses: `/Users/Shared/MA3/mcp_response.txt`
+> Written for grandMA3 2.0 with Lua 5.4.4. Version 2.5 has more, see the
+> [current manual](https://help.malighting.com/grandMA3/2.5/HTML/plugins.html).
 
 ---
 
@@ -113,7 +188,8 @@ Printf("Native: " .. seqHandle:AddrNative())
 | `SelectedSequence()` | Get selected sequence | Handle |
 | `MasterPool()` | Get master pool | Handle |
 
-**⚠️ WARNING**: `Root()` causes "UI functionality out of non-UI thread" error in Timer/background plugins!
+**⚠️ WARNING**: `Root()` causes "UI functionality out of non-UI thread" error in functions that are called by `Timer()`.
+It works in this plugin, which runs in a loop with `coroutine.yield()`.
 
 ### Object Query
 
@@ -349,7 +425,7 @@ end
 
 ### Get Object by Address (Alternative to Root())
 ```lua
--- Don't use Root() in timer plugins!
+-- Don't use Root() in functions that are called by Timer()!
 -- Use ObjectList or FromAddr instead
 local fixtures = ObjectList("Fixture 1")
 if fixtures and #fixtures > 0 then
@@ -395,7 +471,7 @@ end
 ## Important Notes for MCP Plugin
 
 ### Thread Restrictions
-When running in a Timer or background context (like our MCP polling plugin):
+In a function that is called by `Timer()` (the MCP plugin runs in a loop of its own instead, where `Root()` works):
 
 1. **❌ DON'T USE**:
    - `Root()` - Causes "UI functionality out of non-UI thread" error
@@ -473,6 +549,9 @@ end
 ---
 
 ## Cue Storage, Timing, and Triggers
+
+> These are the commands of the console, for reference. On the live programmer they change the stage. In this project cues
+> are built in Preview and read back, see [Rules](#rules).
 
 ### 💡 Best Practice: Always Name Cues Descriptively!
 Cue names should describe the scene, not just be numbers. Good examples:
