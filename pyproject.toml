@@ -17,6 +17,14 @@ mcp = "^1.26.0"
 [tool.poetry.group.dev.dependencies]
 black = "^26.1.0"
 ruff = "^0.14.14"
+pytest = "^9.0"
+pytest-timeout = "^2.4"
+lupa = "^2.9"  # runs the Lua plugin in the tests, also with Lua 5.5
+
+[tool.pytest.ini_options]
+# Only the tests with the fake console. ma3_mcp/test_endpoints.py talks to a real one.
+testpaths = ["tests"]
+timeout = 60
 
 [tool.poetry.scripts]
 ma3-mcp = "ma3_mcp.server:main"
