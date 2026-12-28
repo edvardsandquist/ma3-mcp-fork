@@ -35,6 +35,11 @@ when other users have the profile of theirs. When nobody works as one of those u
 
   SetGlobalVariable "MCP_SHARED_PROFILE" "yes"
 
+Changes that reach the whole rig or the whole show (addresses, adding and deleting fixtures,
+cloning) need a second permission next to the mode. It ends when the plugin is started:
+
+  SetGlobalVariable "MCP_SETUP" "yes"
+
 Runs with Lua 5.4 and 5.5, written for grandMA3 2.5.
 Original plugin: https://github.com/Pahegi/ma3-mcp
 SPDX-License-Identifier: AGPL-3.0-or-later
@@ -410,6 +415,33 @@ do
     end
 end
 
+-- A second permission, for what reaches the whole rig or the whole show: addresses, the patch, cloning.
+-- The mode counts as well. The operator gives it for the time of the setup, and never the agent.
+local Setup = {}
+do
+    local VARIABLE = "MCP_SETUP"
+
+    function Setup.allowed()
+        local ok, v = pcall(function() return GetVar(GlobalVars(), VARIABLE) end)
+        return ok and lower(trim(v or "")) == "yes"
+    end
+
+    -- From here on this request needs the permission. Ctx:check looks again before every command.
+    function Setup.require(ctx, what)
+        ctx.setup = what or ctx.setup
+        if Setup.allowed() then return end
+        fail("locked", "The operator has not unlocked changes to the whole rig, so " .. tostring(ctx.setup)
+            .. " was not run. Only the person at the console can change this: SetGlobalVariable \"" .. VARIABLE .. "\" \"yes\".",
+            { mode = Mode.get(), needs = "setup" })
+    end
+
+    -- It never outlasts the start of the plugin: it is saved with the show file.
+    function Setup.reset()
+        if Setup.allowed() then pcall(function() SetVar(GlobalVars(), VARIABLE, "no") end) end
+        if Setup.allowed() then pcall(function() Cmd('SetGlobalVariable "' .. VARIABLE .. '" "no"') end) end
+    end
+end
+
 
 -- =============================================================================
 -- ONE STATION, ONE USER
@@ -730,6 +762,7 @@ do
                 .. "\", so I stopped. Read what you want to change again before you go on.")
         end
         Mode.require(self.level, "the rest of this")
+        if self.setup then Setup.require(self) end
     end
 
     -- Waits until test() is true. Returns whether it became true.
@@ -4112,6 +4145,136 @@ end
 
 
 -- =============================================================================
+-- OTHER OBJECTS THAN CUES
+-- =============================================================================
+
+-- Changes to properties of fixtures, groups, presets, sequences and so on, with a line in the change
+-- log and an undo. Cues have their own way, see Edit.
+--
+-- On onPC 2.5.1 the command Set X Property "P" "v" is one step for Oops. Handle:Set changes the same
+-- property, but Oops does not know about it.
+local Thing = {}
+do
+    -- Properties as the console shows them where they can be edited: { PosX = "-2.800" }
+    function Thing.read(h, names)
+        local out = {}
+        for _, name in ipairs(names) do out[name] = Obj.text(h, name) or "" end
+        return out
+    end
+
+    -- "2.5" and "2.500" and "   2.50" are the same.
+    function Thing.same(a, b)
+        a, b = trim(a or ""), trim(b or "")
+        local x, y = tonumber(a), tonumber(b)
+        if x and y then return math.abs(x - y) <= 0.0051 end
+        return a == b
+    end
+
+    -- Sets one property with a command and reads it back.
+    --   address: "Fixture 41";  value: what a person would type
+    function Thing.set(ctx, address, h, name, value)
+        value = tostring(value)
+        if value:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in \"" .. name .. "\".") end
+        ctx:cmd("Set " .. address .. ' Property "' .. name .. '" "' .. value .. '"', true)
+        local now = Obj.text(h, name) or ""
+        if not Thing.same(now, value) then
+            fail("not_applied", "MA3 said OK, but " .. name .. " of " .. address .. " is \"" .. now .. "\" and not \"" .. value .. "\".")
+        end
+        return now
+    end
+
+    -- Makes one change: one step for Oops, one entry in the change log, also when it fails in the middle.
+    --   entry: { kind =, summary =, items = }   run(entry) does the work and can add to the entry
+    function Thing.change(ctx, entry, run)
+        ctx:openUndo("MCP: " .. tostring(entry.summary):sub(1, 60))
+        Log.begin(ctx, entry)
+        local ok, result = pcall(run, entry)
+        ctx.cleaning = true -- only the log and the answer are missing
+        Log.close(ctx, entry, ok, result)
+        return result, entry.id
+    end
+
+    -- Changes with kind "props" can be undone as they are. Their items are
+    --   { address = "Fixture 41", before = { PosX = "-2.800" }, after = { PosX = "2.500" } }
+    -- An item without "after" was not reached any more. Set it as soon as the values are in.
+    --   items: { { address =, h =, values = { PosX = 2.5 } } };  more: other fields for the entry
+    function Thing.setAll(ctx, summary, items, more)
+        local entry = { kind = "props", summary = summary, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        for i, item in ipairs(items) do
+            local names = {}
+            for name in pairs(item.values) do names[#names + 1] = name end
+            table.sort(names)
+            item.names = names
+            entry.items[i] = { address = item.address, name = Obj.name(item.h), before = Thing.read(item.h, names) }
+        end
+        local _, id = Thing.change(ctx, entry, function()
+            for i, item in ipairs(items) do
+                for _, name in ipairs(item.names) do
+                    Thing.set(ctx, item.address, item.h, name, item.values[name])
+                    entry.items[i].after = entry.items[i].after or {}
+                    entry.items[i].after[name] = Obj.text(item.h, name) or ""
+                end
+                ctx:work(20)
+            end
+        end)
+        return entry, id
+    end
+
+    -- How each kind of change is undone: Thing.undo[kind] = function(ctx, change, a) return result end
+    -- ma3_undo_change has made sure that it was not undone before. The function does everything else:
+    -- a.dry_run, stopping with fail("changed", ...) when somebody changed the same since then unless
+    -- a.override, and an entry of its own with undo_of = change.id, of a kind that can be undone too.
+    Thing.undo = {}
+
+    Thing.undo.props = function(ctx, change, a)
+        if change.setup then Setup.require(ctx, "the undo of a change to the rig") end
+        local items, does, newer = {}, Json.array({}), {}
+        for _, item in ipairs(change.items or {}) do
+            local h = item.after and Obj.at(item.address)
+            if item.after and not h then
+                newer[#newer + 1] = item.address .. " does not exist any more"
+            elseif item.after then
+                local values, any = {}, false
+                for name, was in pairs(item.before) do
+                    if item.after[name] then
+                        local now = Obj.text(h, name) or ""
+                        if not Thing.same(now, item.after[name]) and not Thing.same(now, was) then
+                            newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now"
+                        end
+                        if not Thing.same(now, was) then values[name], any = was, true end
+                    end
+                end
+                if any then
+                    items[#items + 1] = { address = item.address, h = h, values = values }
+                    does[#does + 1] = "put back " .. table.concat((function() local t = {} for n, v in pairs(values) do t[#t + 1] = n .. " \"" .. v .. "\"" end table.sort(t) return t end)(), ", ") .. " of " .. item.address
+                end
+            end
+        end
+        local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
+            .. ". Nothing was undone. To lose the newer values, use override=True." or nil
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and problem or nil } end
+        if problem and not a.override then fail("changed", problem) end
+        local again = tostring(change.summary):match("^Undid: (.*)$")
+        local _, id = Thing.setAll(ctx, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""), items,
+            { undo_of = change.id, setup = change.setup })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    -- Saves the show under its own name, before something that Oops may not take back. MA3 keeps the
+    -- file from before that in its folder "backups".
+    function Thing.saveShow(ctx)
+        ctx:cmd("SaveShow /NoConfirmation")
+        ctx:waitFor(10, function()
+            local ok, need = pcall(NeedShowSave)
+            return ok and need == false
+        end)
+        ctx:pause(0.5)
+    end
+end
+
+
+-- =============================================================================
 -- OPERATIONS
 -- =============================================================================
 
@@ -4233,7 +4396,7 @@ operation("status", "off", "the status", function(ctx)
         mode = mode, showfile = Station.network("ShowFile"), environment = Prog.environment(),
         user = Station.user(), station = Station.network("HostName"),
         ignored_at_start = G.ignoredAtStart, last_change = G.lastChange, live_programmer = lease,
-        requests = G.requests, folder = Files.dir,
+        requests = G.requests, folder = Files.dir, setup_unlocked = Setup.allowed(),
     }
     if Preview.journal() then
         out.needs_recovery = G.needsRecovery or "an edit was interrupted"
@@ -6916,8 +7079,9 @@ operation("change.undo", "program", "the undo", function(ctx, a)
     -- An undo that could not take everything out of other cues goes on there when it is asked for again.
     local rest = change.undone_by and Log.find(ctx, change.undone_by)
     if rest and not rest.to_take_back then fail("already_undone", "Change " .. change.id .. " was undone already, by change " .. change.undone_by .. ".") end
+    if Thing.undo[change.kind] then return Thing.undo[change.kind](ctx, change, a) end
     local t = change.kind == "cue" and type(change.targets) == "table" and change.targets[1]
-    if not t then fail("cannot_undo", "Only changes to cues can be undone here. This one was: " .. tostring(change.summary) .. ".") end
+    if not t then fail("cannot_undo", "This kind of change cannot be undone here. It was: " .. tostring(change.summary) .. ".") end
     local seq = Seq.resolve(ctx, change.sequence)
     checkEditable(seq, t.k)
     local step
@@ -7485,6 +7649,62 @@ operation("view", "program", "pictures of the 3D view", function(ctx, a)
 end)
 
 
+-- ---- groups and presets -------------------------------------------------------
+
+-- begin groups
+do
+end
+-- end groups
+
+
+-- ---- recipes, phasers and MAtricks --------------------------------------------
+
+-- begin recipes
+do
+end
+-- end recipes
+
+
+-- ---- fixture positions in 3D --------------------------------------------------
+
+-- begin positions
+do
+end
+-- end positions
+
+
+-- ---- the patch: existing fixtures ---------------------------------------------
+
+-- begin patch
+do
+end
+-- end patch
+
+
+-- ---- the patch: adding and deleting fixtures ----------------------------------
+
+-- begin fixtures
+do
+end
+-- end fixtures
+
+
+-- ---- sequences and the order of cues ------------------------------------------
+
+-- begin sequences
+do
+end
+-- end sequences
+
+
+-- ---- cloning ------------------------------------------------------------------
+
+-- begin clone
+do
+end
+-- end clone
+
+
 -- =============================================================================
 -- RUNNING REQUESTS
 -- =============================================================================
@@ -7628,6 +7848,7 @@ local function start(override)
     -- "full" is never taken over from the last time: it is saved with the show file.
     local stored = Mode.stored()
     if not stored or stored == "full" then Mode.set("program") end
+    Setup.reset()
 
     local user = Station.user()
     if user ~= G.user then G.lease, G.ours = nil, nil end -- those were about another programmer

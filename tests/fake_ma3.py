@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from areas import AREAS
 from lupa import lua54, lua55
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugin" / "mcp_server.lua"
@@ -842,6 +843,7 @@ class Show:
         self.flash._props = {"rgba": "00FFFF40"}
         self.previewed_cue: tuple[int, int] | None = None  # sequence and cue that the station has started in Preview
         self.shots: list[Shot] = []
+        self.saves = 0  # how often the show was saved
         self.dead = False  # nothing that sequences play reaches the stage any more, see _copy
         self.starts = 0
         self._stage: dict[int, float] = {}
@@ -1053,7 +1055,7 @@ class Show:
         """Splits off the options: Store X /Merge /CueOnly "On" -> (Store X, {merge: "", cueonly: On})"""
         options = {k.lower(): v for k, v in re.findall(r'\s/(\w+)(?:\s+"([^"]*)")?', text)}
         known = {"programmer", "active", "merge", "overwrite", "remove", "noconfirmation", "nc", "cueonly",
-                 "copycuesource", "copycuedestination", "trackingshield", "nooops", "screen", "xresolution"}
+                 "copycuesource", "copycuedestination", "trackingshield", "nooops", "screen", "xresolution"}.union(*(area.OPTIONS for area in AREAS))
         if set(options) - known:
             raise CommandError("Syntax Error")
         rest = re.sub(r'\s/(\w+)(?:\s+"([^"]*)")?', "", text).strip()
@@ -1089,6 +1091,12 @@ class Show:
         body, options = self._options(text)
         word, _, rest = body.partition(" ")
         word = word.lower()
+        for area in AREAS:
+            if (answer := area.command(self, user, word, rest, options, text)) is not NotImplemented:
+                return answer
+        if word == "saveshow":
+            self.saves += 1
+            return None
         if word == "preview" or word == "view" or (word in ("store", "delete") and re.match(self.POOLED, rest, re.I)):
             return self._view(user, word, rest, options, text)
         if word == "oops":
@@ -1639,6 +1647,9 @@ class Show:
 
     def _find(self, text):
         """Handle for an address like 'Sequence 5', 'Page 1.201' or 'Macro 3.1'."""
+        return self._known(text) or next(filter(None, (area.find(self, text) for area in AREAS)), None)
+
+    def _known(self, text):
         if m := re.match(self.POOLED, text, re.I):
             return next((q for q in self._pooled(self.station, m[1])._kids if q.no == int(m[2])), None)
         if m := re.fullmatch(self.CUE, text, re.I):
@@ -1751,6 +1762,8 @@ class Console(Show):
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._install()
+        for area in AREAS:
+            area.install(self)
         self.load_plugin()
 
     def load_plugin(self):

@@ -9,6 +9,7 @@ import time
 import zlib
 
 import pytest
+from areas import collect
 from conftest import call, error
 
 from ma3_mcp import ma3_comm, server
@@ -49,7 +50,7 @@ SAMPLES = {
     "ma3_get_cue_values": [1],
     "ma3_get_cue_contents": [1],
     "ma3_get_fixture_status": [1],
-}
+} | collect("ARGUMENTS")
 TOOLS = sorted(name for name in dir(server) if name.startswith("ma3_") and inspect.isfunction(getattr(server, name)))
 
 
