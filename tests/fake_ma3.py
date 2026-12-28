@@ -85,6 +85,7 @@ class Value:
     step_presets: tuple = ()  # a phaser can have another preset in each step
     release: bool = False  # ends what tracks in from earlier cues
     remove: bool = False  # a store takes the channel out of the cue
+    more: dict = field(default_factory=dict)  # speed, phase, fade ... and in "steps" the shape of each step
 
     @property
     def shown(self):
@@ -93,7 +94,7 @@ class Value:
     def stored(self) -> "Value":
         """What a store makes of a programmer value."""
         return Value(self.level, None if self.by_hand else self.preset, False, self.steps, step_presets=self.step_presets,
-                     release=self.release, remove=self.remove)
+                     release=self.release, remove=self.remove, more=self.more)
 
 
 def same_look(a: Value | None, b: Value | None) -> bool:
@@ -1849,6 +1850,9 @@ class Console(Show):
         for v, level, short, bit in both:
             if not v:
                 continue
+            t |= {key: x for key, x in v.more.items() if key != "steps"}
+            for i, shape in enumerate(v.more.get("steps", ()), 1):
+                t.setdefault(i, {}).update(shape)
             for i, x in enumerate(v.steps or (v.level,), 1):
                 step = t.setdefault(i, {})
                 step[level] = 6600.0 if v.release else float(x)

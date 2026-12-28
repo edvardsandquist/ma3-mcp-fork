@@ -3,7 +3,7 @@
 import functools
 import math
 from inspect import cleandoc, signature
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional, Union
 
 import anyio
 from mcp.server.fastmcp import FastMCP, Image
@@ -1237,6 +1237,153 @@ def ma3_record(
 # =============================================================================
 
 # begin recipes
+Spread = Union[float, list[float], Literal["none"], None]
+
+
+def _spread(name: str, value: Spread) -> dict[str, Any]:
+    """The fields of MA3 for one value, or for a range from the first to the last fixture."""
+    if value is None:
+        return {}
+    if value == "none":
+        return {f"{name}FromX": False, f"{name}ToX": False}
+    if isinstance(value, list):
+        if len(value) != 2:
+            raise MA3Error(f"{name.lower()} needs one number or two, [from, to]. Nothing was changed.", code="bad_argument")
+        return {f"{name}FromX": value[0], f"{name}ToX": value[1]}
+    return {f"{name}FromX": value, f"{name}ToX": False}
+
+
+@tool()
+def ma3_get_recipes(cue: Optional[float] = None, sequence: int = 0, part: Optional[int] = None, preset: str = "") -> str:
+    """
+    Show the recipe lines of a cue or of a preset: what makes its values, and what the operator can edit.
+
+    A line is a group, a preset, and how the preset is spread over the group (MAtricks: wings, phase,
+    delay ...). "settings" has the fields that are set on the line, with the names of the console;
+    X, Y and Z are the axes of the selection grid. "makes_nothing" marks a line without a result.
+    "other_values" are values of the cue that were stored without a recipe.
+
+    Args:
+        cue: Cue number. Or use preset.
+        sequence: 0 = selected sequence
+        part: Only this part of the cue
+        preset: Show the lines inside this preset instead, for example "21.2"
+    """
+    if (cue is None) == (not preset):
+        raise MA3Error("Give either a cue or a preset.", code="bad_argument")
+    if cue is None:
+        return _show(_call("recipe.get", preset=preset))
+    return _show(_call("recipe.get", cue=_thousandths(cue), sequence=sequence, part=part))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_recipe(
+    cue: float, group: str = "", preset: str = "", line: int = 0, part: int = 0, sequence: int = 0,
+    speed: Spread = None, phase: Spread = None, delay: Spread = None, fade: Spread = None,
+    wings: Optional[int] = None, groups: Optional[int] = None, blocks: Optional[int] = None, width: Optional[int] = None,
+    matricks: str = "", more: Optional[dict[str, Union[bool, float, str]]] = None, enabled: Optional[bool] = None,
+    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+) -> str:
+    """
+    Add a recipe line to a cue or change one: an effect that the operator can still edit by hand.
+    Creates the cue if needed. The values are made in a copy first, so nothing half done is on stage.
+
+    A wave: a phaser preset (ma3_store_phaser) on a group with phase=[0, 360]; with wings=2 both halves mirror
+    each other. The order is that of the group. A later line wins over an earlier one.
+
+    Args:
+        cue, sequence, part: Where. sequence 0 = the selected one
+        line: The line to change (see ma3_get_recipes), 0 = add one, which needs group and preset
+        group: Number or name of a group
+        preset: "21.40" or its name
+        speed: Of a phaser, in BPM. This and the next three: one number, [first, last] fixture, or "none"
+        phase: Degrees
+        delay, fade: Seconds
+        wings, groups, blocks, width: MAtricks on the X axis, 0 = none
+        matricks: Number or name of a MAtricks from the pool, "none" = take it off. Fields of the line win.
+        more: Other fields by their name at the console: {"XShift": 1, "YWings": 2, "PhaseToY": 90}.
+            "none" clears one
+        enabled: Switch the line on or off
+        dry_run: Only check, and show the line as it is now
+        override: Change a cue that you did not read, or that changed since you read it
+        allow_live: Go on although a running sequence would change the stage now
+        backup: Copy the old cue to the sequence "MCP Backup" first
+    """
+    k = _thousandths(cue)
+    fields: dict[str, Any] = {**_spread("Speed", speed), **_spread("Phase", phase), **_spread("Delay", delay), **_spread("Fade", fade)}
+    fields |= {name: v for name, v in {"XWings": wings, "XGroup": groups, "XBlock": blocks, "XWidth": width}.items() if v is not None}
+    fields |= more or {}
+    return _show(_call("recipe.set", changes=not dry_run, cue=k, sequence=sequence, part=part, line=line or None, group=group or None,
+                       preset=preset or None, matricks=matricks or None, set=fields, enabled=enabled, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_recipe(
+    cue: float, line: int, part: int = 0, sequence: int = 0,
+    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+) -> str:
+    """
+    Delete a recipe line of a cue, and the values that it makes. The lines behind it get new numbers.
+    To keep the line without its values, use ma3_set_recipe with enabled=False.
+
+    Args:
+        cue: Cue number
+        line: Number of the line, see ma3_get_recipes
+        part: Cue part, 0 = the main part
+        sequence: 0 = selected sequence
+        dry_run: Only show which line it is
+        override, allow_live, backup: see ma3_set_recipe
+    """
+    k = _thousandths(cue)
+    return _show(_call("recipe.delete", changes=not dry_run, cue=k, sequence=sequence, part=part, line=line, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
+
+
+PerStep = Union[float, list[float], None]
+
+
+@tool(changes=True)
+def ma3_store_phaser(
+    preset: str, steps: dict[str, list[float]], speed: Optional[float] = None, name: str = "", relative: bool = False,
+    phase: Optional[dict[str, float]] = None, transition: PerStep = None, width: PerStep = None,
+    accel: PerStep = None, decel: PerStep = None, dry_run: bool = False,
+) -> str:
+    """
+    Store a phaser (an effect) as a new preset, for use in ma3_set_recipe.
+
+    The preset is universal: it works for every fixture with these attributes. Every fixture does the same
+    in it; the recipe spreads the phase over them. An existing preset is never overwritten. The stage does
+    not change. ma3_undo_change deletes the preset again.
+
+    Args:
+        preset: Where: pool and free number, for example "21.40". Pool 21 takes all attributes.
+        steps: The value of each step, in percent: {"Dimmer": [0, 100]} goes up and down,
+            {"Dimmer": [100, 20, 20]} pulses
+        speed: Beats per minute; the whole phaser takes one beat. The recipe can set another one.
+        name: Name for the preset
+        relative: Add the steps to the value that the fixture has (-100 to 100), for movement
+        phase: Offset per attribute in degrees: {"Tilt": 90} with the same steps for Pan and Tilt is a circle
+        transition: How much of a step is a fade, in percent: 100 = smooth, 0 = jumps. One number, or one per step
+        width: How much of its time a step uses, in percent
+        accel, decel: Soft start and end of a step, in percent
+        dry_run: Only check
+    """
+    unknown = [a for a in phase or {} if a not in steps]
+    if unknown:
+        raise MA3Error(f"phase has {', '.join(unknown)}, but steps does not. Nothing was stored.", code="bad_argument")
+    attributes = [{"attribute": a, "values": values, "phase": (phase or {}).get(a)} for a, values in steps.items()]
+    return _show(_call("phaser.store", changes=not dry_run, preset=preset, attributes=attributes, speed=speed, name=name or None,
+                       relative=relative or None, transition=transition, width=width, accel=accel, decel=decel, dry_run=dry_run))
+
+
+@tool()
+def ma3_list_matricks() -> str:
+    """
+    List the MAtricks in the pool: named ways to spread values over a selection, for ma3_set_recipe.
+    "settings" has the fields that are set, with their names at the console.
+    """
+    return _show(_call("matricks.list"))
 # end recipes
 
 

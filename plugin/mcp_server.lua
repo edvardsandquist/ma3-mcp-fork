@@ -2102,7 +2102,9 @@ do
     function Cue.valuesPrint(ctx, parts)
         local hash = Hash.new()
         for _, p in ipairs(parts) do
-            Hash.add(hash, "part " .. p.no .. (p.own and " own" or "") .. (p.readable and "" or " unreadable") .. "\n")
+            if p.recipes == nil and p.h then p.recipes = Cue.recipes(ctx, p.h) or false end
+            Hash.add(hash, "part " .. p.no .. (p.own and " own" or "") .. (p.readable and "" or " unreadable")
+                .. (p.recipes and " " .. p.recipes or "") .. "\n")
             for _, ui in ipairs(sortedKeys(p.rows)) do
                 Hash.add(hash, ui .. " " .. Value.canon(p.rows[ui]) .. "\n")
                 ctx:work(1)
@@ -3878,6 +3880,8 @@ do
         return b
     end
 
+    Backup.ready = ready
+
     -- Copies the cue and checks the copy. Returns { sequence, cue, of, print }, or nil when there
     -- was nothing to copy. Not from inside Preview.
     --   always: also copy a cue without values. Its name and timing are in the change log anyway,
@@ -5590,7 +5594,7 @@ local function withoutOthers(ctx, now, was, mine, fields)
         for ui, v in pairs(old) do
             if not p.rows[ui] and not mine(p.no, ui) then rows[ui], others = v, true end
         end
-        parts[i] = { no = p.no, rows = rows, own = p.own, readable = p.readable, count = countKeys(rows) }
+        parts[i] = { no = p.no, rows = rows, own = p.own, readable = p.readable, recipes = p.recipes, count = countKeys(rows) }
         ctx:work(p.count)
     end
     for _, p in pairs(before) do parts[#parts + 1], others = p, true end
@@ -7661,6 +7665,672 @@ end
 
 -- begin recipes
 do
+    -- A recipe line belongs to a part of a cue or to a preset: a group, a preset, and how the values are spread
+    -- over the fixtures (MAtricks). MA3 makes ("cooks") the values of the part from its lines by itself, after
+    -- every single change of a line. So a line is never changed in the cue itself: that would put each step in
+    -- between on stage. It is changed in a copy of the cue in the backup sequence, the draft. What comes out
+    -- there is known before the cue is touched, and one copy of the part brings it in.
+
+    -- What can be set, by the name that MA3 has for it. "range" has a From and a To.
+    local FIELDS, KINDS = {}, {}
+    local function field(name, kind, min, max)
+        FIELDS[#FIELDS + 1] = name
+        KINDS[lower(name)] = { name = name, kind = kind, min = min, max = max }
+    end
+    for _, axis in ipairs({ "X", "Y", "Z" }) do
+        field(axis, "whole", 0, 10000)
+        for _, name in ipairs({ "Wings", "Group", "Block", "Width" }) do field(axis .. name, "whole", 0, 10000) end
+        for _, name in ipairs({ "Shift", "Shuffle" }) do field(axis .. name, "whole", -10000, 10000) end
+        for _, side in ipairs({ "From", "To" }) do
+            field("Phase" .. side .. axis, "number", -36000, 36000)
+            field("Speed" .. side .. axis, "number", 0, 10000)
+            field("Fade" .. side .. axis, "number", 0, 86400)
+            field("Delay" .. side .. axis, "number", 0, 86400)
+        end
+        for _, name in ipairs({ "Inv", "InvB", "InvG", "InvW" }) do field(axis .. name, "yes") end
+        field("Invert" .. axis, "yes")
+    end
+    for _, name in ipairs({ "PhaserTransform", "SpeedMasterOverride" }) do field(name, "word") end
+
+    -- A field as it is set on this object itself, or nil. What it only has from its MAtricks is shown in <>.
+    local function own(h, f)
+        local text = Obj.text(h, f.name)
+        if text == nil or text == "" or text == "None" or text == "nil" or Obj.shown(h, f.name):match("^<.*>$") then return nil end
+        if f.kind == "yes" then if lower(text) == "yes" then return true end return nil end
+        if f.kind == "word" then return text end
+        -- The text of a speed is in Hz, and the raw value of a negative shift is a huge number.
+        return tonumber(f.kind == "whole" and text or Obj.get(h, f.name))
+    end
+
+    local function fieldsOn(h)
+        local out = {}
+        for _, name in ipairs(FIELDS) do out[name] = own(h, KINDS[lower(name)]) end
+        return next(out) and out or nil
+    end
+
+    -- What a line refers to, as an object or nil.
+    local function refersTo(h, name)
+        local v = Obj.get(h, name)
+        return Obj.is(v) and Obj.alive(v) and v or nil
+    end
+
+    -- The lines of a part as a text, for its fingerprint, or nil when it has none.
+    function Cue.recipes(ctx, part)
+        local out = {}
+        for i, h in ipairs(Obj.children(part)) do
+            out[#out + 1] = "line " .. i
+            for _, name in ipairs({ "Selection", "Values", "MAtricks", "Filter" }) do
+                local v = refersTo(h, name)
+                out[#out + 1] = v and Obj.addr(v) or "-"
+            end
+            if not refersTo(h, "Selection") or not refersTo(h, "Values") then out[#out + 1] = Obj.name(h) or "-" end
+            out[#out + 1] = Obj.text(h, "Enabled") or "-"
+            local fields = fieldsOn(h) or {}
+            for _, name in ipairs(sortedKeys(fields)) do out[#out + 1] = name .. "=" .. tostring(fields[name]) end
+            ctx:work(20)
+        end
+        return #out > 0 and table.concat(out, " ") or nil
+    end
+
+    local function numbered(h) return h and trim((Obj.no(h) or "") .. " " .. (Obj.name(h) or "")) or nil end
+
+    local function lineOut(i, h)
+        local values = refersTo(h, "Values")
+        return {
+            line = i, name = Obj.name(h), group = numbered(refersTo(h, "Selection")),
+            preset = values and trim((Preset.ref(values) or "") .. " " .. (Obj.name(values) or "")) or nil,
+            matricks = numbered(refersTo(h, "MAtricks")), filter = numbered(refersTo(h, "Filter")),
+            enabled = lower(Obj.text(h, "Enabled") or "yes") == "yes", settings = fieldsOn(h),
+            makes_nothing = lower(Obj.text(h, "EmptyLastCooking") or "") == "yes" or nil,
+        }
+    end
+
+    local function linesOut(ctx, h)
+        local out = Json.array({})
+        for i, line in ipairs(Obj.children(h)) do
+            out[i] = lineOut(i, line)
+            ctx:work(20)
+        end
+        return out
+    end
+
+    operation("recipe.get", "read", "the query", function(ctx, a)
+        if a.preset then
+            local p = Preset.resolve(a.preset)
+            return { preset = p.ref, name = p.name, lines = linesOut(ctx, p.h) }
+        end
+        local seq, k = Seq.resolve(ctx, a.sequence), cueNumber(a.cue)
+        local snap = Cue.snapshot(ctx, Cue.need(seq, k))
+        local out, byHand = sequenceHead(seq), 0
+        out.cue, out.k, out.name, out.parts = cueText(k), k, snap.props.name, Json.array({})
+        for _, p in ipairs(snap.parts) do
+            local cooked = 0
+            for _, v in pairs(p.rows) do if v.cooked then cooked = cooked + 1 end end
+            byHand = byHand + p.count - cooked
+            if a.part == nil or p.no == a.part then
+                table.insert(out.parts, { part = p.no, lines = linesOut(ctx, p.h), cooked_values = cooked, other_values = p.count - cooked })
+            end
+        end
+        if #out.parts == 0 then fail("not_found", Cue.address(seq, k) .. " has no part " .. tostring(a.part) .. ".") end
+        -- The lines tell everything about a cue only when nothing else is in it.
+        out.print = printOf(snap, byHand == 0 and snap.readable and (a.part == nil or #snap.parts == 1))
+        return out
+    end)
+
+    local function poolOf(name)
+        local ok, pool = pcall(function() return DataPool()[name] end)
+        if not ok or not pool then fail("unreadable", "The pool \"" .. name .. "\" cannot be read.") end
+        return pool
+    end
+
+    -- An object of a pool by its number or name.   word: "Group" as the console and a person call it
+    local function pooled(pool, word, text)
+        local s = trim(text)
+        if lower(s:sub(1, #word + 1)) == lower(word) .. " " then s = trim(s:sub(#word + 2)) end
+        s = s:match('^"(.*)"$') or s
+        local found = {}
+        for _, h in ipairs(Obj.children(poolOf(pool))) do
+            if Obj.no(h) == tonumber(s) or (not tonumber(s) and lower(Obj.name(h) or "") == lower(s)) then found[#found + 1] = h end
+        end
+        if #found == 0 then fail("not_found", "There is no " .. word .. " \"" .. s .. "\".") end
+        if #found > 1 then fail("ambiguous", "Several of " .. pool .. " are called \"" .. s .. "\". Use the number.") end
+        return { h = found[1], addr = Obj.addr(found[1]), text = word .. " " .. Obj.no(found[1]) }
+    end
+
+    operation("matricks.list", "read", "the list", function(ctx)
+        local out = Json.array({})
+        for _, h in ipairs(Obj.children(poolOf("MAtricks"))) do
+            out[#out + 1] = { no = Obj.no(h), name = Obj.name(h), settings = fieldsOn(h) }
+            ctx:work(20)
+        end
+        return { matricks = out, total_count = #out }
+    end)
+
+    -- What was asked for as { { name, kind, value, text } }. A value of false takes the field away.
+    local function wantedFields(set)
+        local out = {}
+        for key, v in pairs(type(set) == "table" and set or {}) do
+            local f = KINDS[lower(tostring(key))]
+            if not f then
+                fail("bad_argument", "A recipe has no setting \"" .. tostring(key) .. "\". There are: " .. table.concat(FIELDS, ", ") .. ".")
+            end
+            local w = { name = f.name, kind = f.kind }
+            if v == false or lower(tostring(v)) == "none" or lower(tostring(v)) == "no" then
+                w.value, w.text = false, f.kind == "yes" and "No" or f.name == "SpeedMasterOverride" and "" or "None"
+            elseif f.kind == "yes" then
+                if v ~= true and lower(tostring(v)) ~= "yes" then fail("bad_argument", f.name .. " must be true or false.") end
+                w.value, w.text = true, "Yes"
+            elseif f.kind == "word" then
+                if type(v) ~= "string" or not v:match("^[A-Za-z0-9 ]+$") then fail("bad_argument", f.name .. " must be a word, as the console shows it.") end
+                w.value, w.text = v, v
+            else
+                if type(v) ~= "number" or v ~= v or v < f.min or v > f.max or (f.kind == "whole" and v ~= math.floor(v)) then
+                    fail("bad_argument", f.name .. " must be a "
+                        .. (f.kind == "whole" and "whole " or "") .. "number from " .. f.min .. " to " .. f.max .. ", or \"none\".")
+                end
+                w.value = v
+                w.text = f.kind == "whole" and string.format("%d", math.floor(v)) or (string.format("%.4f", v):gsub(",", "."))
+                if f.kind == "whole" and v == 0 and not f.name:match("^[XYZ]$") then w.value = false end -- the console has no 0 there
+            end
+            out[#out + 1] = w
+        end
+        table.sort(out, function(x, y) return x.name < y.name end)
+        return out
+    end
+
+    local function matches(h, w)
+        local now = own(h, w)
+        if w.value == false then return now == nil end
+        if type(w.value) == "number" then return type(now) == "number" and math.abs(now - w.value) <= 0.006 end
+        return lower(tostring(now)) == lower(tostring(w.value))
+    end
+
+    -- The lines of a part of a cue, nil when the part does not exist.
+    local function linesOf(seq, k, part)
+        local h = Cue.find(seq, k)
+        local p = h and Cue.part(h, part)
+        return p and Obj.children(p) or nil
+    end
+
+    -- Reads a cue until it does not change any more: MA3 cooks a moment after a command.
+    local function settled(ctx, seq, k)
+        local snap
+        for _ = 1, 20 do
+            ctx:pause(0.05)
+            local h = Cue.find(seq, k)
+            local now = h and Cue.snapshot(ctx, h) or nil
+            if now and snap and now.print.values == snap.print.values then return now end
+            snap = now
+        end
+        return snap
+    end
+
+    local WHERE = "The cue itself was not touched."
+
+    -- Changes the recipe lines of one part of a cue, see the start of this block.
+    --   what:  for the change log and the messages
+    --   run(draft, k, address): changes the draft, cue k of the sequence "draft". address: of its part. Returns what
+    --          goes into the answer
+    local function edit(ctx, a, seq, k, part, snap, known, what, run)
+        local steps = { { k = k, touches = true, trigger = not snap and Edit.triggerAfter(seq, k) or nil } }
+        if not a.allow_live then Stage.stopIfLive(Stage.effect(ctx, seq, steps)) end
+        ctx:openUndo("MCP: recipe in cue " .. cueText(k))
+        local backup = a.backup ~= false and Backup.copy(ctx, seq, k, snap, true) or nil
+        local draft = Backup.ready(ctx)
+        local cues = Seq.cues(draft)
+        local dk = ((#cues > 0 and cues[#cues].k // 1000 or 0) + 1) * 1000
+        local address = Cue.address(draft, dk)
+        local entry, was, before, final, new, out, target = nil, nil, nil, nil, nil, nil, nil
+        local ok, err = pcall(function()
+            ctx.step = "working on a copy of the cue"
+            if snap then
+                local source = Cue.find(seq, k)
+                if not source then Cue.unchanged(ctx, seq, k, snap) end
+                copyCue(ctx, Cue.address(seq, k), source, address, false)
+                local copy = settled(ctx, draft, dk)
+                if not copy or copy.print.values ~= snap.print.values then
+                    Cue.unchanged(ctx, seq, k, snap)
+                    fail("not_applied", "MA3 said OK, but the copy to work on is not the same as cue " .. cueText(k) .. ". " .. WHERE)
+                end
+            end
+            out = run(draft, dk, Cue.address(draft, dk, part))
+            new = settled(ctx, draft, dk)
+            if not new or not new.readable then fail("unreadable", "The console does not hand out what the recipe makes. " .. WHERE) end
+            local line = out.line and linesOf(draft, dk, part)[out.line]
+            out.recipe = line and lineOut(out.line, line) or nil
+            if out.recipe and out.recipe.enabled and out.recipe.makes_nothing then
+                fail("nothing_applied", "This recipe makes no values: the preset has nothing for these fixtures, or the settings leave no fixture over"
+                    .. " (the console names: " .. tostring(Obj.text(line, "FailedCookedPart")) .. "). " .. WHERE)
+            end
+
+            local page = pageWith(k, new.parts, fieldsOf((snap or new).props))
+            steps[1].silent = true -- after copying a part, MA3 writes nothing into other cues
+            steps[1].edit = function(book) return Book.with(book, k, page) end
+            before = Book.open(ctx, seq)
+            if snap then before = Book.with(before, k, pageOf(k, snap)) end
+            target = { k = k, part = part, action = snap and "recipe" or "create", before = Cue.record(snap), backup = backup, read = known or nil }
+            ctx.step = "changing the cue"
+            was = changeValues(ctx, seq, k, snap, nil, steps, {}, a.allow_live, function()
+                entry = Log.begin(ctx, { kind = "cue", sequence = seq.no, targets = Json.array({ target }), behind = reachedFrom(before, k),
+                    summary = what .. " in sequence " .. seq.no .. " cue " .. cueText(k) .. (part > 0 and " part " .. part or "") })
+                local old = {}
+                for _, p in ipairs(snap and snap.parts or {}) do old[p.no] = Cue.valuesPrint(ctx, { p }) end
+                for _, p in ipairs(new.parts) do
+                    if (p.no == part or old[p.no]) and old[p.no] ~= Cue.valuesPrint(ctx, { p }) then
+                        copyPart(ctx, address, Cue.address(seq, k), p.no, true)
+                    end
+                end
+            end)
+            final = settled(ctx, seq, k)
+            if not final or final.print.values ~= new.print.values then
+                fail("stored_wrong", "MA3 said OK, but cue " .. cueText(k) .. " does not hold what the recipe makes.")
+            end
+        end)
+
+        -- From here on nothing is changed any more, only cleaned up and written down.
+        local wasCleaning = ctx.cleaning
+        ctx.cleaning, ctx.guard = true, nil
+        local gone, problem = pcall(function()
+            if not Cue.find(draft, dk) then return end
+            ctx:cmd("Delete " .. address .. " /NoConfirmation")
+            if not ctx:waitFor(0.5, function() return Cue.find(draft, dk) == nil end) then error("it is still there", 0) end
+        end)
+        if not gone then
+            ctx:warn("The copy that I worked on, cue " .. cueText(dk) .. " of sequence " .. draft.no
+                .. " (" .. BACKUP_SEQUENCE_NAME .. "), could not be deleted: "
+                .. (type(problem) == "table" and problem.message or tostring(problem)) .. ". It does no harm.")
+        end
+        if entry then
+            if not ok then
+                pcall(function()
+                    local h = Cue.find(seq, k)
+                    final = h and Cue.snapshot(ctx, h) or nil
+                end)
+                if type(err) ~= "table" then err = { code = "plugin_error", message = "The plugin ran into an error: " .. tostring(err) } end
+                err.message = err.message .. " Look at the cue, or put the old state back with ma3_undo_change(\"" .. entry.id .. "\")."
+            end
+            target.after, target.gone = Cue.record(final), not final or nil
+            Log.close(ctx, entry, ok, err)
+        end
+        if not ok then
+            -- Only the copy was changed so far.
+            ctx.touched = false
+            error(err, 0)
+        end
+
+        local function count(cue)
+            local n, rows = 0, {}
+            for _, p in ipairs(cue and cue.parts or {}) do for ui, v in pairs(p.rows) do rows[p.no .. " " .. ui], n = Value.canon(v), n + 1 end end
+            return rows, n
+        end
+        local old, now, changed = count(snap), count(final), 0
+        for key, v in pairs(now) do if old[key] ~= v then changed = changed + 1 end end
+        for key in pairs(old) do if now[key] == nil then changed = changed + 1 end end
+        out.part, out.values_changed, out.change_id, out.backup = part > 0 and part or nil, changed, entry.id, backupInfo(backup)
+        local names = snap and fieldNames(fieldsOf(snap.props), fieldsOf(final.props)) or {}
+        if #names > 0 then ctx:warn("Somebody or MA3 also changed " .. table.concat(names, ", ") .. " of the cue. Please look at it.") end
+        if out.recipe and out.recipe.enabled and changed == 0 then
+            ctx:warn("Nothing about the values of the cue is different now. Values that were stored without a recipe, or a later line, can hide this one.")
+        end
+        local after = Book.with(before, k, pageOf(k, final))
+        out.tracks_into = Book.later(ctx, before, after, k)
+        tellOpen(ctx, after, out.tracks_into)
+        Stage.moved(ctx, seq, was, before, after, k, not snap and k or nil)
+        ctx.cleaning = wasCleaning
+        noteNext(ctx, seq, k)
+        out.print = known and final.print or nil
+        return out
+    end
+
+    -- What both tools start with.
+    local function start(ctx, a, new)
+        Preview.needClean()
+        local seq, k, part = Seq.resolve(ctx, a.sequence), cueNumber(a.cue), integer(a.part, "The part", 0, 255, 0)
+        checkEditable(seq, k)
+        local h = new and Cue.find(seq, k) or (not new and Cue.need(seq, k)) or nil
+        local snap = h and Cue.snapshot(ctx, h) or nil
+        local lines = h and linesOf(seq, k, part) or {}
+        if a.line and not lines[a.line] then
+            fail("not_found", Cue.address(seq, k, part) .. " has no recipe line " .. tostring(a.line)
+                .. ", it has " .. #lines .. ". ma3_get_recipes shows them.")
+        end
+        local problem, known = Cue.guard(seq, k, snap, a.seen, a.override, "values", a.dry_run)
+        local out = sequenceHead(seq)
+        out.cue, out.k = cueText(k), k
+        local function dry(does)
+            out.k, out.dry_run, out.does, out.exists = nil, true, does, h ~= nil
+            out.recipe = a.line and lineOut(a.line, lines[a.line]) or nil
+            out.would_stop = problem and problem.message or nil
+            out.live_effect = Stage.effect(ctx, seq, { { k = k, touches = true, trigger = not snap and Edit.triggerAfter(seq, k) or nil } })
+            return out
+        end
+        local function change(what, run)
+            for key, v in pairs(edit(ctx, a, seq, k, part, snap, known, what, run)) do out[key] = v end
+            return out
+        end
+        return dry, change, part, #lines
+    end
+
+    local function assign(ctx, address, h, what, property)
+        ctx:cmd("Assign " .. what.text .. " At " .. address .. " /NoConfirmation", true)
+        if not ctx:waitFor(0.5, function() local v = refersTo(h, property) return v and Obj.addr(v) == what.addr end) then
+            fail("not_applied", "MA3 said OK, but " .. what.text .. " is not in the recipe. " .. WHERE)
+        end
+    end
+
+    -- Cooks everything again. A line that goes away or is switched off does not bring back what it had taken out
+    -- of other parts of the cue.
+    local function cook(ctx, draft, k)
+        ctx:cmd("Cook " .. Cue.address(draft, k) .. " /Merge /NoConfirmation", true)
+    end
+
+    operation("recipe.set", "program", "the recipe", function(ctx, a)
+        if a.line ~= nil then a.line = integer(a.line, "The line", 1, 1000) end
+        local group = a.group and pooled("Groups", "Group", a.group) or nil
+        local preset = a.preset and Preset.resolve(a.preset) or nil
+        if preset then preset.text = "Preset " .. preset.ref end
+        local noMatricks = a.matricks ~= nil and lower(trim(a.matricks)) == "none"
+        local matricks = a.matricks ~= nil and not noMatricks and pooled("MAtricks", "MAtricks", a.matricks) or nil
+        local fields = wantedFields(a.set)
+        if not a.line and not (group and preset) then fail("bad_argument", "A new recipe line needs a group and a preset.") end
+        if a.line and not (group or preset or matricks or noMatricks or a.enabled ~= nil or #fields > 0) then
+            fail("bad_argument", "There is nothing to change: pass what line " .. a.line .. " should get.")
+        end
+        local does = Json.array({})
+        for _, x in ipairs({ group or false, preset or false, matricks or false }) do if x then does[#does + 1] = x.text end end
+        if noMatricks then does[#does + 1] = "no MAtricks" end
+        for _, w in ipairs(fields) do does[#does + 1] = w.name .. " " .. (w.text == "" and "None" or type(w.value) == "number" and plain(w.value) or w.text) end
+        if a.enabled ~= nil then does[#does + 1] = a.enabled and "switched on" or "switched off" end
+
+        local dry, change, part, count = start(ctx, a, true)
+        local what = (a.line and "Changed recipe line " .. a.line or "Added recipe line " .. count + 1) .. " (" .. table.concat(does, ", ") .. ")"
+        if a.dry_run then return dry(does) end
+        return change(what, function(draft, k, address)
+            local no = a.line
+            if not no then
+                -- A store takes what is in the programmer into the line, and in Preview with an empty one that is nothing.
+                Preview.run(ctx, "adding a recipe line", function()
+                    ctx:cmd("Store " .. address .. "." .. (count + 1) .. " /NoConfirmation", true)
+                end, function() return WHERE end)
+                no = count + 1
+            end
+            local lines
+            ctx:waitFor(0.5, function() lines = linesOf(draft, k, part) return lines and #lines == math.max(count, no) end)
+            local h = lines and #lines == math.max(count, no) and lines[no]
+            if not h then fail("not_applied", "MA3 said OK, but it did not make a recipe line. " .. WHERE) end
+            local line = address .. "." .. no
+            if group then assign(ctx, line, h, group, "Selection") end
+            if matricks then assign(ctx, line, h, matricks, "MAtricks") end
+            local function set(name, text, done)
+                ctx:cmd("Set " .. line .. ' Property "' .. name .. '" "' .. text .. '"', true)
+                if not ctx:waitFor(0.5, done) then
+                    fail("not_applied", "MA3 said OK, but " .. name .. " of the recipe is \"" .. tostring(Obj.text(h, name))
+                        .. "\" and not \"" .. text .. "\". " .. WHERE)
+                end
+            end
+            if noMatricks then set("MAtricks", "", function() return not refersTo(h, "MAtricks") end) end
+            for _, w in ipairs(fields) do set(w.name, w.text, function() return matches(h, w) end) end
+            if a.enabled ~= nil then
+                set("Enabled", a.enabled and "Yes" or "No", function() return (lower(Obj.text(h, "Enabled") or "") == "yes") == a.enabled end)
+            end
+            if preset then assign(ctx, line, h, preset, "Values") end
+            cook(ctx, draft, k)
+            return { line = no, does = does }
+        end)
+    end)
+
+    operation("recipe.delete", "program", "deleting a recipe", function(ctx, a)
+        a.line = integer(a.line, "The line", 1, 1000)
+        local dry, change, part, count = start(ctx, a, false)
+        if a.dry_run then return dry(Json.array({ "delete line " .. a.line .. " and the values that it makes" })) end
+        return change("Deleted recipe line " .. a.line, function(draft, k, address)
+            ctx:cmd("Delete " .. address .. "." .. a.line .. " /NoConfirmation", true)
+            if not ctx:waitFor(0.5, function() local lines = linesOf(draft, k, part) return lines and #lines == count - 1 end) then
+                fail("not_applied", "MA3 said OK, but the recipe line is still there. " .. WHERE)
+            end
+            cook(ctx, draft, k)
+            return { deleted_line = a.line, lines_left = count - 1 }
+        end)
+    end)
+
+    -- Whether a line of this part takes its values from the preset at this address.
+    function Cue.usesPreset(part, address)
+        for _, line in ipairs(Obj.children(part)) do
+            local v = refersTo(line, "Values")
+            if v and Obj.addr(v) == address then return true end
+        end
+        return false
+    end
+end
+
+-- Phaser presets. In a block of its own: Lua allows 200 local variables at a time.
+do
+    -- The attributes of a preset as { [attribute] = value }, see Value. A universal preset holds one fixture.
+    local function presetRows(ctx, h)
+        local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+        local rows, out = {}, {}
+        for key, d in pairs(ok and type(data) == "table" and data or {}) do
+            if type(key) == "number" and type(d) == "table" then Value.read(rows, tonumber(d.ui_channel_index) or key, d) end
+        end
+        for ui, v in pairs(rows) do
+            local name = Channel.info(ctx, ui).attribute .. (ui % 1 == 0 and "" or " relative")
+            out[name] = out[name] or v
+        end
+        return out, countKeys(rows)
+    end
+
+    local function presetPrint(ctx, h)
+        local rows, _ = presetRows(ctx, h)
+        local hash = Hash.new()
+        Hash.add(hash, (Obj.name(h) or "") .. "\n")
+        for _, name in ipairs(sortedKeys(rows)) do Hash.add(hash, name .. " " .. Value.canon(rows[name]) .. "\n") end
+        return Hash.text(hash)
+    end
+
+    -- One number for every step, or a list with one for each.
+    local function perStep(v, what, steps, default)
+        if v == nil then v = default end
+        if type(v) ~= "table" then v = { v } end
+        if #v ~= 1 and #v ~= steps then fail("bad_argument", what .. " needs one number, or one for each of the " .. steps .. " steps.") end
+        local out = {}
+        for i = 1, steps do out[i] = percent(v[i] or v[1], what) end
+        return out
+    end
+
+    -- What SetProgPhaser needs, checked:  { ref, pool, name, items = { { name, index, value } } }
+    local function phaserOf(a)
+        local pool, no = trim(a.preset or ""):gsub("^[Pp]reset +", ""):match("^(%d+)%.(%d+)$")
+        pool, no = tonumber(pool), tonumber(no)
+        if not no or no < 1 or no > 9999 then fail("bad_argument", "The preset must be a pool and a number, for example \"21.40\".") end
+        local there
+        for _, p in ipairs(Preset.pools()) do there = there or (Obj.no(p) == pool and p) end
+        if not there then fail("not_found", "There is no preset pool " .. pool .. ".") end
+        local p = { pool = there, no = no, ref = pool .. "." .. no, name = cleanName(a.name), items = {} }
+        local speed = a.speed
+        if speed ~= nil and (type(speed) ~= "number" or speed ~= speed or speed < 0 or speed > 1000) then
+            fail("bad_argument", "speed must be a number of beats per minute from 0 to 1000.")
+        end
+        for _, w in ipairs(type(a.attributes) == "table" and a.attributes or {}) do
+            local name, levels = w.attribute, type(w.values) == "table" and w.values or {}
+            local item = { name = name, index = attributeIndex(name), value = { speed = speed and speed / 60 or nil, phase = w.phase or 0, measure = 100 } }
+            if #levels < 2 or #levels > 32 then fail("bad_argument", tostring(name) .. " needs 2 to 32 steps.") end
+            if type(item.value.phase) ~= "number" or item.value.phase ~= item.value.phase or math.abs(item.value.phase) > 360 then
+                fail("bad_argument", "The phase of " .. name .. " must be from -360 to 360 degrees.")
+            end
+            local width, trans = perStep(a.width, "width", #levels, 100), perStep(a.transition, "transition", #levels, 100)
+            local accel, decel = perStep(a.accel, "accel", #levels, 0), perStep(a.decel, "decel", #levels, 0)
+            for i, level in ipairs(levels) do
+                if type(level) ~= "number" or level ~= level or level > 100 or level < (a.relative and -100 or 0) then
+                    fail("bad_argument", "The values of " .. name .. " must be from " .. (a.relative and "-100" or "0") .. " to 100.")
+                end
+                item.value[i] = { [a.relative and "relative" or "absolute"] = level, width = width[i], trans = trans[i], accel = accel[i], decel = decel[i] }
+            end
+            for _, other in ipairs(p.items) do if other.index == item.index then fail("bad_argument", name .. " is in the list twice.") end end
+            p.items[#p.items + 1] = item
+        end
+        if #p.items == 0 or #p.items > 32 then fail("bad_argument", "A phaser needs 1 to 32 attributes.") end
+        return p
+    end
+
+    local function presetAt(p)
+        for _, h in ipairs(Obj.children(p.pool)) do if Obj.no(h) == p.no then return h end end
+        return nil
+    end
+
+    -- A fixture that has all of these attributes itself. The preset is universal: which one it is does not matter.
+    local function modelFixture(ctx, items)
+        for sf = 0, Fixture.count() - 1 do
+            local channels = {}
+            for _, item in ipairs(items) do
+                local ui = Channel.of(sf, item.index)
+                if not ui then channels = nil break end
+                channels[item.name] = ui
+            end
+            if channels then return channels end
+            ctx:work(#items)
+        end
+        fail("nothing_applied", "No fixture in the patch has all of these attributes. Make one preset for each kind of attribute.")
+    end
+
+    -- Stores the preset and reads it back.   entry: of the change log
+    local function storePhaser(ctx, p, a, entry)
+        local channels, rows = modelFixture(ctx, p.items), {}
+        Preview.run(ctx, "storing phaser preset " .. p.ref, function(pv)
+            ctx:hold(function()
+                local set = {}
+                for _, ui in pairs(channels) do
+                    set[ui] = true
+                    Prog.read(rows, ui)
+                end
+                pv.free(set, rows)
+                Station.check()
+                if not Preview.active() then fail("left_preview", "The console left Preview. Nothing was stored.") end
+                rows = {}
+                for _, item in ipairs(p.items) do
+                    SetProgPhaser(channels[item.name], item.value)
+                    Prog.read(rows, channels[item.name])
+                end
+                pv.put(rows)
+            end)
+            ctx:pause()
+            for _, item in ipairs(p.items) do
+                rows = {}
+                Prog.read(rows, channels[item.name])
+                local v = rows[channels[item.name] + (a.relative and Value.RELATIVE or 0)]
+                if not v or not v.active or #v.steps ~= #item.value then
+                    fail("not_applied", "MA3 did not take the steps for " .. item.name .. ". Nothing was stored.")
+                end
+                pv.put(rows)
+            end
+            if presetAt(p) then fail("changed", "Somebody stored preset " .. p.ref .. " in the meantime. Nothing was stored.") end
+            entry.stored = true
+            ctx:cmd("Store Preset " .. p.ref .. " /Universal /Programmer /Active /NoConfirmation", true)
+            ctx:waitFor(0.5, function() local h = presetAt(p) return h and select(2, presetRows(ctx, h)) >= #p.items end)
+        end, function() return "Preset " .. p.ref .. " was stored." end)
+        local h = presetAt(p)
+        if not h then fail("not_applied", "MA3 said OK, but there is no preset " .. p.ref .. ".") end
+        if p.name then
+            ctx:cmd("Label Preset " .. p.ref .. ' "' .. p.name .. '"', true)
+            if not ctx:waitFor(0.5, function() return Obj.name(h) == p.name end) then ctx:warn("MA3 did not take the name \"" .. p.name .. "\".") end
+        end
+        entry.print = presetPrint(ctx, h)
+        local now, wrong = presetRows(ctx, h), {}
+        for _, item in ipairs(p.items) do
+            local v = now[item.name .. (a.relative and " relative" or "")]
+            local same = v and #v.steps == #item.value and Value.near(v.phase or 0, item.value.phase % 360) and Value.near(v.speed or 1, item.value.speed or 1)
+            for i, step in ipairs(same and v.steps or {}) do
+                local w = item.value[i]
+                same = same and Value.near(step.level, w.relative or w.absolute) and Value.near(step.width or 100, w.width)
+                    and Value.near(step.trans or 0, w.trans)
+                    and Value.near(step.accel or 0, w.accel) and Value.near(step.decel or 0, w.decel)
+            end
+            if not same then wrong[#wrong + 1] = item.name end
+            now[item.name .. (a.relative and " relative" or "")] = nil
+        end
+        for name in pairs(now) do wrong[#wrong + 1] = name end
+        if #wrong > 0 then
+            table.sort(wrong)
+            fail("stored_wrong", "MA3 said OK, but preset " .. p.ref .. " does not hold what was asked: " .. table.concat(wrong, ", ")
+                .. ". Take it away with ma3_undo_change(\"" .. entry.id .. "\").")
+        end
+        return h
+    end
+
+    operation("phaser.store", "program", "storing the phaser", function(ctx, a)
+        Preview.needClean()
+        Edit.checkStorePreferences()
+        local p = phaserOf(a)
+        if presetAt(p) then
+            fail("exists", "There is a preset " .. p.ref .. " already. This only makes new ones, so take a free number: ma3_list_presets shows what is there.")
+        end
+        local out = { preset = p.ref, name = p.name }
+        if a.dry_run then
+            modelFixture(ctx, p.items)
+            out.dry_run, out.attributes = true, #p.items
+            return out
+        end
+        local entry = { kind = "phaser", summary = "Stored phaser preset " .. p.ref .. (p.name and " " .. p.name or ""), preset = p.ref,
+            args = { preset = p.ref, name = a.name, speed = a.speed, attributes = a.attributes,
+                relative = a.relative, width = a.width, transition = a.transition,
+                accel = a.accel, decel = a.decel } }
+        local h
+        h, out.change_id = Thing.change(ctx, entry, function() return storePhaser(ctx, p, a, entry) end)
+        out.name, out.attributes = Obj.name(h), #p.items
+        return out
+    end)
+
+    -- Where a preset is used, as texts. The first few are enough.
+    local function usersOf(ctx, h)
+        local address, out = Obj.addr(h), {}
+        for _, s in ipairs(Obj.children(Seq.pool(ctx))) do
+            for _, c in ipairs(Obj.name(s) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(s), h = s }) or {}) do
+                local hit = false
+                for _, p in ipairs(Cue.values(ctx, c.h)) do
+                    for _, v in pairs(p.rows) do hit = hit or Value.presets(v)[address] ~= nil end
+                    hit = hit or Cue.usesPreset(p.h, address)
+                end
+                if hit then out[#out + 1] = "sequence " .. Obj.no(s) .. " cue " .. cueText(c.k) end
+                if #out >= 5 then return out end
+                ctx:work(5)
+            end
+        end
+        return out
+    end
+
+    -- Undo takes the preset away, and the undo of that stores it again from what is in the change log.
+    Thing.undo.phaser = function(ctx, change, a)
+        Preview.needClean()
+        local p = phaserOf(change.args)
+        local h, problem = presetAt(p), nil
+        local again = tostring(change.summary):match("^Undid: (.*)$")
+        local entry = { kind = "phaser", preset = p.ref, args = change.args, undo_of = change.id, deleted = not change.deleted or nil,
+            summary = again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", "") }
+        local does = Json.array({ (change.deleted and "store preset " or "delete preset ") .. p.ref .. (change.deleted and " again" or "") })
+        if change.deleted then
+            if h then fail("changed", "There is another preset " .. p.ref .. " now, so the old one cannot come back there.") end
+            Edit.checkStorePreferences()
+        elseif not h then
+            fail("changed", "Preset " .. p.ref .. " does not exist any more. There is nothing to undo.")
+        else
+            local users = usersOf(ctx, h)
+            if change.print and presetPrint(ctx, h) ~= change.print then
+                problem = "Somebody changed preset " .. p.ref .. " since then. Nothing was undone. To delete it anyway, use override=True."
+            elseif #users > 0 then
+                problem = "Preset " .. p.ref .. " is used in " .. table.concat(users, ", ") .. ". Nothing was undone. Take it out there first."
+                    .. " With override=True and allow_live=True it is deleted, and these cues lose their link to it."
+            end
+            if problem and not a.dry_run and not (a.override and (#users == 0 or a.allow_live)) then fail(#users > 0 and "in_use" or "changed", problem) end
+        end
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem } end
+        local _, id = Thing.change(ctx, entry, function()
+            if change.deleted then return storePhaser(ctx, p, change.args, entry) end
+            ctx:cmd("Delete Preset " .. p.ref .. " /NoConfirmation", true)
+            if not ctx:waitFor(0.5, function() return presetAt(p) == nil end) then
+                fail("not_applied", "MA3 said OK, but preset " .. p.ref .. " is still there.")
+            end
+        end)
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
 end
 -- end recipes
 
