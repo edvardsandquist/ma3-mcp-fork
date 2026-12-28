@@ -52,15 +52,31 @@ def need(condition: Any, text: str) -> None:
         raise Problem(text)
 
 
+def patient(tool: Callable[..., str], *args: Any, **kwargs: Any) -> str:
+    """
+    Run a tool. The live programmer is reserved for one agent for two minutes, also after an earlier
+    run of this check that was stopped. Wait until it is free.
+    """
+    for _ in range(9):
+        try:
+            return tool(*args, **kwargs)
+        except MA3Error as error:
+            if error.code != "busy" or not error.retry_safe:
+                raise
+            print("        another agent, or an earlier run of this check, still has the live programmer. Waiting for it ...")
+            time.sleep(15)
+    return tool(*args, **kwargs)
+
+
 def run(tool: Callable[..., str], *args: Any, **kwargs: Any) -> dict[str, Any]:
     """Run a tool and read its answer."""
-    return json.loads(tool(*args, **kwargs))
+    return json.loads(patient(tool, *args, **kwargs))
 
 
 def refused(code: str, tool: Callable[..., str], *args: Any, **kwargs: Any) -> str:
     """Run a tool that has to stop with this error. Returns its message."""
     try:
-        tool(*args, **kwargs)
+        patient(tool, *args, **kwargs)
     except MA3Error as error:
         if error.code != code:
             raise

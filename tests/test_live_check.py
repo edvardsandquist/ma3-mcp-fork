@@ -9,7 +9,7 @@ import pytest
 from conftest import call
 from fake_ma3 import Cue, Show
 
-from ma3_mcp import server, test_endpoints
+from ma3_mcp import ma3_comm, server, test_endpoints
 from ma3_mcp.errors import MA3Error
 
 
@@ -327,6 +327,22 @@ def test_with_a_person_at_the_other_station(console, check):
 def test_it_does_not_wait_for_a_person_who_is_not_there(check):
     with pytest.raises(SystemExit):
         check("--live", "--auto", "--operator")
+
+
+def test_it_waits_for_the_live_programmer(console, check, monkeypatch):
+    """An earlier run that was stopped still has it for up to two minutes."""
+    waited = []
+
+    def sleep(seconds):
+        if seconds == 15:
+            waited.append(seconds)
+            console.lua.globals().MCP_SERVER_STATE.lease.at -= seconds
+
+    monkeypatch.setattr(test_endpoints.time, "sleep", sleep)
+    ma3_comm.Connection("an earlier run").request("sel.set", {"fixtures": "2"}, changes=True)
+    code, text, report = check("--live", "--auto", "--show", "tour_2026", "--stage")
+    assert code == 0, text
+    assert len(waited) == 8 and text.count("still has the live programmer") == 8
 
 
 def test_a_lost_connection_ends_the_check(console, check, impatient):
