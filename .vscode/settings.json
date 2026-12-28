@@ -14,9 +14,6 @@
       }
     }
   },
-  "chat.tools.terminal.autoApprove": {
-    "./deploy.sh": true
-  },
   // MA3 Terminal profiles for macOS
   // Adjust the path if your MA3 installation is different
   "terminal.integrated.profiles.osx": {

@@ -1,5 +1,11 @@
 #!/bin/bash
-# Deploy MCP Server plugin to MA3 and reload
+# Copy the MCP Server plugin to MA3 and restart it there.
+#
+#   ./deploy.sh           copy the files, reload the plugins, start "MCP Server" again
+#   ./deploy.sh --copy    only copy the files
+#
+# ReloadAllPlugins reloads the plugins of everybody in the show, so ask before you do this while
+# somebody is working.
 #
 # For plugin reload to work, the plugin must be configured with:
 #   - Installed = Yes
@@ -7,91 +13,114 @@
 #
 # See: https://forum.malighting.com/forum/thread/68211-grandma3-vscode-workflow/
 #
-# Configuration:
-#   Set MA3_PLUGIN_DIR environment variable or create .env file with:
-#   MA3_PLUGIN_DIR=/path/to/MALightingTechnology/gma3_X.X.X/shared/resource/lib_plugins/mcp_server
-#
-#   Set MA3_OSC_PORT for OSC reload (default: 8000)
-#   Set MA3_OSC_HOST for remote console (default: 127.0.0.1)
+# Settings, from the environment or from a .env file next to this script:
+#   MA3_PLUGIN_DIR   /path/to/MALightingTechnology/gma3_X.X.X/shared/resource/lib_plugins/mcp_server
+#                    (default: the newest version in ~/MALightingTechnology)
+#   MA3_LIBRARY_DIR  /path/to/MALightingTechnology/gma3_library/datapools/plugins/mcp_server
+#                    (default: next to the version folder)
+#   MA3_PLUGIN_NAME  name in the plugin pool (default: MCP Server)
+#   MA3_OSC_HOST     station that runs the plugin (default: 127.0.0.1)
+#   MA3_OSC_PORT     its OSC port (default: 8000)
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Load .env file if it exists
+# The environment wins over .env, as it does for the MCP server.
 if [[ -f "$SCRIPT_DIR/.env" ]]; then
-    export $(grep -v '^#' "$SCRIPT_DIR/.env" | xargs)
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(MA3_[A-Z_]+)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]%$'\r'}"
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; fi
+        [[ -n "${!key}" ]] || export "$key=$value"
+    done < "$SCRIPT_DIR/.env"
 fi
 
-# Auto-detect MA3 plugin directory if not set
-if [[ -z "$MA3_PLUGIN_DIR" ]]; then
-    # Try to find MALightingTechnology folder
-    if [[ -d "$HOME/MALightingTechnology" ]]; then
-        # Find gma3 version directories (e.g., gma3_2.3.2), excluding non-version dirs
-        # Only match directories like gma3_X.X.X (with version numbers)
-        MA3_VERSION=$(ls -1 "$HOME/MALightingTechnology" | grep -E "^gma3_[0-9]+\.[0-9]+" | sort -V | tail -1)
-        if [[ -n "$MA3_VERSION" ]]; then
-            MA3_PLUGIN_DIR="$HOME/MALightingTechnology/$MA3_VERSION/shared/resource/lib_plugins/mcp_server"
-        fi
+# Auto-detect the plugin directory if it is not set
+if [[ -z "$MA3_PLUGIN_DIR" && -d "$HOME/MALightingTechnology" ]]; then
+    # Only match directories like gma3_X.X.X (with version numbers)
+    MA3_VERSION=$(ls -1 "$HOME/MALightingTechnology" | grep -E "^gma3_[0-9]+\.[0-9]+" | sort -V | tail -1 || true)
+    if [[ -n "$MA3_VERSION" ]]; then
+        MA3_PLUGIN_DIR="$HOME/MALightingTechnology/$MA3_VERSION/shared/resource/lib_plugins/mcp_server"
     fi
 fi
 
 if [[ -z "$MA3_PLUGIN_DIR" ]]; then
     echo "❌ Error: MA3_PLUGIN_DIR not set and could not auto-detect."
     echo ""
-    echo "Please set MA3_PLUGIN_DIR in your environment or .env file:"
-    echo "  export MA3_PLUGIN_DIR=/path/to/MALightingTechnology/gma3_X.X.X/shared/resource/lib_plugins/mcp_server"
-    echo ""
-    echo "Or create a .env file in the project root with:"
+    echo "Set it in your environment or in a .env file in the project root:"
     echo "  MA3_PLUGIN_DIR=/path/to/MALightingTechnology/gma3_X.X.X/shared/resource/lib_plugins/mcp_server"
     exit 1
 fi
 
-# OSC configuration with defaults
+MA3_PLUGIN_DIR="${MA3_PLUGIN_DIR/#\~/$HOME}"
+MA3_PLUGIN_NAME="${MA3_PLUGIN_NAME:-MCP Server}"
 MA3_OSC_HOST="${MA3_OSC_HOST:-127.0.0.1}"
 MA3_OSC_PORT="${MA3_OSC_PORT:-8000}"
+VERSION=$(sed -n 's/^local VERSION = "\(.*\)"$/\1/p' "$SCRIPT_DIR/plugin/mcp_server.lua")
 
-# Create plugin directory if it doesn't exist
-mkdir -p "$MA3_PLUGIN_DIR"
+# The library is where the console imports plugins from and where ReloadAllPlugins looks.
+TARGETS=("$MA3_PLUGIN_DIR")
+ROOT="${MA3_PLUGIN_DIR%%/gma3_[0-9]*}"
+LIBRARY=""
+if [[ -n "$MA3_LIBRARY_DIR" ]]; then
+    LIBRARY="${MA3_LIBRARY_DIR/#\~/$HOME}"
+elif [[ -d "$ROOT/gma3_library" ]]; then
+    LIBRARY="$ROOT/gma3_library/datapools/plugins/mcp_server"
+fi
+if [[ -n "$LIBRARY" ]]; then
+    TARGETS+=("$LIBRARY")
+fi
+# Earlier versions of this script copied to here. Keep it up to date where it exists.
+OLD_LIBRARY="${MA3_PLUGIN_DIR/shared\/resource\/lib_plugins/gma3_library/datapools/plugins}"
+if [[ "$OLD_LIBRARY" != "$MA3_PLUGIN_DIR" && -d "$OLD_LIBRARY" ]]; then
+    TARGETS+=("$OLD_LIBRARY")
+fi
 
-# Also deploy to gma3_library datapools (where ReloadAllPlugins looks)
-MA3_LIBRARY_DIR=$(echo "$MA3_PLUGIN_DIR" | sed 's|shared/resource/lib_plugins|gma3_library/datapools/plugins|')
-mkdir -p "$MA3_LIBRARY_DIR"
+echo "📦 Copying plugin $VERSION to MA3..."
+for target in "${TARGETS[@]}"; do
+    echo "   $target/"
+    mkdir -p "$target"
+    cp "$SCRIPT_DIR/plugin/mcp_server.lua" "$SCRIPT_DIR/plugin/MCP Server.xml" "$target/"
+done
+if [[ -n "$LIBRARY" ]]; then
+    # For "Import": the description goes into the plugins folder itself. It names the folder of the Lua file.
+    cp "$SCRIPT_DIR/plugin/MCP Server.xml" "$(dirname "$LIBRARY")/"
+fi
 
-echo "📦 Copying plugin files to MA3..."
-echo "   Resource: $MA3_PLUGIN_DIR/"
-echo "   Library:  $MA3_LIBRARY_DIR/"
-cp "$SCRIPT_DIR/plugin/mcp_server.lua" "$MA3_PLUGIN_DIR/"
-cp "$SCRIPT_DIR/plugin/MCP Server.xml" "$MA3_PLUGIN_DIR/"
-cp "$SCRIPT_DIR/plugin/mcp_server.lua" "$MA3_LIBRARY_DIR/"
-cp "$SCRIPT_DIR/plugin/MCP Server.xml" "$MA3_LIBRARY_DIR/"
+if [[ "$1" == "--copy" ]]; then
+    echo "✅ Copied. Reload it at the console:  ReloadAllPlugins"
+    exit 0
+fi
 
-echo "🔄 Sending OSC reload command to $MA3_OSC_HOST:$MA3_OSC_PORT..."
-python3 -c "
+echo "🔄 Sending OSC reload commands to $MA3_OSC_HOST:$MA3_OSC_PORT..."
+python3 - "$MA3_OSC_HOST" "$MA3_OSC_PORT" "$MA3_PLUGIN_NAME" <<'PYTHON'
 import socket
+import sys
 import time
 
-def send_osc(ip, port, address, message):
-    # Build OSC message
-    address_padded = address + '\0' * (4 - len(address) % 4)
-    type_tag = ',s' + '\0\0'
-    message_padded = message + '\0' * (4 - len(message) % 4)
-    packet = address_padded.encode() + type_tag.encode() + message_padded.encode()
-    
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.sendto(packet, (ip, port))
-    sock.close()
+host, port, name = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 
-# 1. Stop plugin first (frees the Lua state)
-send_osc('$MA3_OSC_HOST', $MA3_OSC_PORT, '/cmd', 'Off Plugin 1')
-time.sleep(0.5)
 
-# 2. Reload plugins from disk (updates Lua code from external files)
-send_osc('$MA3_OSC_HOST', $MA3_OSC_PORT, '/cmd', 'ReloadAllPlugins')
-time.sleep(0.5)
+def padded(text):
+    """OSC text: ends with a zero, length divisible by four."""
+    data = text.encode()
+    return data + b"\0" * (4 - len(data) % 4)
 
-# 3. Start plugin again (loads fresh Lua code)
-send_osc('$MA3_OSC_HOST', $MA3_OSC_PORT, '/cmd', 'Call Plugin 1')
-"
 
-echo "✅ Done! Plugin reloaded."
+def command(text, seconds):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(padded("/cmd") + padded(",s") + padded(text), (host, port))
+    time.sleep(seconds)
+
+
+# By name, because the pool number is different in every show.
+command(f'Plugin "{name}" "stop"', 2)  # an edit that is running can still clean up
+command(f'Off Plugin "{name}"', 0.5)  # frees the Lua state
+command("ReloadAllPlugins", 0.5)  # reads the files from disk
+command(f'Plugin "{name}"', 0)
+PYTHON
+
+echo "✅ Sent. OSC does not tell whether it arrived: ma3_status has to show plugin version $VERSION now."
+echo "   If it does not, delete the plugin in the pool and import it again."
