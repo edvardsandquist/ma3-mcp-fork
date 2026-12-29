@@ -80,6 +80,7 @@ class Rig:
         self.layers, self.classes = ["Floor", "Truss"], ["Wash"]
         self.owner = self.copy = None  # who has the patch open, and what
         self.path = []  # where the commands of that user go
+        self.lost = []  # what that user changes in the live patch meanwhile: it is lost when the copy takes its place
         self.live = self.build("LivePatch", 9)
 
     @staticmethod
@@ -200,14 +201,25 @@ class Rig:
         h.change = change
         return h
 
+    def edited(self, f, user):
+        """To be called before a command changes a fixture in the live patch."""
+        from fake_ma3 import CommandError
+        if self.owner not in (None, user):
+            raise CommandError(CONFLICT)
+        if self.owner:
+            self.lost.append((f, f.name, f.patch, dict(f._props)))
+
     def close(self):
         """The copy takes the place of the patch."""
         console, patch = self.console, self.copy
+        for f, name, address, props in reversed(self.lost):
+            f.name, f.patch, f._props = name, address, props
+        self.lost = []
         self.owner, self.copy = None, None
         console.patch_menu._kids = []
         self.types = [h.data for h in patch.FixtureTypes._kids]
         old, old_channels = console.fixtures, console.channels
-        console.fixtures, console.channels, new_ui, new_sf = [], [], {}, {}
+        console.fixtures, console.channels, new_ui, new_sf, new_of = [], [], {}, {}, {}
 
         def take(node, parent):
             f = node.source
@@ -224,7 +236,7 @@ class Rig:
                 area_patch.mode(console, g, *[node.ModeDirect.size] * (node.ModeDirect.size > 0), own=False)
             new_ui.update(zip(before, g.channels))
             if f:
-                new_sf[f.index] = g.index
+                new_sf[f.index], new_of[id(f)] = g.index, g
             for c in node._kids:
                 take(c, g)
 
@@ -232,6 +244,9 @@ class Rig:
             take(node, None)
         for f in old:
             f._valid = False
+        for g in console.fixtures:
+            if main := g._props.get("multipatchmain"):
+                g._props = g._props | {"multipatchmain": new_of[id(main)]}
 
         def moved(rows):
             return {new_ui[int(ui)] + ui % 1: v for ui, v in rows.items() if int(ui) in new_ui}
@@ -267,7 +282,8 @@ class Rig:
 def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
     g = console.lua.globals()
-    rig = console.rig = Rig(console)
+    rig, lua_data = Rig(console), g["ShowData"]()
+    console.rig = rig
     count = g["GetSubfixtureCount"]
 
     def patch():
@@ -285,6 +301,8 @@ def install(console):
         h.Destination = rig.here()
         return h
 
+    console.data_pools = lua_data.DataPools = rig.branch("DataPools", None, 3)
+    console.data_pools._kids = [console.pool]
     layout = rig.branch("Stage", rig.branch("Layouts", None, 1), 1, "Layout")
     for i, name in enumerate(["Spot 1", "Spot 2", "PAR 101"], 1):
         rig.branch(name, layout, i, "Element")._props = {"assigntype": "Fixture", "object": name}
@@ -309,7 +327,9 @@ def command(console, user, word, rest, options, text):
             return "Object not found"
         if here.name == "FixtureTypes" and here._kids[i]._props["used"]:
             return "Failed"
-        del here._kids[i]
+        gone = here._kids.pop(i)
+        if source := getattr(gone, "source", None):  # the trap: its multipatch fixtures go along
+            here._kids = [h for h in here._kids if h._props.get("multipatchmain") is not source]
         return "OK"
     if word == "delete" and rest.lower().startswith("fixture "):
         return "Failed"

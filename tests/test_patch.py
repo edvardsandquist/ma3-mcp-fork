@@ -232,6 +232,14 @@ def test_undo_when_the_old_address_is_taken(rig):
     assert e.code == "occupied" and "fixture 10" in str(e) and addresses(rig, 1) == ["8.001"]
 
 
+def test_an_undo_names_everything_that_override_accepts(rig):
+    change = patch({"fixtures": "1", "address": "8.001"})["change_id"]
+    rig.command(rig.operator, 'Set Fixture 1 Property "Break1" "8.301"')
+    rig.command(rig.operator, 'Set Fixture 10 Property "Break1" "1.010"')
+    e = error(server.ma3_undo_change, change)
+    assert e.code == "changed" and "8.301" in str(e) and "taken" in str(e) and "fixture 10" in str(e)
+
+
 def test_undo_needs_the_same_permissions(rig):
     change = patch({"fixtures": "1", "address": "8.001"})["change_id"]
     rig.operator.cmd("Fixture 1 At 50")

@@ -94,6 +94,7 @@ def command(console, user, word, rest, options, text):
         return "Illegal object"
     if f._locked:
         return "Object locked"
+    console.rig.edited(f, user)
     if number and key == "rotdirect":
         turn(f, *map(float, m[3].split(",")))
     elif number:

@@ -208,7 +208,9 @@ def test_undo_and_redo(show):
     before = everything(show)
     r = clone("1 Thru 4", "11 Thru 14")
     after = everything(show)
+    show.global_vars.data["MCP_SETUP"] = "no"
     plan = call(server.ma3_undo_change, r["change_id"], dry_run=True)
+    show.global_vars.data["MCP_SETUP"] = "yes"
     assert plan["dry_run"] and everything(show) == after
     u = call(server.ma3_undo_change, r["change_id"])
     assert everything(show) == before and "warnings" not in u

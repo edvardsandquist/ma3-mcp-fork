@@ -2,6 +2,7 @@
 
 import pytest
 from area_fixtures import look, unlock
+from area_patch import add_multipatch
 from conftest import call, change_log, error, look_of, state
 
 from ma3_mcp import server
@@ -225,3 +226,39 @@ def test_nothing_is_changed_when_the_show_cannot_be_saved(rig, monkeypatch):
         assert error(change).code == "not_saved"
     assert look(rig) == before
     assert "saved_show" not in add(save_show=False)
+
+
+def test_multipatch_fixtures_go_along(rig):
+    for no, main in ((1, 104), (2, 104), (3, 103)):
+        add_multipatch(rig, no, rig.fixture(main), f"12.{no}01")
+    asked = call(server.ma3_delete_fixtures, "102 + 104", dry_run=True)
+    assert [(m["of"], m["address"]) for m in asked["used_by"]["multipatch"]] == [(104, "12.101"), (104, "12.201")] and "2 multipatch fixtures of them" in asked["would_stop"]
+    r = call(server.ma3_delete_fixtures, "102 + 104", override=True)
+    assert [f["fid"] for f in r["deleted"]] == [102, 104]
+    assert [f.fid for f in rig.fixtures if not f._parent][-5:] == [10, 101, 103, 201, None]
+    assert rig.fixtures[-1]._props["multipatchmain"] is rig.fixture(103)
+
+
+def test_the_undo_of_a_failed_add_leaves_the_fixtures_of_others_alone(rig):
+    """Somebody took the numbers a moment earlier, with the same type and mode."""
+    rig.lua.globals()["CheckFIDCollision"] = lambda *_: False
+    assert error(server.ma3_add_fixtures, "Aura", 2, 301, "3", "Standard").code == "occupied"
+    failed = call(server.ma3_get_change_log)["changes"][0]["id"]
+    rig.lua.globals()["CheckFIDCollision"] = lambda fid, *_: rig.fixture(fid) is None
+    add(2)
+    e = error(server.ma3_undo_change, failed, override=True)
+    assert e.code == "cannot_undo" and "did not add" in str(e) and rig.fixture(301) and rig.fixture(302)
+
+
+def test_other_data_pools_count_as_well(rig):
+    pool = type(rig.pool)(rig, 2, "Festival")
+    pool.Groups = type(rig.pool)(rig, 5, "Groups", pool)
+    rig.data_pools._kids.append(pool)
+    here, rig.pool.Groups = rig.pool.Groups, pool.Groups
+    rig.add_group(7, "Theirs", [102])
+    rig.pool.Groups = here
+    before = everything(rig)
+    e = error(server.ma3_delete_fixtures, "102 Thru 103")
+    assert e.code == "in_use" and everything(rig) == before
+    groups = call(server.ma3_delete_fixtures, "102", dry_run=True)["used_by"]["groups"]
+    assert {"no": 7, "name": "Theirs", "data_pool": "Festival", "fixtures_used": 1} in groups

@@ -338,3 +338,10 @@ def test_the_console_ends_the_plugin(console, impatient, tool, args):
             except server.MA3Error as e:
                 assert e.code in ("cannot_undo", "occupied", "not_found"), sent[nth]  # nothing of it was done yet
         assert state(console) == before and console.sequence(7) is None, sent[nth]
+
+
+def test_names_are_no_numbers(console):
+    console.sequence(5).name = "7"
+    change = call(server.ma3_set_sequence, 5, "07")["change_id"]
+    call(server.ma3_undo_change, change)
+    assert console.sequence(5).name == "7"

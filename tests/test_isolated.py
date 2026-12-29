@@ -735,13 +735,14 @@ def test_the_operator_can_allow_a_shared_profile(shared):
     assert error(server.ma3_apply_preset_to_cue, "4.1", "1", 12).code == "shared_profile"
 
 
-@pytest.mark.parametrize("command", ['SetGlobalVariable "MCP_SHARED_PROFILE" "yes"', 'SetGlobalVariable mcp_shared_profile yes'])
+@pytest.mark.parametrize("command", ['SetGlobalVariable "MCP_SHARED_PROFILE" "yes"', 'SetGlobalVariable mcp_shared_profile yes',
+                                     'SetGlobalVariable "MCP_SETUP" "yes"'])
 def test_the_agent_cannot_allow_it_itself(shared, command):
     """The error message contains the command, so an agent with full access could be tempted."""
     shared.global_vars.data["MCP_MODE"] = "full"
     e = error(server.ma3_command, command)
     assert (e.code, e.ran) == ("locked", "no") and "Ask them" in str(e)
-    assert "MCP_SHARED_PROFILE" not in shared.global_vars.data
+    assert not {"MCP_SHARED_PROFILE", "MCP_SETUP"} & set(shared.global_vars.data)
 
 
 # ---- batches that stop ----------------------------------------------------------------------------

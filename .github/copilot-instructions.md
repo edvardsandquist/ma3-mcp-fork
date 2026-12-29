@@ -293,6 +293,7 @@ Measured on onPC 2.5.1 as well.
 - A multipatch fixture has no fixture ID. Its address on the command line is `Multipatch 1`, `MultipatchMain` is the handle
   of its main fixture, and it has a DMX address of its own.
 - Creating one gives other fixtures another patch index, so never keep one.
+- When a fixture is deleted, MA3 deletes its multipatch fixtures as well.
 - `ToAddr()` of a fixture without any ID gives something like `Stage 1.2.39`. `ObjectList` finds another fixture there.
 
 ### The patch: adding and deleting fixtures

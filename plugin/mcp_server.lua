@@ -4185,11 +4185,11 @@ do
         return out
     end
 
-    -- "2.5" and "2.500" and "   2.50" are the same.
-    function Thing.same(a, b)
+    -- "2.5" and "2.500" and "   2.50" are the same, but not as names.
+    function Thing.same(a, b, property)
         a, b = trim(a or ""), trim(b or "")
         local x, y = tonumber(a), tonumber(b)
-        if x and y then return math.abs(x - y) <= 0.0051 end
+        if x and y and property ~= "Name" then return math.abs(x - y) <= 0.0051 end
         return a == b
     end
 
@@ -4200,7 +4200,7 @@ do
         if value:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in \"" .. name .. "\".") end
         ctx:cmd("Set " .. address .. ' Property "' .. name .. '" "' .. value .. '"', true)
         local now = Obj.text(h, name) or ""
-        if not Thing.same(now, value) then
+        if not Thing.same(now, value, name) then
             fail("not_applied", "MA3 said OK, but " .. name .. " of " .. address .. " is \"" .. now .. "\" and not \"" .. value .. "\".")
         end
         return now
@@ -4244,6 +4244,24 @@ do
         return entry, id
     end
 
+    -- While somebody has the patch menu open, MA3 works on a copy of the patch. Changes from another
+    -- station are refused then, and those from the same station are lost when it is closed.
+    function Thing.patchOpen()
+        local ok, data = pcall(ShowData)
+        for _, c in ipairs(ok and data and Obj.children(data) or {}) do
+            if Obj.name(c) == "Patch" and #Obj.children(c) > 0 then
+                return "Somebody has the patch menu open, so changes to the patch would be refused or lost. Nothing was changed. Ask the operator to close it."
+            end
+        end
+        return nil
+    end
+
+    -- For an undo that has nothing to do: it would count as done, and the change could never be undone later.
+    function Thing.nothingLeft(problem)
+        fail("cannot_undo", problem and "There is nothing left to undo: " .. problem:match("^[^:]*: (.-)%. Nothing was undone") .. "." or
+            "Everything is as it was before this change already, so there is nothing to undo.")
+    end
+
     -- How each kind of change is undone: Thing.undo[kind] = function(ctx, change, a) return result end
     -- ma3_undo_change has made sure that it was not undone before. The function does everything else:
     -- a.dry_run, stopping with fail("changed", ...) when somebody changed the same since then unless
@@ -4262,10 +4280,10 @@ do
                 for name, was in pairs(item.before) do
                     if item.after[name] then
                         local now = Obj.text(h, name) or ""
-                        if not Thing.same(now, item.after[name]) and not Thing.same(now, was) then
+                        if not Thing.same(now, item.after[name], name) and not Thing.same(now, was, name) then
                             newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now"
                         end
-                        if not Thing.same(now, was) then values[name], any = was, true end
+                        if not Thing.same(now, was, name) then values[name], any = was, true end
                     end
                 end
                 if any then
@@ -4278,6 +4296,7 @@ do
             .. ". Nothing was undone. To lose the newer values, use override=True." or nil
         if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and problem or nil } end
         if problem and not a.override then fail("changed", problem) end
+        if #items == 0 then Thing.nothingLeft(problem) end
         local again = tostring(change.summary):match("^Undid: (.*)$")
         local _, id = Thing.setAll(ctx, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""), items,
             { undo_of = change.id, setup = change.setup, kind = change.kind })
@@ -7580,7 +7599,7 @@ operation("cmd", "program", "the command", function(ctx, a)
     end
     Mode.require("full", "\"" .. text .. "\"")
     -- Errors tell which command the person at the console can use. An agent must not run it itself.
-    if lower(text):find("mcp_mode", 1, true) or lower(text):find("mcp_shared_profile", 1, true) then
+    if lower(text):find("mcp_mode", 1, true) or lower(text):find("mcp_shared_profile", 1, true) or lower(text):find("mcp_setup", 1, true) then
         fail("locked", "What agents may do is up to the person at the console. Ask them. Nothing was run.")
     end
     local window = asks(text)
@@ -9670,7 +9689,8 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
     -- Sends what is needed and reads it back: one step for Oops, one line in the change log.
     --   items: list of { address =, h =, to = { x =, y =, z =, turn = } }, with only what changes
     local PROPERTIES = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "turn", "RotDirect" } }
-    local function move(ctx, summary, items, undoOf)
+    --   check: looks once more, right before the first command, whether something speaks against it
+    local function move(ctx, summary, items, undoOf, check)
         local entry = { kind = "positions", summary = summary, undo_of = undoOf, items = Json.array({}) }
         local function only(at, to)
             local out = {}
@@ -9681,24 +9701,35 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
             entry.items[i] = { address = item.address, name = Obj.name(item.h), before = only(placeOf(item.h), item.to) }
         end
         ctx.summary = summary
-        local _, id = Thing.change(ctx, entry, function()
+        -- All of it in one frame, so that nobody can open the patch or start a cue in between.
+        return ctx:hold(function()
+            local open = Thing.patchOpen()
+            if open then fail("busy", open) end
+            check()
             for i, item in ipairs(items) do
-                for _, p in ipairs(PROPERTIES) do
-                    local v = item.to[p[1]]
-                    if v then
-                        ctx:cmd("Set " .. item.address .. ' Property "' .. p[2] .. '" "' .. (p[1] == "turn" and v or plain(v)) .. '"', true)
-                        local now = placeOf(item.h)
-                        entry.items[i].after = only(now, item.to)
-                        if differs(now, { [p[1]] = v }) then
-                            fail("not_applied", "MA3 said OK, but " .. p[2] .. " of " .. item.address .. " is \"" .. tostring(now[p[1]])
-                                .. "\" and not \"" .. tostring(v) .. "\".")
+                if indexOf(item.h) == nil or differs(placeOf(item.h), entry.items[i].before) then
+                    fail("changed", "Somebody moved " .. item.address .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                end
+            end
+            local _, id = Thing.change(ctx, entry, function()
+                for i, item in ipairs(items) do
+                    for _, p in ipairs(PROPERTIES) do
+                        local v = item.to[p[1]]
+                        if v then
+                            ctx:cmd("Set " .. item.address .. ' Property "' .. p[2] .. '" "' .. (p[1] == "turn" and v or plain(v)) .. '"', true)
+                            local now = placeOf(item.h)
+                            entry.items[i].after = only(now, item.to)
+                            if differs(now, { [p[1]] = v }) then
+                                fail("not_applied", "MA3 said OK, but " .. p[2] .. " of " .. item.address .. " is \"" .. tostring(now[p[1]])
+                                    .. "\" and not \"" .. tostring(v) .. "\".")
+                            end
                         end
                     end
+                    ctx:work(20)
                 end
-                ctx:work(20)
-            end
+            end)
+            return id
         end)
-        return id
     end
 
     -- Moves fixtures.   plans: list of { sf =, to = { x =, rot_z =, ... } }
@@ -9767,14 +9798,15 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
         end
         local along = countKeys(Fixture.family(ctx, set)) - countKeys(set)
         if along > 0 then out.fixtures_or_cells_in_them = along end
-        local effect = effectOf(ctx, set)
+        local effect, open = effectOf(ctx, set), Thing.patchOpen()
         if a.dry_run then
-            out.dry_run, out.summary = true, summary
-            if effect and a.allow_live then ctx:warn(effect .. ".") else out.would_stop = effect end
+            out.dry_run, out.summary, out.would_stop = true, summary, open
+            if effect and a.allow_live then ctx:warn(effect .. ".") else out.would_stop = open or effect end
             return out
         end
+        if open then fail("busy", open) end
         if not a.allow_live then stopIfAimed(effect) end
-        out.change_id = move(ctx, summary, items)
+        out.change_id = move(ctx, summary, items, nil, function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end)
         for i, item in ipairs(items) do row(i, item.was, placeOf(item.h)) end
         return out
     end
@@ -9799,11 +9831,14 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
         end
         local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
             .. ". Nothing was undone. To lose the newer values, use override=True." or nil
-        local effect = not a.allow_live and effectOf(ctx, set) or nil
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and problem or effect } end
+        local effect, open = not a.allow_live and effectOf(ctx, set) or nil, Thing.patchOpen()
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = open or not a.override and problem or effect } end
+        if open then fail("busy", open) end
         if problem and not a.override then fail("changed", problem) end
+        if #items == 0 then Thing.nothingLeft(problem) end
         stopIfAimed(effect)
-        return { undone = change.id, summary = change.summary, does = does, change_id = move(ctx, undoneText(change.summary), items, change.id) }
+        return { undone = change.id, summary = change.summary, does = does, change_id = move(ctx, undoneText(change.summary), items, change.id,
+            function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end) }
     end
 
     operation("pos.get", "read", "the query", function(ctx, a)
@@ -10148,18 +10183,6 @@ do
             return out
         end
 
-        -- While somebody has the patch menu open, MA3 works on a copy of the patch. Changes from another
-        -- station are refused then, and those from the same station are lost when it is closed.
-        local function openPatch()
-            local ok, data = pcall(ShowData)
-            for _, c in ipairs(ok and data and Obj.children(data) or {}) do
-                if Obj.name(c) == "Patch" and #Obj.children(c) > 0 then
-                    return "Somebody has the patch menu open, so changes to the patch would be refused or lost. Nothing was changed. Ask the operator to close it."
-                end
-            end
-            return nil
-        end
-
         -- Whether something is playing or set on this fixture now, so that a change of its DMX shows on stage.
         local function active(ctx, r)
             local main = Obj.get(r.h, "MultipatchMain")
@@ -10265,7 +10288,7 @@ do
                 end
                 out.unpatched, out.conflicts = unpatched, conflictsOut(overlaps(ctx, list))
             end
-            if openPatch() then ctx:warn("Somebody has the patch menu open. What they changed there is not in this answer yet.") end
+            if Thing.patchOpen() then ctx:warn("Somebody has the patch menu open. What they changed there is not in this answer yet.") end
             return out
         end)
 
@@ -10348,7 +10371,7 @@ do
             if setup and not a.dry_run then Setup.require(ctx, "changing the patch") end
 
             local stop, texts = problems or {}, {}
-            local open = openPatch()
+            local open = Thing.patchOpen()
             if open then table.insert(stop, 1, { "busy", open, always = true }) end
             local hits = next(moved) and overlaps(ctx, spans(ctx, rows, at), function(s) return moved[s.row] and moved[s.row][s.part] end) or {}
             for i, c in ipairs(hits) do
@@ -10392,7 +10415,10 @@ do
                 for _, s in ipairs(stop) do if stops(s) then out.would_stop = (out.would_stop and out.would_stop .. " " or "") .. s[2] end end
                 return out
             end
-            for _, s in ipairs(stop) do if stops(s) then fail(s[1], s[2], s.live and { on_stage_now = live } or nil) end end
+            -- All reasons at once: one override accepts every one that it is for.
+            local first, all = nil, {}
+            for _, s in ipairs(stop) do if stops(s) then first = first or s all[#all + 1] = s[2] end end
+            if first then fail(first[1], table.concat(all, " And: "), not a.allow_live and #live > 0 and { on_stage_now = live } or nil) end
             if #items == 0 then out.unchanged = true return out end
 
             -- Everything in one frame: nobody can get in between, and fixtures that change places never share an address on stage.
@@ -10400,7 +10426,7 @@ do
             for key, v in pairs(more or {}) do entry[key] = v end
             for i, it in ipairs(items) do entry.items[i] = { address = it.row.address, name = it.row.name, before = it.before, after = it.after } end
             ctx:hold(function()
-                local gone = openPatch()
+                local gone = Thing.patchOpen()
                 if gone then fail("busy", gone) end
                 for _, it in ipairs(items) do
                     local h = Obj.at(it.row.address)
@@ -10580,6 +10606,7 @@ do
                 problems[1] = { "changed", "Somebody changed the same things since then: " .. table.concat(newer, "; ", 1, math.min(#newer, 20))
                     .. ". Nothing was undone. To lose the newer values, use override=True." }
             end
+            if #items == 0 and not a.dry_run and (#newer == 0 or a.override) then Thing.nothingLeft(problems[1] and problems[1][2]) end
             local again = tostring(change.summary):match("^Undid: (.*)$")
             local out = carryOut(ctx, a, rows, items, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""),
                 { undo_of = change.id }, problems)
@@ -10946,6 +10973,10 @@ do
                 return true
             end
             if not ctx:waitFor(5, there) then
+                for _, f in ipairs(plan.fixtures) do -- so that the undo knows which ones are from here
+                    local now = not before.byId[f.fid] and all.byId[f.fid]
+                    if now then entry.items[#entry.items + 1] = { fid = f.fid, after = Rig.record(now) } end
+                end
                 fail("not_applied", "MA3 said OK, but the new fixtures are not in the patch as planned. Look at the patch, and undo this change if some of them are there.")
             end
             local gone, names = {}, 0
@@ -11002,53 +11033,65 @@ do
             table.insert(out[key], value)
         end
         for _, f in ipairs(all.list) do if set[f.sf] and f.fid and not mine[f.fid] then note("inside", f.fid, "other fixtures inside them") end end
-        local pools = DataPool()
-        for _, kind in ipairs({ "Groups", "Worlds" }) do
-            for _, h in ipairs(Obj.children(Obj.field(pools, kind))) do
-                local n, rows = 0, Obj.get(h, "SelectionData")
-                for _, row in ipairs(type(rows) == "table" and rows or {}) do if set[tonumber(row.sf_index) or -1] then n = n + 1 end end
-                if n > 0 then note(lower(kind), { no = Obj.no(h), name = Obj.name(h), fixtures_used = n }, lower(kind)) end
-                ctx:work(5)
+        for _, f in ipairs(all.list) do
+            local main = not f.fid and Obj.get(f.h, "MultipatchMain")
+            if Obj.is(main) and set[tonumber(Obj.field(main, "SubfixtureIndex")) or -1] then
+                note("multipatch", { of = tonumber(Obj.field(main, "fid")), name = f.name, address = f.address ~= "" and f.address or nil }, "multipatch fixtures of them")
             end
         end
-        for _, y in ipairs(Obj.children(Obj.field(pools, "Layouts"))) do
-            local n = 0
-            for _, e in ipairs(Obj.children(y)) do
-                -- Once somebody had the patch open, the object of an element is gone until the show is loaded again. Its
-                -- name is still there, so this can also find another fixture with the same name.
-                local ok, name = pcall(function() return e:Get("Object", Enums.Roles.Display) end)
-                if ok and Obj.text(e, "AssignType") == "Fixture" and names[tostring(name)] then n = n + 1 end
-                ctx:work(1)
-            end
-            if n > 0 then note("layouts", { no = Obj.no(y), name = Obj.name(y), elements = n }, "layouts") end
-        end
-        for _, pool in ipairs(Obj.children(Obj.field(pools, "PresetPools"))) do
-            for _, h in ipairs(Obj.children(pool)) do
-                local ok, data = pcall(function() return GetPresetData(h, false, false) end)
-                for key, d in pairs(ok and type(data) == "table" and data or {}) do
-                    if type(key) == "number" and type(d) == "table" and channels[tonumber(d.ui_channel_index) or key] then
-                        note("presets", tostring(Obj.no(pool)) .. "." .. tostring(Obj.no(h)) .. " " .. tostring(Obj.name(h)), "presets")
-                        break
-                    end
+        local function lookIn(pools, name) -- name: of a data pool that is not the one in use
+            for _, kind in ipairs({ "Groups", "Worlds" }) do
+                for _, h in ipairs(Obj.children(Obj.field(pools, kind))) do
+                    local n, rows = 0, Obj.get(h, "SelectionData")
+                    for _, row in ipairs(type(rows) == "table" and rows or {}) do if set[tonumber(row.sf_index) or -1] then n = n + 1 end end
+                    if n > 0 then note(lower(kind), { no = Obj.no(h), name = Obj.name(h), data_pool = name, fixtures_used = n }, lower(kind)) end
+                    ctx:work(5)
                 end
-                ctx:work(20)
+            end
+            for _, y in ipairs(Obj.children(Obj.field(pools, "Layouts"))) do
+                local n = 0
+                for _, e in ipairs(Obj.children(y)) do
+                    -- Once somebody had the patch open, the object of an element is gone until the show is loaded again. Its
+                    -- name is still there, so this can also find another fixture with the same name.
+                    local ok, name = pcall(function() return e:Get("Object", Enums.Roles.Display) end)
+                    if ok and Obj.text(e, "AssignType") == "Fixture" and names[tostring(name)] then n = n + 1 end
+                    ctx:work(1)
+                end
+                if n > 0 then note("layouts", { no = Obj.no(y), name = Obj.name(y), data_pool = name, elements = n }, "layouts") end
+            end
+            for _, pool in ipairs(Obj.children(Obj.field(pools, "PresetPools"))) do
+                for _, h in ipairs(Obj.children(pool)) do
+                    local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+                    for key, d in pairs(ok and type(data) == "table" and data or {}) do
+                        if type(key) == "number" and type(d) == "table" and channels[tonumber(d.ui_channel_index) or key] then
+                            note("presets", tostring(Obj.no(pool)) .. "." .. tostring(Obj.no(h)) .. " " .. tostring(Obj.name(h)) .. (name and " (data pool " .. name .. ")" or ""), "presets")
+                            break
+                        end
+                    end
+                    ctx:work(20)
+                end
+            end
+            for i, h in ipairs(Obj.children(name and Obj.field(pools, "Sequences") or Seq.pool(ctx))) do
+                local cues = {}
+                ctx.step = "sequence " .. i
+                for _, c in ipairs(Obj.name(h) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(h), h = h }) or {}) do
+                    local n = 0
+                    for _, p in ipairs(Cue.values(ctx, c.h)) do for ui in pairs(p.rows) do if channels[math.floor(ui)] then n = n + 1 end end end
+                    if n > 0 then cues[#cues + 1] = cueText(c.k) end
+                end
+                if #cues > 0 then note("sequences", { sequence = Obj.no(h), sequence_name = Obj.name(h), data_pool = name, in_cues = table.concat(cues, ", ", 1, math.min(#cues, 50)) .. (#cues > 50 and " ..." or "") }, "sequences") end
             end
         end
-        for i, h in ipairs(Obj.children(Seq.pool(ctx))) do
-            local cues = {}
-            ctx.step = "sequence " .. i
-            for _, c in ipairs(Obj.name(h) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(h), h = h }) or {}) do
-                local n = 0
-                for _, p in ipairs(Cue.values(ctx, c.h)) do for ui in pairs(p.rows) do if channels[math.floor(ui)] then n = n + 1 end end end
-                if n > 0 then cues[#cues + 1] = cueText(c.k) end
-            end
-            if #cues > 0 then note("sequences", { sequence = Obj.no(h), sequence_name = Obj.name(h), in_cues = table.concat(cues, ", ", 1, math.min(#cues, 50)) .. (#cues > 50 and " ..." or "") }, "sequences") end
+        local current = DataPool()
+        lookIn(current)
+        for _, pool in ipairs(Obj.children(Obj.field(ShowData(), "DataPools"))) do
+            if Obj.addr(pool) ~= Obj.addr(current) then lookIn(pool, tostring(Obj.name(pool) or Obj.no(pool))) end
         end
         for ui in pairs(channels) do
             local source = Channel.source(ui) or Channel.source(ui + Value.RELATIVE)
             if source then out.live = true break end
         end
-        for i, w in ipairs(words) do words[i] = #out[w[1]] .. " " .. (#out[w[1]] == 1 and w[2] ~= "other fixtures inside them" and w[2]:gsub("s$", "") or w[2]) end
+        for i, w in ipairs(words) do words[i] = #out[w[1]] .. " " .. (#out[w[1]] == 1 and not w[2]:find("them$") and w[2]:gsub("s$", "") or w[2]) end
         return out, #words > 0 and table.concat(words, ", ") or nil
     end
 
@@ -11077,10 +11120,16 @@ do
                 if not parent then return false end
                 Rig.enter(ctx, way, parent)
                 for i = #found, 1, -1 do -- from the end: the ones before keep their place
-                    local f, n = found[i], #Obj.children(parent)
+                    local f, was = found[i], Obj.children(parent)
+                    -- Except when multipatch fixtures went: MA3 deletes them together with their main fixture.
+                    if not was[f.at] or tonumber(Obj.field(was[f.at], "fid")) ~= f.fid then
+                        f.at = nil
+                        for at, h in ipairs(was) do if tonumber(Obj.field(h, "fid")) == f.fid then f.at = at break end end
+                        if not f.at then fail("changed", "Fixture " .. f.fid .. " is not where it was just now.") end
+                    end
                     ctx:cmd("Delete " .. f.at .. " /NoConfirmation", true)
                     local now = Obj.children(parent)
-                    if #now ~= n - 1 or (now[f.at] and tonumber(Obj.field(now[f.at], "fid")) == f.fid) then
+                    if #now >= #was or (now[f.at] and tonumber(Obj.field(now[f.at], "fid")) == f.fid) then
                         fail("not_applied", "MA3 said OK, but fixture " .. f.fid .. " is still in the patch.")
                     end
                 end
@@ -11122,7 +11171,7 @@ do
             end)
             entry.left = #left > 0 and Json.array(left) or nil
             if not ok then
-                if type(err) == "table" and #left < #ids then err.message = err.message .. " " .. (#ids - #left) .. " of the " .. #ids .. " fixtures are gone. Still there: " .. table.concat(left, ", ") .. "." end
+                if type(err) == "table" and #left < #ids then err.message = err.message .. " " .. (#ids - #left) .. " of the " .. #ids .. " fixtures are gone. Still there: " .. (#left > 0 and table.concat(left, ", ") or "none") .. "." end
                 error(err, 0)
             end
             if not done then fail("not_applied", "MA3 said OK, but these fixtures are still in the patch: " .. table.concat(left, ", ") .. ".") end
@@ -11253,9 +11302,12 @@ do
 
     Thing.undo.fixtures_added = function(ctx, change, a)
         if not a.dry_run then Rig.start(ctx, "taking added fixtures out again") end
-        local all, ids, newer = Rig.fixtures(ctx), {}, {}
-        for i, f in ipairs(change.plan.fixtures) do
-            local now, was = all.byId[math.floor(f.fid)], change.items[i] and change.items[i].after
+        local all, ids, newer, added = Rig.fixtures(ctx), {}, {}, {}
+        for _, item in ipairs(change.items or {}) do if item.after then added[math.floor(item.fid)] = item.after end end
+        if next(added) == nil then fail("cannot_undo", "This change did not add any fixtures, so there is nothing to undo. Fixtures with these IDs are from somebody else.") end
+        for _, f in ipairs(change.plan.fixtures) do
+            local was = added[math.floor(f.fid)]
+            local now = was and all.byId[math.floor(f.fid)] -- one that was not added here belongs to somebody else
             if now and (now.type ~= change.plan.type or now.mode ~= change.plan.mode) then
                 fail("changed", "Fixture " .. math.floor(f.fid) .. " is another one now (" .. tostring(now.type) .. "), so nothing was undone.")
             end
@@ -13217,7 +13269,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
             out.undone, out.summary = out.change_id and change.id, change.summary
             return out
         end
-        Setup.require(ctx, "the undo of a clone")
+        if not a.dry_run then Setup.require(ctx, "the undo of a clone") end
         local summary = tostring(change.summary)
         if newestStep() ~= change.step then
             fail("cannot_undo", "Something else was done at this station after the clone, and Oops would take that back first. Nothing was undone. " .. wayBack(change))

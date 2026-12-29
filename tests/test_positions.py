@@ -3,6 +3,7 @@
 import math
 
 import pytest
+from area_patch import open_patch
 from area_positions import places, put
 from conftest import call, error
 from fake_ma3 import SPOT, XYZ
@@ -322,3 +323,28 @@ def test_hundreds_of_fixtures(console):
     assert r["moved"] == 400 and len(r["fixtures_moved"]) == 100 and r["not_listed"] == 300
     assert len({group for group, _ in console.oops[first:]}) == 1
     assert console.frames - frames > 5
+
+
+@pytest.mark.parametrize("by_us", [True, False])
+def test_the_patch_is_open(console, by_us):
+    """At the station of the agent the move would be lost when it is closed, and at another one it is refused."""
+    change = call(server.ma3_set_positions, [{"fixtures": "1", "x": 1}])["change_id"]
+    before = places(console)
+    open_patch(console, by_us)
+    e = error(server.ma3_set_positions, [{"fixtures": "1", "x": 7.5}])
+    assert (e.code, e.ran) == ("busy", "no") and "patch menu" in str(e)
+    assert error(server.ma3_undo_change, change).code == "busy"
+    assert "patch menu" in call(server.ma3_set_positions, [{"fixtures": "1", "x": 7.5}], dry_run=True)["would_stop"]
+    console.rig.go(console.rig.owner, "Root")
+    assert places(console) == before
+    call(server.ma3_undo_change, change)
+
+
+def test_an_undo_that_does_nothing_does_not_count(console):
+    change = call(server.ma3_set_positions, [{"fixtures": "9", "x": 1}])["change_id"]
+    fixture = console.fixture(9)
+    console.fixtures[fixture.index].fid = 999
+    e = error(server.ma3_undo_change, change, override=True)
+    assert e.code == "cannot_undo" and "Fixture 9 does not exist" in str(e)
+    fixture.fid = 9
+    call(server.ma3_undo_change, change)

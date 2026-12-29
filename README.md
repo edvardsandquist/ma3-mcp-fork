@@ -25,7 +25,7 @@ really stored, and stops before it gets in the way of the operator.
 | Values are left behind | The Preview programmer is cleared after every edit, also after an error. If the console stops in the middle, the next edit waits for `ma3_recover`. |
 | Two agents work at the same time | They take turns, and only one of them can use the live programmer. |
 | The plugin runs at your station by mistake | It runs on one station only, and it stops changing things when somebody else logs in there. |
-| The rig is changed by accident | DMX addresses, adding and deleting fixtures and cloning are locked until you [unlock the setup](#at-the-console). It ends when the plugin is started again. |
+| The rig is changed by accident | DMX addresses, adding and deleting fixtures and cloning are locked until you [unlock the setup](#at-the-console). It ends when the plugin is started again. In the mode "full" an agent can also change addresses with raw commands. |
 | A preset, group or sequence is deleted that something uses | The agent is told what uses it. Presets and groups move to a free slot as "MCP Backup", sequences are copied, so an undo can bring them back. |
 | Another show is opened | The next change is refused, and the agent is told which show is open now. What it had read before does not count any more. |
 
@@ -272,8 +272,10 @@ Every cue follows a changed preset. The tools stop when its values are on stage 
 | `ma3_clone` | Give fixtures the same programming as others, in groups, worlds, presets and cues. Needs the setup permission. |
 
 - Close the patch menu on all stations. MA3 lets only one user at a time change the patch, and the tools stop while it is open.
+- After fixtures or types were added or deleted, MA3 may not show in layouts which fixture an element belongs to, until the show
+  is loaded again. The layouts themselves keep it.
 - **Deleted fixtures cannot be brought back**, not even with Oops. The show is saved under its own name right before, and
-  loading it is the only way back, so do not save over it. Adding fixtures and cloning also save the show first.
+  loading it is the only way back, so do not save over it. Their multipatch fixtures go along. Adding fixtures and cloning also save the show first.
 - Fixtures that a cue or a programmer controls at that moment are not touched without `allow_live`.
 - Moving a fixture changes the 3D picture, and the light only where fixtures are aimed by XYZ values.
 - Only fixtures with an ID can be moved. Positions in a grouping fixture, like a truss, are relative to it.

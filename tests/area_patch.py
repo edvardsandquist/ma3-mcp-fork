@@ -102,8 +102,7 @@ def command(console, user, word, rest, options, text):
     f = find(console, f"{m[1]} {m[2]}") or console.fixture(int(m[2]))
     if not f:
         raise fake_ma3.CommandError("Object not found")
-    if console.rig.owner not in (None, user):
-        raise fake_ma3.CommandError("Multi user access conflict")
+    console.rig.edited(f, user)
     if key == "name":
         f.name = fake_ma3.clean_name(m[4]) or "Tester"
     elif key == "note":
