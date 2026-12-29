@@ -1261,6 +1261,118 @@ def ma3_record(
 # =============================================================================
 
 # begin fixtures
+
+
+@tool()
+def ma3_list_fixture_types(search: str = "") -> str:
+    """
+    List the fixture types of the show: number, name, manufacturer, modes with the number of DMX
+    addresses, and how many fixtures use each. ma3_add_fixtures can add these.
+
+    Args:
+        search: Also look for files in the fixture library whose name contains this, for example
+            "aura". They are in "library" and can be imported with ma3_import_fixture_type
+    """
+    return _show(_call("fixtures.types", search=search or None))
+
+
+@tool(changes=True)
+def ma3_import_fixture_type(
+    file: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, save_show: bool = True
+) -> str:
+    """
+    Get a fixture type from the library of the console into the show, to add fixtures of it.
+
+    Needs the setup permission of the operator, like every change of the patch. For a moment the
+    patch is locked for everybody else. ma3_undo_change takes the type out again if no fixture
+    uses it.
+
+    Args:
+        file: Name of the file, from ma3_list_fixture_types(search="...")
+        dry_run: Only tell whether it would work. Needs no permission
+        override: Import it although the show has this fixture type already
+        allow_live: Go on although there are values in a programmer, see ma3_add_fixtures
+        save_show: Save the show under its name first (the default). MA3 keeps the file from
+            before that in its backups
+    """
+    return _show(_call("fixtures.import", changes=not dry_run, file=file, dry_run=dry_run, override=override,
+                       allow_live=allow_live, save_show=save_show))
+
+
+@tool(changes=True)
+def ma3_add_fixtures(
+    type: str,
+    amount: int,
+    first_id: int,
+    address: str = "",
+    mode: str = "",
+    name: str = "",
+    layer: str = "",
+    class_name: str = "",
+    dry_run: bool = False,
+    allow_live: bool = False,
+    save_show: bool = True,
+) -> str:
+    """
+    Add new fixtures to the patch, for example 12 spots from ID 101 on, starting at universe 3.
+
+    Checks first that the fixture IDs and the DMX addresses are free, and never replaces
+    anything. All fixtures are read back. They are at the origin in 3D and in no group. Needs the
+    setup permission of the operator. Nobody may have the patch menu open. Use dry_run=True first
+    and show the operator the list. ma3_undo_change deletes these fixtures again, as long as
+    nobody has used or changed them.
+
+    Args:
+        type: Fixture type of the show, by its name or number, see ma3_list_fixture_types
+        amount: How many, 1 to 200
+        first_id: Fixture ID of the first one. The others follow
+        address: "3.001" = exactly from there on, one after the other. "3" = the first place from
+            universe 3 on where all of them fit. Empty = without an address
+        mode: Name or number of the mode. Only needed when the type has several
+        name: Name of the first one. A number at its end counts up: "Spot 1". Empty = type and ID
+        layer: Layer for them. It has to exist
+        class_name: Class for them. It has to exist
+        dry_run: Only tell what would be added. Needs no permission
+        allow_live: Go on although there are values in the programmer of somebody. When the patch
+            changes, MA3 can activate more of these values, and the next store takes that along
+        save_show: Save the show under its name first (the default). MA3 keeps the file from
+            before that in its backups
+    """
+    return _show(_call("fixtures.add", changes=not dry_run, type=type, amount=amount, first_id=first_id, address=address or None,
+                       mode=mode or None, name=name or None, layer=layer or None, dry_run=dry_run, allow_live=allow_live,
+                       save_show=save_show, **{"class": class_name or None}))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_fixtures(
+    fixtures: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, save_show: bool = True
+) -> str:
+    """
+    Delete fixtures from the patch, with everything that was programmed for them.
+
+    There is NO UNDO: MA3 cannot bring a deleted fixture back, not even with Oops, and adding it
+    again does not bring its values back. The only way back is to load the show file that is
+    saved right before. Always use dry_run=True first and show the operator "used_by": the
+    groups, presets, sequences, worlds and layouts that lose these fixtures. Needs the setup
+    permission of the operator. Nobody may have the patch menu open.
+
+    Args:
+        fixtures: Whole fixtures, for example "101 Thru 112 + 115" or "Group 5". At most 200
+        dry_run: Only tell what would be deleted and what uses it. Needs no permission
+        override: Delete them although something uses them, or although there are other fixtures
+            inside them. Ask the operator first
+        allow_live: Delete them although something is on stage from them now, or although there
+            are values in the programmer of somebody, see ma3_add_fixtures
+        save_show: Save the show under its name first (the default). Without that there is no way back
+    """
+    try:
+        return _show(_call("fixtures.delete", changes=not dry_run, fixtures=fixtures, dry_run=dry_run, override=override,
+                           allow_live=allow_live, save_show=save_show))
+    finally:
+        if not dry_run:
+            connection.forget_all()  # the channels have other numbers now, also when only some fixtures are gone
+
+
 # end fixtures
 
 

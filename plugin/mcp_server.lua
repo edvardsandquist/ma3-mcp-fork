@@ -4262,9 +4262,14 @@ do
     end
 
     -- Saves the show under its own name, before something that Oops may not take back. MA3 keeps the
-    -- file from before that in its folder "backups".
+    -- file from before that in its folder "backups". The trap: without the name in quotes MA3 takes the option
+    -- for one. It saves a new show "NoConfirmation" and goes on working in that.
     function Thing.saveShow(ctx)
-        ctx:cmd("SaveShow /NoConfirmation")
+        local show = Station.network("ShowFile")
+        if not show or trim(show) == "" or tostring(show):find('["$]') then
+            fail("not_saved", "The show has no name that I can save it under (" .. tostring(show) .. "). Save it at the console first. Nothing was changed.")
+        end
+        ctx:cmd('SaveShow "' .. show .. '" /NoConfirmation')
         ctx:waitFor(10, function()
             local ok, need = pcall(NeedShowSave)
             return ok and need == false
@@ -7685,6 +7690,752 @@ end
 
 -- begin fixtures
 do
+    -- MA3 changes a copy of the patch. ChangeDestination "ShowData"."Patch" opens it, for one user at a time,
+    -- and ChangeDestination Root puts it in the place of the old one. Every handle of a fixture, a type or a mode
+    -- is another one afterwards. All fixtures and channels behind a deleted fixture get other numbers.
+    -- Never use AddFixtures for this: it reads memory that is not its own. On onPC 2.5.1 it crashed the whole
+    -- console most of the time, also when it was called exactly as the manual says.
+    local Rig = { MOST = 200, UNIVERSES = 1024 }
+    Rig.OPEN_HERE = "The patch is open at this station (if no patch menu is open there, ChangeDestination Root closes it)"
+    Rig.NO_WAY_BACK = "MA3 cannot bring deleted fixtures back, and Oops does not do it either."
+
+    -- To be called after every change: nothing that was remembered under a number counts any more.
+    function Rig.forget(ctx)
+        ctx.fixtures, ctx.children, ctx.channelLists, ctx.channelMap, ctx.groups, ctx.breaks = nil, nil, nil, nil, nil, nil
+        ctx.channels, G.ours = {}, nil
+    end
+
+    -- The patch that is in use, or the copy while this station has it open.
+    function Rig.patch()
+        local ok, p = pcall(function() return Patch() end)
+        if not ok or not Obj.is(p) then fail("unreadable", "The patch cannot be read.") end
+        return p
+    end
+
+    function Rig.isOpen() return Obj.name(Rig.patch()) ~= "LivePatch" end
+
+    -- To be called before anything is saved or opened. When another user has the patch open, MA3 stands still for
+    -- more than five seconds on the command that opens it, and only then refuses.
+    function Rig.needFree()
+        if Rig.isOpen() then Rig.sayNo(Rig.OPEN_HERE) end
+        if Obj.text(Rig.patch(), "Owned") == "Yes" then Rig.sayNo() end
+    end
+
+    function Rig.sayNo(what)
+        fail("busy", (what or "Somebody has the patch open at the moment") .. ", and only one user at a time can change it. Nothing was changed. "
+            .. "Ask the operator to close the patch menu, then try again.", { retry_safe = true })
+    end
+
+    -- Where the commands of this station go, as an address.
+    function Rig.destination()
+        local ok, address = pcall(function() return CmdObj().Destination:Addr() end)
+        return ok and address ~= nil and tostring(address) or nil
+    end
+
+    -- Goes to an object below the opened patch.   steps: the way from the patch;  h: where that has to lead
+    function Rig.enter(ctx, steps, h)
+        for _, step in ipairs(steps) do ctx:cmd("ChangeDestination " .. step) end
+        if not h or Rig.destination() ~= Obj.addr(h) then fail("not_applied", "MA3 said OK, but it did not go to the place in the patch where this has to be done. Nothing was changed there.") end
+    end
+
+    -- Runs work(patch) with the patch open and closes it again whatever happens. The console waits meanwhile, so
+    -- nobody can come in between, and the patch cannot stay open because the plugin was ended.
+    function Rig.edit(ctx, work)
+        return ctx:atOnce(function()
+            Rig.needFree()
+            local ok, result = pcall(function()
+                ctx:cmd("ChangeDestination Root")
+                ctx:cmd('ChangeDestination "ShowData"."Patch"')
+                if not Rig.isOpen() then Rig.sayNo("MA3 said OK, but it did not open the patch") end
+                return work(Rig.patch())
+            end)
+            local cleaning = ctx.cleaning
+            ctx.cleaning = true
+            for _ = 1, 2 do
+                pcall(function() ctx:cmd("ChangeDestination Root") end)
+                if not Rig.isOpen() then break end
+            end
+            ctx.cleaning = cleaning
+            Rig.forget(ctx)
+            if Rig.isOpen() then
+                fail("patch_open", "The patch is still open at my station, and it does not close. Until then nobody else can change it, and it is not certain what was changed. "
+                    .. "Type ChangeDestination Root at this station.")
+            end
+            if ok then return result end
+            if type(result) == "table" and lower(result.answer or ""):find("multi user", 1, true) then Rig.sayNo() end
+            error(result, 0)
+        end)
+    end
+
+    -- ---- what is there
+
+    -- How many addresses a mode needs for each of its DMX breaks: { [1] = 54 }
+    function Rig.sizes(mode)
+        local out, t = {}, Obj.field(mode, "DMXFootprint")
+        for b, d in pairs(type(t) == "table" and t or {}) do
+            local n = type(d) == "table" and d.valid ~= false and tonumber(d.size) or 0
+            if tonumber(b) and n > 0 then out[tonumber(b)] = math.floor(n) end
+        end
+        return out
+    end
+
+    function Rig.types(ctx)
+        local out = {}
+        for i, h in ipairs(Obj.children(Obj.field(Rig.patch(), "FixtureTypes"))) do
+            local t = { no = i, name = Obj.name(h) or "?", manufacturer = Obj.text(h, "Manufacturer"), used = tonumber(Obj.text(h, "Used")) or 0, modes = Json.array({}) }
+            for j, m in ipairs(Obj.children(Obj.field(h, "DMXModes"))) do
+                local sizes, all = Rig.sizes(m), 0
+                for _, n in pairs(sizes) do all = all + n end
+                t.modes[j] = { no = j, name = Obj.name(m) or "?", addresses = all, sizes = sizes, used = tonumber(Obj.text(m, "Used")) or 0 }
+            end
+            out[i] = t
+            ctx:work(20)
+        end
+        return out
+    end
+
+    function Rig.oneOf(list, wanted, what)
+        local text, found, names = lower(trim(wanted or "")), {}, {}
+        for _, o in ipairs(list) do
+            names[#names + 1] = o.no .. " \"" .. o.name .. "\""
+            if text == tostring(o.no) or text == lower(o.name) or (o.manufacturer and text == lower(o.manufacturer .. " " .. o.name)) then found[#found + 1] = o end
+        end
+        if text == "" and #list == 1 then return list[1] end
+        for _, o in ipairs(found) do if text == tostring(o.no) then return o end end
+        if #found == 1 then return found[1] end
+        if #names > 40 then names = { table.concat(names, ", ", 1, 40), "and more" } end
+        fail(#found == 0 and text ~= "" and "not_found" or "bad_argument", (#found > 1 and "Several " .. what .. "s are called \"" .. trim(wanted) .. "\", so give the number."
+            or text == "" and "Say which " .. what .. "." or "There is no " .. what .. " \"" .. trim(wanted) .. "\".") .. " There are: " .. table.concat(names, ", ") .. ".")
+    end
+
+    -- Addresses are counted through from 1, as "3.001" is the 1025th.
+    function Rig.number(text)
+        local u, a = tostring(text or ""):match("^ *(%d+)%.(%d+) *$")
+        u, a = tonumber(u), tonumber(a)
+        return u and u >= 1 and u <= Rig.UNIVERSES and a >= 1 and a <= 512 and (u - 1) * 512 + a or nil
+    end
+
+    function Rig.text(n) return string.format("%d.%03d", (n - 1) // 512 + 1, (n - 1) % 512 + 1) end
+
+    -- Everything in the patch: { list = { { sf, h, fid, name, address } }, byId = {}, taken = { { from, to, label } } }
+    -- The handles are only good until somebody changes the patch.
+    function Rig.fixtures(ctx)
+        local out = { list = {}, byId = {}, taken = {} }
+        for sf = 0, Fixture.count() - 1 do
+            local ok, h = pcall(function() return GetSubfixture(sf) end)
+            local mode = ok and h and Obj.field(h, "ModeDirect")
+            if ok and h then
+                local f = { sf = sf, h = h, fid = tonumber(Obj.field(h, "fid")), cid = tonumber(Obj.field(h, "cid")), name = Obj.name(h), address = trim(Obj.field(h, "patch") or "") }
+                f.type, f.mode = Obj.name(Obj.field(h, "FixtureType")), Obj.name(mode)
+                out.list[#out.list + 1] = f
+                if f.fid then out.byId[f.fid] = f end
+                for b, n in pairs(Obj.is(mode) and Rig.sizes(mode) or {}) do
+                    local from = Rig.number(Obj.text(h, "Break" .. b)) or b == 1 and Rig.number(f.address)
+                    if from then out.taken[#out.taken + 1] = { from = from, to = from + n - 1, label = tostring(f.fid or f.name) } end
+                end
+            end
+            ctx:work(10)
+        end
+        return out
+    end
+
+    -- Addresses for so many fixtures from this one on, as MA3 gives them: one after the other, and the next
+    -- universe when one does not fit into the rest. Second result: who has one of them already.
+    function Rig.addresses(all, from, size, amount)
+        local out, at = {}, from
+        for i = 1, amount do
+            if (at - 1) % 512 + size > 512 then at = ((at - 1) // 512 + 1) * 512 + 1 end
+            if at + size - 1 > Rig.UNIVERSES * 512 then fail("bad_argument", "That goes beyond universe " .. Rig.UNIVERSES .. ".") end
+            for _, t in ipairs(all.taken) do if t.from <= at + size - 1 and t.to >= at then return nil, t end end
+            out[i], at = at, at + size
+        end
+        return out
+    end
+
+    -- What is going to be added. Stops when something is in the way. Changes nothing.
+    function Rig.plan(ctx, a)
+        local t = Rig.oneOf(Rig.types(ctx), tostring(a.type or ""), "fixture type")
+        local mode = Rig.oneOf(t.modes, tostring(a.mode or ""), "mode of " .. t.name)
+        local amount, first = integer(a.amount, "The amount", 1, Rig.MOST), integer(a.first_id, "The first fixture ID", 1, 999999)
+        local plan = { type_no = t.no, type = t.name, mode_no = mode.no, mode = mode.name, amount = amount, first = first, fixtures = Json.array({}) }
+        local all, used = Rig.fixtures(ctx), {}
+        for id = first, first + amount - 1 do if all.byId[id] then used[#used + 1] = id .. " (" .. tostring(all.byId[id].name) .. ")" end end
+        if #used > 0 then fail("occupied", "These fixture IDs exist already: " .. table.concat(used, ", ", 1, math.min(#used, 20)) .. (#used > 20 and " ..." or "") .. ". Nothing was changed.") end
+
+        for _, what in ipairs({ "layer", "class" }) do
+            local wanted = a[what] ~= nil and trim(a[what]) or ""
+            if wanted ~= "" then
+                local list = {}
+                for i, h in ipairs(Obj.children(Obj.field(Rig.patch(), what == "layer" and "Layers" or "Classes"))) do list[i] = { no = i, name = Obj.name(h) or "?" } end
+                plan[what] = Rig.oneOf(list, wanted, what).name -- MA3 ignores one that does not exist
+            end
+        end
+
+        local name = cleanName(a.name) or cleanName(t.name .. " " .. first)
+        if amount > 1 and not name:match("%d$") then name = name .. " 1" end
+        plan.name = name
+        local base, n = name:match("^(.-)(%d+)$")
+
+        local text, places = trim(a.address or ""), nil
+        if text ~= "" then
+            local breaks = 0
+            for _ in pairs(mode.sizes) do breaks = breaks + 1 end
+            if breaks == 0 then fail("bad_argument", t.name .. " (" .. mode.name .. ") needs no DMX addresses. Leave the address out.") end
+            if breaks > 1 or not mode.sizes[1] then
+                fail("bad_argument", t.name .. " (" .. mode.name .. ") needs " .. breaks .. " separate DMX addresses for each fixture, which I cannot plan. Leave the address out and patch them afterwards.")
+            end
+            local size, universe = mode.sizes[1], tonumber(text:match("^%d+$"))
+            local from, blocked = Rig.number(universe and universe .. ".1" or text), nil
+            if not from then fail("bad_argument", "The address must be like \"3.001\", or \"3\" for the first free place from universe 3 on. The universes go from 1 to " .. Rig.UNIVERSES .. ".") end
+            repeat
+                places, blocked = Rig.addresses(all, from, size, amount)
+                from = blocked and blocked.to + 1
+                ctx:work(#all.taken)
+            until places or not universe
+            if not places then
+                fail("occupied", "Address " .. Rig.text(blocked.from) .. " to " .. Rig.text(blocked.to) .. " belongs to fixture " .. blocked.label .. ", so " .. amount .. " fixtures with " .. size
+                    .. " addresses each do not fit there. Nothing was changed. With only the universe as address I take the first free place.")
+            end
+        end
+        for i = 1, amount do
+            plan.fixtures[i] = { fid = first + i - 1, name = base and base .. string.format("%0" .. #n .. "d", tonumber(n) + i - 1) or name, address = places and Rig.text(places[i]) or nil }
+        end
+        plan.address = places and Rig.text(places[1]) or nil
+        plan.summary = "Added " .. amount .. " x " .. t.name .. " (" .. mode.name .. ") as fixture " .. first .. (amount > 1 and " Thru " .. first + amount - 1 or "")
+            .. (places and ", addresses " .. Rig.text(places[1]) .. " to " .. Rig.text(places[amount] + mode.sizes[1] - 1) or ", not patched")
+        return plan
+    end
+
+    -- ---- before a change
+
+    -- After a change of the patch, all layers of the values in a programmer are active on channels where a phaser
+    -- runs. The next store then takes the phaser along. So: whose values are there, or nil.
+    function Rig.values(ctx)
+        local fixtures, users = {}, {}
+        for ui, v in pairs(Prog.scan(ctx).rows) do
+            local whose, names = Prog.owner(ctx, ui, v)
+            fixtures[tostring(Channel.info(ctx, ui).fixture)] = true
+            users[names or whose == "ours" and "me" or "somebody"] = true
+        end
+        local n = countKeys(fixtures)
+        if n == 0 then return nil end
+        return "There are values of " .. table.concat(sortedKeys(users), ", ") .. " in the programmer, on " .. n .. (n == 1 and " fixture" or " fixtures")
+            .. ". When the patch changes, MA3 can make more of them active than before, and the next store takes that along. Clear or store them first"
+    end
+
+    function Rig.save(ctx, a)
+        if a.save_show == false then return nil end
+        local show = Station.network("ShowFile")
+        Thing.saveShow(ctx)
+        if Station.network("ShowFile") ~= show then
+            fail("not_saved", "MA3 saved the show under another name (" .. tostring(Station.network("ShowFile")) .. " instead of " .. tostring(show) .. ") and works in that now. I did not change the patch.")
+        end
+        local ok, need = pcall(function() return NeedShowSave() end)
+        if not ok or need ~= false then fail("not_saved", "MA3 did not save the show, so I did not change the patch. Save it at the console, or go on with save_show=False.") end
+        return show
+    end
+
+    function Rig.start(ctx, what)
+        Setup.require(ctx, what)
+        Preview.needClean()
+        Rig.needFree()
+    end
+
+    -- What is different about the other fixtures.   gone: IDs that do not count, as a set
+    function Rig.others(before, now, gone)
+        local was, n = {}, 0
+        local function key(f) return tostring(f.fid) .. " " .. tostring(f.name) .. " " .. f.address end
+        for _, f in ipairs(before.list) do if f.fid and not gone[f.fid] then was[f.fid] = key(f) end end
+        for fid, f in pairs(now.byId) do
+            if not gone[fid] and was[fid] ~= key(f) then n = n + 1 end
+            was[fid] = nil
+        end
+        return n + countKeys(was)
+    end
+
+    function Rig.checkOthers(ctx, before, gone)
+        local n = Rig.others(before, Rig.fixtures(ctx), gone)
+        if n > 0 then ctx:warn(n .. " other fixtures are different now as well. Probably somebody changed them at the same time. Look at the patch.") end
+    end
+
+    -- ---- adding
+
+    Rig.KEPT = { "Name", "Layer", "Class", "PosX", "PosY", "PosZ", "RotX", "RotY", "RotZ" }
+
+    function Rig.record(f)
+        local out = Thing.read(f.h, Rig.KEPT)
+        out.Address, out.Type, out.Mode = f.address, f.type, f.mode
+        return out
+    end
+
+    -- Adds what is planned, with the patch open. What MA3 did not add as planned is taken out again.
+    function Rig.create(ctx, plan)
+        Rig.edit(ctx, function(patch)
+            local function child(h, no, name)
+                local c = Obj.children(h)[no]
+                if not c or Obj.name(c) ~= name then fail("changed", "Somebody changed the fixture types just now. Nothing was changed. Try again.", { retry_safe = true }) end
+                return c
+            end
+            local list = Obj.field(Obj.first(Obj.field(patch, "Stages")), "Fixtures")
+            Rig.enter(ctx, { "\"Stages\".1.\"Fixtures\"" }, list)
+            local mode = child(Obj.field(child(Obj.field(patch, "FixtureTypes"), plan.type_no, plan.type), "DMXModes"), plan.mode_no, plan.mode)
+            for _, f in ipairs(plan.fixtures) do
+                if CheckFIDCollision(f.fid) == false then fail("occupied", "MA3 says that fixture ID " .. f.fid .. " is used already. Nothing was changed.") end
+                if f.address and CheckDMXCollision(mode, f.address, 1) == false then fail("occupied", "MA3 says that address " .. f.address .. " is used already. Nothing was changed.") end
+            end
+            local before = #Obj.children(list)
+            ctx:check()
+            Station.check()
+            ctx.touched = true
+            local ok, err = pcall(function()
+                for _, f in ipairs(plan.fixtures) do
+                    local h = list:Append()
+                    if not Obj.is(h) then error("no new fixture", 0) end
+                    h:Set("ModeDirect", mode)
+                    h:Set("FID", tostring(f.fid))
+                    h:Set("Name", f.name)
+                    if f.address then h:Set("Patch", f.address) end
+                    if plan.layer then h:Set("Layer", plan.layer) end
+                    if plan.class then h:Set("Class", plan.class) end
+                end
+            end)
+            local now, problem = Obj.children(list), nil
+            if not ok or #now ~= before + plan.amount then
+                problem = "MA3 added " .. (#now - before) .. " fixtures instead of " .. plan.amount .. (ok and "" or " (" .. tostring(err) .. ")")
+            end
+            for i, f in ipairs(problem and {} or plan.fixtures) do
+                local h = now[before + i]
+                local fid, address = tonumber(Obj.field(h, "fid")), trim(Obj.field(h, "patch") or "")
+                if fid ~= f.fid or Rig.number(address) ~= Rig.number(f.address) then
+                    problem = "Fixture " .. f.fid .. " became " .. tostring(fid) .. " with the address \"" .. address .. "\" instead of \"" .. (f.address or "") .. "\""
+                    break
+                end
+            end
+            if not problem then return end
+            for i = #now, before + 1, -1 do ctx:cmd("Delete " .. i .. " /NoConfirmation", true) end
+            local left = #Obj.children(list) - before
+            fail("not_applied", problem .. ". " .. (left == 0 and "I took them out again, so nothing was changed." or left .. " new fixtures are still there. Look at the patch."))
+        end)
+    end
+
+    -- Does it, reads it back, and writes the change log.   more: other fields for the entry
+    function Rig.add(ctx, plan, make, more)
+        local entry = { kind = "fixtures_added", summary = plan.summary, plan = plan, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local _, id = Thing.change(ctx, entry, function()
+            local before
+            ctx:hold(function()
+                Rig.forget(ctx)
+                before = Rig.fixtures(ctx)
+                if Json.encode(make()) ~= Json.encode(plan) then fail("changed", "Somebody changed the patch just now. Nothing was changed. Try again.", { retry_safe = true }) end
+                Rig.create(ctx, plan)
+            end)
+            local all
+            local function there()
+                all = Rig.fixtures(ctx)
+                for _, f in ipairs(plan.fixtures) do
+                    local now = all.byId[f.fid]
+                    if not now or now.type ~= plan.type or now.mode ~= plan.mode or Rig.number(now.address) ~= Rig.number(f.address) then return false end
+                end
+                return true
+            end
+            if not ctx:waitFor(5, there) then
+                fail("not_applied", "MA3 said OK, but the new fixtures are not in the patch as planned. Look at the patch, and undo this change if some of them are there.")
+            end
+            local gone, names = {}, 0
+            for i, f in ipairs(plan.fixtures) do
+                local now = all.byId[f.fid]
+                gone[f.fid], f.name = true, now.name
+                entry.items[i] = { fid = f.fid, after = Rig.record(now) }
+                if plan.layer and not entry.items[i].after.Layer:find(plan.layer, 1, true) or plan.class and not entry.items[i].after.Class:find(plan.class, 1, true) then names = names + 1 end
+            end
+            if names > 0 then ctx:warn("MA3 did not put " .. names .. " of the fixtures on the layer or in the class that was asked for.") end
+            Rig.checkOthers(ctx, before, gone)
+        end)
+        return id
+    end
+
+    -- ---- deleting
+
+    -- The IDs in a selection, without selecting anything.
+    function Rig.ids(ctx, text, all)
+        local set = {}
+        for _, term in ipairs(Selection.parse(text)) do
+            local found, from, to = {}, term.text:match("^Fixture (%d+) Thru *(%d*)$")
+            if term.kind == "Fixture" and term.text:match("^Fixture %d+$") then from = term.text:match("%d+") to = from end
+            if from then
+                for fid in pairs(all.byId) do if fid >= tonumber(from) and fid <= (tonumber(to) or math.huge) then found[fid] = true end end
+            elseif term.kind == "Group" and not term.range then
+                local group = Obj.at(term.text)
+                if not group then fail("not_found", term.text .. " does not exist.") end
+                local sfs = {}
+                for _, row in ipairs(Obj.get(group, "SelectionData") or {}) do sfs[tonumber(row.sf_index) or -1] = true end
+                for _, f in ipairs(all.list) do if sfs[f.sf] and f.fid then found[f.fid] = true end end
+            else
+                fail("bad_argument", "Only whole fixtures can be deleted. Name them by their ID, for example \"101 Thru 112 + 115\", or one group at a time.")
+            end
+            if next(found) == nil then fail("not_found", term.text .. ": there are no such fixtures in the patch.") end
+            for fid in pairs(found) do set[fid] = term.op == "+" or nil end
+        end
+        local out = sortedKeys(set)
+        if #out == 0 then fail("bad_argument", "No fixtures are left in this selection.") end
+        if #out > Rig.MOST then fail("bad_argument", "These are " .. #out .. " fixtures. Delete at most " .. Rig.MOST .. " in one call.") end
+        return out
+    end
+
+    -- Who uses these fixtures: { groups =, worlds =, layouts =, presets =, sequences =, inside =, live = } without what
+    -- is empty, and all of it as a text (nil for nothing).
+    function Rig.uses(ctx, ids, all)
+        local set, mine, out, words = {}, {}, {}, {}
+        for _, fid in ipairs(ids) do set[all.byId[fid].sf], mine[fid] = true, true end
+        set = Fixture.family(ctx, set)
+        local channels, names = channelsOn(ctx, set), {}
+        for _, f in ipairs(all.list) do if set[f.sf] and f.name then names[f.name] = true end end
+        local function note(key, value, what)
+            if not out[key] then out[key], words[#words + 1] = Json.array({}), { key, what } end
+            table.insert(out[key], value)
+        end
+        for _, f in ipairs(all.list) do if set[f.sf] and f.fid and not mine[f.fid] then note("inside", f.fid, "other fixtures inside them") end end
+        local pools = DataPool()
+        for _, kind in ipairs({ "Groups", "Worlds" }) do
+            for _, h in ipairs(Obj.children(Obj.field(pools, kind))) do
+                local n, rows = 0, Obj.get(h, "SelectionData")
+                for _, row in ipairs(type(rows) == "table" and rows or {}) do if set[tonumber(row.sf_index) or -1] then n = n + 1 end end
+                if n > 0 then note(lower(kind), { no = Obj.no(h), name = Obj.name(h), fixtures_used = n }, lower(kind)) end
+                ctx:work(5)
+            end
+        end
+        for _, y in ipairs(Obj.children(Obj.field(pools, "Layouts"))) do
+            local n = 0
+            for _, e in ipairs(Obj.children(y)) do
+                -- Once somebody had the patch open, the object of an element is gone until the show is loaded again. Its
+                -- name is still there, so this can also find another fixture with the same name.
+                local ok, name = pcall(function() return e:Get("Object", Enums.Roles.Display) end)
+                if ok and Obj.text(e, "AssignType") == "Fixture" and names[tostring(name)] then n = n + 1 end
+                ctx:work(1)
+            end
+            if n > 0 then note("layouts", { no = Obj.no(y), name = Obj.name(y), elements = n }, "layouts") end
+        end
+        for _, pool in ipairs(Obj.children(Obj.field(pools, "PresetPools"))) do
+            for _, h in ipairs(Obj.children(pool)) do
+                local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+                for key, d in pairs(ok and type(data) == "table" and data or {}) do
+                    if type(key) == "number" and type(d) == "table" and channels[tonumber(d.ui_channel_index) or key] then
+                        note("presets", tostring(Obj.no(pool)) .. "." .. tostring(Obj.no(h)) .. " " .. tostring(Obj.name(h)), "presets")
+                        break
+                    end
+                end
+                ctx:work(20)
+            end
+        end
+        for i, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            local cues = {}
+            ctx.step = "sequence " .. i
+            for _, c in ipairs(Obj.name(h) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(h), h = h }) or {}) do
+                local n = 0
+                for _, p in ipairs(Cue.values(ctx, c.h)) do for ui in pairs(p.rows) do if channels[math.floor(ui)] then n = n + 1 end end end
+                if n > 0 then cues[#cues + 1] = cueText(c.k) end
+            end
+            if #cues > 0 then note("sequences", { sequence = Obj.no(h), sequence_name = Obj.name(h), in_cues = table.concat(cues, ", ", 1, math.min(#cues, 50)) .. (#cues > 50 and " ..." or "") }, "sequences") end
+        end
+        for ui in pairs(channels) do
+            local source = Channel.source(ui) or Channel.source(ui + Value.RELATIVE)
+            if source then out.live = true break end
+        end
+        for i, w in ipairs(words) do words[i] = #out[w[1]] .. " " .. (#out[w[1]] == 1 and w[2] ~= "other fixtures inside them" and w[2]:gsub("s$", "") or w[2]) end
+        return out, #words > 0 and table.concat(words, ", ") or nil
+    end
+
+    -- Takes these fixtures out of the patch. Those with the same parent are done together: after each time that the
+    -- patch closes, all handles are new.
+    function Rig.remove(ctx, ids)
+        local wanted = {}
+        for _, fid in ipairs(ids) do wanted[fid] = true end
+        for _ = 1, #ids do
+            local again = Rig.edit(ctx, function(patch)
+                local found, parent, way
+                local function look(h, path)
+                    for i, c in ipairs(Obj.children(h)) do
+                        local fid = tonumber(Obj.field(c, "fid"))
+                        if fid and wanted[fid] then
+                            if parent == nil then parent, way, found = h, path, {} end
+                            if parent == h then found[#found + 1] = { at = i, fid = fid } end
+                        else
+                            local deeper = { table.unpack(path) }
+                            deeper[#deeper + 1] = tostring(i)
+                            look(c, deeper)
+                        end
+                    end
+                end
+                for i, stage in ipairs(Obj.children(Obj.field(patch, "Stages"))) do look(Obj.field(stage, "Fixtures"), { "\"Stages\"." .. i .. ".\"Fixtures\"" }) end
+                if not parent then return false end
+                Rig.enter(ctx, way, parent)
+                for i = #found, 1, -1 do -- from the end: the ones before keep their place
+                    local f, n = found[i], #Obj.children(parent)
+                    ctx:cmd("Delete " .. f.at .. " /NoConfirmation", true)
+                    local now = Obj.children(parent)
+                    if #now ~= n - 1 or (now[f.at] and tonumber(Obj.field(now[f.at], "fid")) == f.fid) then
+                        fail("not_applied", "MA3 said OK, but fixture " .. f.fid .. " is still in the patch.")
+                    end
+                end
+                return true
+            end)
+            if not again then return end
+        end
+    end
+
+    function Rig.delete(ctx, ids, summary, more)
+        local entry = { kind = "fixtures_deleted", summary = summary, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local all = Rig.fixtures(ctx)
+        for i, fid in ipairs(ids) do entry.items[i] = { fid = fid, before = Rig.record(all.byId[fid]) } end
+        local _, id = Thing.change(ctx, entry, function()
+            local before, gone = nil, {}
+            local ok, err = pcall(function()
+                ctx:hold(function()
+                    Rig.forget(ctx)
+                    before = Rig.fixtures(ctx)
+                    for i, fid in ipairs(ids) do
+                        local f = before.byId[fid]
+                        if not f or Json.encode(Rig.record(f)) ~= Json.encode(entry.items[i].before) then
+                            fail("changed", "Somebody changed fixture " .. fid .. " just now. Nothing was changed. Try again.", { retry_safe = true })
+                        end
+                        gone[fid] = true
+                    end
+                    for _, f in ipairs(more and more.inside or {}) do gone[f] = true end
+                    Rig.remove(ctx, ids)
+                end)
+            end)
+            local left
+            ctx.cleaning = not ok
+            local done = ctx:waitFor(ok and 5 or 0, function()
+                left = {}
+                local now = Rig.fixtures(ctx)
+                for _, fid in ipairs(ids) do if now.byId[fid] then left[#left + 1] = fid end end
+                return #left == 0
+            end)
+            entry.left = #left > 0 and Json.array(left) or nil
+            if not ok then
+                if type(err) == "table" and #left < #ids then err.message = err.message .. " " .. (#ids - #left) .. " of the " .. #ids .. " fixtures are gone. Still there: " .. table.concat(left, ", ") .. "." end
+                error(err, 0)
+            end
+            if not done then fail("not_applied", "MA3 said OK, but these fixtures are still in the patch: " .. table.concat(left, ", ") .. ".") end
+            Rig.checkOthers(ctx, before, gone)
+        end)
+        return id
+    end
+
+    -- ---- the library
+
+    -- The files that Import Library knows, by their name: { ["ayrton@alienpix-rs.xml"] = "MA" or "user" }
+    function Rig.library()
+        local out = {}
+        for _, place in ipairs({ { "FixtureLibrary", "/grandma3", "MA" }, { "UserFixtures", "", "user" } }) do
+            local ok, files = pcall(function() return DirList(GetPath(Enums.PathType[place[1]]) .. place[2], "*.xml") end)
+            for _, f in ipairs(ok and type(files) == "table" and files or {}) do if f.name then out[tostring(f.name)] = place[3] end end
+        end
+        return out
+    end
+
+    function Rig.bring(ctx, file, more)
+        local entry = { kind = "types_added", summary = "Imported the fixture type " .. file, file = file, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local _, id = Thing.change(ctx, entry, function()
+            local before = #Rig.types(ctx)
+            ctx:hold(function()
+                Rig.edit(ctx, function(patch)
+                    Rig.enter(ctx, { "\"FixtureTypes\"" }, Obj.field(patch, "FixtureTypes"))
+                    ctx:cmd('Import Library "' .. file .. '" /NoConfirmation', true)
+                end)
+            end)
+            local types
+            if not ctx:waitFor(5, function() types = Rig.types(ctx) return #types > before end) then
+                fail("not_applied", "MA3 said OK, but there is no new fixture type.")
+            end
+            for i = before + 1, #types do entry.items[#entry.items + 1] = { no = types[i].no, name = types[i].name } end
+        end)
+        return id, entry
+    end
+
+    -- ---- operations
+
+    operation("fixtures.types", "read", "the list", function(ctx, a)
+        local out, files, search = Rig.types(ctx), nil, lower(trim(a.search or ""))
+        for _, t in ipairs(out) do for _, m in ipairs(t.modes) do m.sizes = nil end end
+        if search ~= "" then
+            files = Json.array({})
+            for _, name in ipairs(sortedKeys(Rig.library())) do
+                if lower(name):find(search, 1, true) and #files < 100 then files[#files + 1] = name end
+            end
+        end
+        return { types = Json.array(out), library = files }
+    end)
+
+    operation("fixtures.import", "program", "importing a fixture type", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "importing a fixture type") end
+        local file = trim(a.file or "")
+        if not file:find("%.xml$") then file = file .. ".xml" end
+        if not Rig.library()[file] or file:find('["$]') then fail("not_found", "The library has no file \"" .. file .. "\". ma3_list_fixture_types(search=\"...\") lists what can be imported.") end
+        local there, problem
+        for _, t in ipairs(Rig.types(ctx)) do
+            if lower(tostring(t.manufacturer) .. "@" .. t.name .. ".xml") == lower(file) then there = t end
+        end
+        if there then problem = "The show has this fixture type already: number " .. there.no .. ", \"" .. there.name .. "\". Nothing was changed. override=True imports it once more." end
+        local values = Rig.values(ctx)
+        if a.dry_run then return { dry_run = true, file = file, would_stop = not a.override and problem or not a.allow_live and values or nil } end
+        if problem and not a.override then fail("occupied", problem) end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local show = Rig.save(ctx, a)
+        local id, entry = Rig.bring(ctx, file, { saved_show = show })
+        return { imported = entry.items, file = file, saved_show = show, change_id = id }
+    end)
+
+    operation("fixtures.add", "program", "adding fixtures", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "adding fixtures") end
+        local plan = Rig.plan(ctx, a)
+        local values = Rig.values(ctx)
+        local out = { type = plan.type, mode = plan.mode, layer = plan.layer, class = plan.class, added = plan.fixtures, summary = plan.summary }
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.would_add, out.added = true, not a.allow_live and values or nil, plan.fixtures, nil
+            out.summary = nil
+            return out
+        end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        out.saved_show = Rig.save(ctx, a)
+        out.change_id = Rig.add(ctx, plan, function() return Rig.plan(ctx, a) end, { saved_show = out.saved_show })
+        return out
+    end)
+
+    operation("fixtures.delete", "program", "deleting fixtures", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "deleting fixtures") end
+        local ids, uses, text, problem, live, list
+        local function look()
+            local all = Rig.fixtures(ctx)
+            ids = Rig.ids(ctx, a.fixtures, all)
+            uses, text = Rig.uses(ctx, ids, all)
+            list = Json.array({})
+            for i, fid in ipairs(ids) do local f = all.byId[fid] list[i] = { fid = fid, name = f.name, type = f.type, address = f.address ~= "" and f.address or nil } end
+            problem = text and "These fixtures are used: " .. text .. ". All of that is lost for them. " .. Rig.NO_WAY_BACK .. " Ask the operator, then use override=True." or nil
+            live = Rig.values(ctx)
+            if uses.live then live = "Something is on stage from these fixtures now, or a running sequence holds them" .. (live and ". " .. live or "") end
+        end
+        look()
+        if a.dry_run then
+            return { dry_run = true, would_delete = list, used_by = text and uses or nil,
+                would_stop = not a.override and problem or not a.allow_live and live and live .. ". allow_live=True goes on." or nil }
+        end
+        local function stop()
+            if problem and not a.override then fail("in_use", problem .. " Nothing was changed.", { result = { used_by = uses } }) end
+            if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was changed. allow_live=True goes on.") end
+        end
+        stop()
+        local show = Rig.save(ctx, a)
+        if show then
+            Rig.forget(ctx)
+            look() -- saving takes a while
+            stop()
+        end
+        local id = Rig.delete(ctx, ids, "Deleted " .. (#ids == 1 and "fixture " .. ids[1] or #ids .. " fixtures: " .. table.concat(ids, ", ", 1, math.min(#ids, 12)) .. (#ids > 12 and " ..." or "")),
+            { saved_show = show, inside = uses.inside, used_by = text })
+        ctx:warn(Rig.NO_WAY_BACK .. (show and " The show was saved as \"" .. show .. "\" right before. Loading that file is the only way back, and it also loses everything that was done since. Do not save over it: keep a copy when you may need it."
+            or " The show was not saved before this."))
+        ctx:warn("The console numbers its channels anew after this. Read cues again before you change them. An earlier change of a cue may no longer be possible to undo.")
+        return { deleted = list, used_by = text and uses or nil, saved_show = show, change_id = id }
+    end)
+
+    -- ---- undo
+
+    Thing.undo.fixtures_added = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "taking added fixtures out again") end
+        local all, ids, newer = Rig.fixtures(ctx), {}, {}
+        for i, f in ipairs(change.plan.fixtures) do
+            local now, was = all.byId[math.floor(f.fid)], change.items[i] and change.items[i].after
+            if now and (now.type ~= change.plan.type or now.mode ~= change.plan.mode) then
+                fail("changed", "Fixture " .. math.floor(f.fid) .. " is another one now (" .. tostring(now.type) .. "), so nothing was undone.")
+            end
+            if now then
+                ids[#ids + 1] = math.floor(f.fid)
+                local is, different = Rig.record(now), {}
+                for _, name in ipairs(sortedKeys(is)) do if was and not Thing.same(is[name], was[name]) then different[#different + 1] = name end end
+                if #different > 0 then newer[#newer + 1] = "somebody changed " .. table.concat(different, ", ") .. " of fixture " .. ids[#ids] end
+            elseif was then
+                newer[#newer + 1] = "fixture " .. math.floor(f.fid) .. " does not exist any more"
+            end
+        end
+        if #ids == 0 then fail("changed", "None of these fixtures is in the patch any more, so there is nothing to undo.") end
+        local uses, text = Rig.uses(ctx, ids, all)
+        if text then newer[#newer + 1] = "the fixtures are used by now: " .. text end
+        local problem = #newer > 0 and "Since then: " .. table.concat(newer, "; ") .. ". Nothing was undone. To delete them anyway, use override=True." or nil
+        local live = Rig.values(ctx)
+        if uses.live then live = "Something is on stage from these fixtures now" end
+        local does = Json.array({ "delete fixture " .. table.concat(ids, ", ") })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, used_by = text and uses or nil, would_stop = not a.override and problem or not a.allow_live and live or nil } end
+        if problem and not a.override then fail("changed", problem) end
+        if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was undone. allow_live=True goes on.") end
+        local show = problem and Rig.save(ctx, a) or nil
+        local id = Rig.delete(ctx, ids, undoneText(change.summary), { undo_of = change.id, plan = not problem and #ids == #change.plan.fixtures and change.plan or nil, saved_show = show, inside = uses.inside })
+        return { undone = change.id, summary = change.summary, does = does, saved_show = show, change_id = id }
+    end
+
+    Thing.undo.fixtures_deleted = function(ctx, change, a)
+        local plan = change.plan
+        if not plan then
+            fail("cannot_undo", Rig.NO_WAY_BACK .. " It was: " .. tostring(change.summary) .. ". " .. (change.saved_show and "The show was saved as \"" .. change.saved_show .. "\" right before that ("
+                .. tostring(change.time) .. "). Only the operator can load that file, or an older one from its backups. That also loses everything that was done since." or "The show was not saved before that."))
+        end
+        if not a.dry_run then Rig.start(ctx, "adding fixtures again") end
+        local function make()
+            local p = Rig.plan(ctx, { type = math.floor(plan.type_no), mode = math.floor(plan.mode_no), amount = plan.amount, first_id = plan.first, address = plan.address, name = plan.name, layer = plan.layer, class = plan.class })
+            if p.type ~= plan.type or p.mode ~= plan.mode then fail("changed", "The fixture types of the show are others now, so the fixtures were not added again.") end
+            p.summary = "Redid: " .. plan.summary
+            return p
+        end
+        local new, values, does = make(), Rig.values(ctx), Json.array({ "add the fixtures again" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local id = Rig.add(ctx, new, make, { undo_of = change.id })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    Thing.undo.types_added = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "taking an imported fixture type out again") end
+        local types, problem = Rig.types(ctx), nil
+        for _, item in ipairs(change.items) do
+            local t = types[math.floor(item.no)]
+            if not t or t.name ~= item.name then problem = "The fixture types of the show are others now"
+            elseif t.used > 0 then problem = "\"" .. t.name .. "\" is used by " .. t.used .. " fixtures now" end
+        end
+        problem = (problem or #change.items == 0 and "It is not known what was imported") and (problem or "It is not known what was imported") .. ", so nothing was undone." or nil
+        local values, does = Rig.values(ctx), Json.array({ "delete the fixture type" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem or not a.allow_live and values or nil } end
+        if problem then fail("changed", problem) end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local entry = { kind = "types_deleted", undo_of = change.id, file = change.file, summary = undoneText(change.summary), setup = true }
+        local _, id = Thing.change(ctx, entry, function()
+            ctx:hold(function()
+                Rig.edit(ctx, function(patch)
+                    local list = Obj.field(patch, "FixtureTypes")
+                    Rig.enter(ctx, { "\"FixtureTypes\"" }, list)
+                    for i = #change.items, 1, -1 do
+                        local no = math.floor(change.items[i].no)
+                        if Obj.name(Obj.children(list)[no]) ~= change.items[i].name then fail("changed", "Somebody changed the fixture types just now.") end
+                        ctx:cmd("Delete " .. no .. " /NoConfirmation", true)
+                    end
+                end)
+            end)
+            if not ctx:waitFor(5, function() return #Rig.types(ctx) == #types - #change.items end) then fail("not_applied", "MA3 said OK, but the fixture type is still there.") end
+        end)
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    Thing.undo.types_deleted = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "importing a fixture type") end
+        local values, does = Rig.values(ctx), Json.array({ "import " .. change.file .. " again" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local id = Rig.bring(ctx, change.file, { undo_of = change.id, summary = undoneText(change.summary) })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
 end
 -- end fixtures
 
