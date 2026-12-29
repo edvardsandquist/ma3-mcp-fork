@@ -1245,6 +1245,112 @@ def ma3_record(
 # =============================================================================
 
 # begin positions
+
+
+class Place(BaseModel):
+    """Where some fixtures go. What is not given stays as it is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixtures: str = Field(description='For example "1 Thru 10 + 15" or "Group 5"')
+    x: Optional[float] = Field(default=None, description="Meters, to the right as the audience sees it")
+    y: Optional[float] = Field(default=None, description="Meters, to the back")
+    z: Optional[float] = Field(default=None, description="Meters, up")
+    rot_x: Optional[float] = Field(default=None, description="Degrees. Above 0 the beam goes to the back, below 0 to the audience")
+    rot_y: Optional[float] = Field(default=None, description="Degrees. Above 0 the beam goes to the left as the audience sees it")
+    rot_z: Optional[float] = Field(default=None, description="Degrees, counterclockwise as seen from above")
+
+
+@tool()
+def ma3_get_positions(fixtures: str = "") -> str:
+    """
+    Where fixtures are in the 3D space, and how they are turned.
+
+    "relative_to" names the grouping fixture or truss that fixtures are in, with its own
+    position: theirs are relative to it. "on_stage" is where they really are when it is moved or
+    turned itself. "no_position_yet" lists the fixtures at 0, 0, 0. ma3_look shows it all.
+
+    Args:
+        fixtures: For example "1 Thru 10 + 15" or "Group 5". Empty: all fixtures with an ID
+    """
+    return _show(_call("pos.get", fixtures=fixtures))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_positions(items: list[Place], relative: bool = False, dry_run: bool = False, allow_live: bool = False) -> str:
+    """
+    Move or turn fixtures in the 3D space of the patch.
+
+    This changes the 3D view, not the light, with one exception: fixtures that are aimed by XYZ
+    values or a MArker turn when they are moved. It stops then. Pan and tilt values and presets stay
+    as they are, so in 3D they point somewhere else afterwards. Fixtures in a grouping fixture move
+    along with it. ma3_undo_change takes it back, and so does one Oops.
+
+    A fixture without rotation hangs and points straight down. rot_x=180 stands on the floor and
+    points up. MA3 turns around x first, then around y, then around z.
+
+    Args:
+        items: Fixtures with x, y, z in meters and rot_x, rot_y, rot_z in degrees, for example
+            [{"fixtures": "1 Thru 4", "z": 6}, {"fixtures": "5", "x": -2, "rot_x": -30}]. What is not given stays
+        relative: Move by these amounts instead of to these values
+        dry_run: Only tell what would change
+        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+    """
+    places = [Place.model_validate(item).model_dump(exclude_none=True) for item in items]
+    return _show(_call("pos.set", changes=not dry_run, items=places, relative=relative, dry_run=dry_run, allow_live=allow_live))
+
+
+@tool(changes=True, destructive=True)
+def ma3_arrange_fixtures(
+    fixtures: str,
+    shape: Literal["line", "grid", "circle"],
+    start: Optional[list[float]] = None,
+    end: Optional[list[float]] = None,
+    center: Optional[list[float]] = None,
+    columns: Optional[int] = None,
+    spacing: Optional[list[float]] = None,
+    radius: Optional[float] = None,
+    from_angle: Optional[float] = None,
+    to_angle: Optional[float] = None,
+    upright: bool = False,
+    turn_to_center: bool = False,
+    rot_x: Optional[float] = None,
+    rot_y: Optional[float] = None,
+    rot_z: Optional[float] = None,
+    dry_run: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Place fixtures in a line, a grid or a circle, in the order of the selection.
+
+    Points are [x, y, z] in meters: x to the right as the audience sees it, y to the back, z up. For
+    what it does to the light, see ma3_set_positions. Look at the result with ma3_look.
+
+    Args:
+        fixtures: For example "1 Thru 10" or "Group 5". "10 Thru 1" goes the other way
+        shape: line (start, end), grid (center, columns, spacing) or circle (center, radius)
+        start: Line: where the first fixture is
+        end: Line: where the last fixture is
+        center: Grid and circle: the point in the middle
+        columns: Grid: fixtures per row. A row goes from left to right, the first one is in front (upright: on top)
+        spacing: Grid: [between columns, between rows] in meters. Negative ones turn the order around
+        radius: Circle: in meters
+        from_angle: Circle: where the first fixture is, in degrees. 0 is right, 90 is at the back (upright: on top). Default 0
+        to_angle: Circle: where it ends, for an arc like 0 to 180. Default 360, a full circle
+        upright: Grid and circle: stand like a wall instead of lying flat
+        turn_to_center: Circle: sets rot_z so that a rot_x above 0 tilts the beam to the center. Upright: the beam points at it
+        rot_x: The same rotation for all of them. Without it, the rotation stays
+        rot_y: The same for rot_y
+        rot_z: The same for rot_z
+        dry_run: Only tell what would change
+        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+    """
+    return _show(_call(
+        "pos.arrange", changes=not dry_run, fixtures=fixtures, shape=shape, start=start, end=end, center=center, columns=columns, spacing=spacing,
+        radius=radius, from_angle=from_angle, to_angle=to_angle, upright=upright, turn_to_center=turn_to_center, rot_x=rot_x, rot_y=rot_y,
+        rot_z=rot_z, dry_run=dry_run, allow_live=allow_live))
+
+
 # end positions
 
 

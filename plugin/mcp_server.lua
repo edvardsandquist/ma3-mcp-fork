@@ -7668,8 +7668,531 @@ end
 -- ---- fixture positions in 3D --------------------------------------------------
 
 -- begin positions
-do
-end
+do (function() -- a function of its own: this file has almost 200 locals, and that is the limit
+    -- Meters and degrees, in the order of the answers. x goes to the right as the audience sees it, y to the
+    -- back and z up. MA3 turns a fixture around x first, then around y, then around z.
+    local FIELDS = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "rot_x", "RotX" }, { "rot_y", "RotY" }, { "rot_z", "RotZ" } }
+    local AXES = "Meters. x: to the right as the audience sees it, y: to the back, z: up. Degrees, 0 is left out: a fixture without rotation hangs and points "
+        .. "straight down, rot_x turns its beam to the back (negative: to the audience), rot_z turns it counterclockwise as seen from above."
+    local FARTHEST = 1000   -- meters
+    local MOST_ROWS = 100   -- fixtures in the answer to a change
+    local AIMED = { "XYZ_X", "XYZ_Y", "XYZ_Z", "XYZ_MArker" }
+    local FROM_XYZ = " by XYZ values or a MArker now, not by pan and tilt. MA3 works out pan and tilt from the position of the fixture, so "
+
+    local function handle(sf) return GetSubfixture(sf) end
+
+    local function indexOf(h)
+        local n = tonumber(Obj.field(h, "SubfixtureIndex"))
+        return n and n < 0xFFFFFFFF and math.floor(n) or nil
+    end
+
+    local function angle(v)
+        if v > 180 or v < -180 then v = (v + 180) % 360 - 180 end
+        return math.floor(v * 100 + 0.5) / 100 + 0.0
+    end
+
+    -- MA3 keeps a rotation as a quaternion (RotDirect) and works out the three angles from it, with rot_y from
+    -- -90 to 90: 0, 120, 0 comes back as 180, 60, 180, and close to 90 rot_x and rot_z are one and the same
+    -- turn. So rotations are sent, compared and noted as the quaternion: { x, y, z, w }.
+    local function quaternion(at)
+        local x, y, z = math.rad(at.rot_x) / 2, math.rad(at.rot_y) / 2, math.rad(at.rot_z) / 2
+        local sx, cx, sy, cy, sz, cz = math.sin(x), math.cos(x), math.sin(y), math.cos(y), math.sin(z), math.cos(z)
+        return { cz * cy * sx - sz * sy * cx, cz * sy * cx + sz * cy * sx, sz * cy * cx - cz * sy * sx, cz * cy * cx + sz * sy * sx }
+    end
+
+    local function written(q)
+        local out = {}
+        for i = 1, 4 do out[i] = string.format("%.6f", q[i]):gsub(",", ".") .. "" end
+        return table.concat(out, ",")
+    end
+
+    local function parsed(text)
+        local q, size = {}, 0
+        for n in tostring(text or ""):gmatch("[^,]+") do q[#q + 1] = tonumber(trim(n)) end
+        if #q ~= 4 then return nil end
+        for i = 1, 4 do size = size + q[i] ^ 2 end
+        if size < 0.5 then return { 0, 0, 0, 1 } end
+        for i = 1, 4 do q[i] = q[i] / math.sqrt(size) end
+        return q
+    end
+
+    -- Whether two quaternions are different turns. Both signs are the same one.
+    local function turned(p, q)
+        local plus, minus = 0, 0
+        for i = 1, 4 do plus, minus = math.max(plus, math.abs(p[i] - q[i])), math.max(minus, math.abs(p[i] + q[i])) end
+        return math.min(plus, minus) > 0.00002
+    end
+
+    -- { x =, y =, z =, rot_x =, rot_y =, rot_z =, turn = }, or nil for a cell: those have no position of their own.
+    local function placeOf(h)
+        local out = {}
+        for _, f in ipairs(FIELDS) do
+            out[f[1]] = tonumber(Obj.text(h, f[2]))
+            if not out[f[1]] then return nil end
+        end
+        out.turn = Obj.text(h, "RotDirect")
+        if not parsed(out.turn) then return nil end
+        return out
+    end
+
+    -- Whether a fixture is somewhere else than "there" says. Only what "there" has counts.
+    local function differs(now, there)
+        for _, key in ipairs({ "x", "y", "z" }) do if there[key] and math.abs(now[key] - there[key]) > 0.0005 then return true end end
+        return there.turn ~= nil and turned(parsed(now.turn), parsed(there.turn))
+    end
+
+    local function amount(v, what, limit)
+        if type(v) ~= "number" or v ~= v or math.abs(v) > limit then
+            fail("bad_argument", what .. " must be a number from -" .. limit .. " to " .. limit .. ". Positions are in meters, rotations in degrees.")
+        end
+        return v
+    end
+
+    local function point(v, what)
+        if type(v) ~= "table" or #v ~= 3 then fail("bad_argument", what .. " must be a point [x, y, z] in meters.") end
+        return { amount(v[1], "x of " .. what, FARTHEST), amount(v[2], "y of " .. what, FARTHEST), amount(v[3], "z of " .. what, FARTHEST) }
+    end
+
+    -- Patch indices of a selection in its order, without a command: the selection of the user stays as it is.
+    -- Cells in a group stand for their fixture. "" is every fixture with an ID.
+    local function expand(ctx, text)
+        local list, set, ids = {}, {}, nil
+        local function all()
+            if ids then return ids end
+            ids = {}
+            for sf = 0, Fixture.count() - 1 do
+                local h = handle(sf)
+                local fid = h and tonumber(Obj.field(h, "fid"))
+                if fid then ids[#ids + 1] = { fid = fid, sf = sf } end
+                ctx:work(1)
+            end
+            table.sort(ids, function(a, b) return a.fid < b.fid end)
+            return ids
+        end
+        local function noCells() fail("bad_argument", "A cell has no position of its own. Use the whole fixture, for example 201 and not 201.1.") end
+        local function members(group, out)
+            local data = Obj.get(group, "SelectionData")
+            for _, e in ipairs(type(data) == "table" and data or {}) do
+                local h = tonumber(e.sf_index) and handle(tonumber(e.sf_index))
+                while h and indexOf(h) and not placeOf(h) do h = Obj.parent(h) end
+                out[#out + 1] = h and indexOf(h) or nil
+                ctx:work(3)
+            end
+        end
+        local function found(t)
+            local out = {}
+            if t.kind == "Fixture" and t.range then
+                local from, to = t.text:match("^Fixture (%d+) Thru *(%d*)$")
+                if not from then noCells() end
+                from, to = tonumber(from), tonumber(to) or math.huge
+                for _, e in ipairs(all()) do if e.fid >= math.min(from, to) and e.fid <= math.max(from, to) then out[#out + 1] = e.sf end end
+                if from > to then for i = 1, #out // 2 do out[i], out[#out + 1 - i] = out[#out + 1 - i], out[i] end end
+            elseif t.kind == "Fixture" then
+                if t.number and t.number:find(".", 1, true) then noCells() end
+                out[1] = t.number and Fixture.find(t.number) or indexOf(Obj.at(t.text))
+            elseif t.range then
+                local from, to = t.text:match("^Group (%d+) Thru *(%d*)$")
+                if not from then fail("bad_argument", "Cannot read \"" .. t.text .. "\" as a range of groups.") end
+                from, to = tonumber(from), tonumber(to) or math.huge
+                local groups = {}
+                for _, g in ipairs(Obj.children(DataPool().Groups)) do
+                    local no = Obj.no(g)
+                    if no and no >= math.min(from, to) and no <= math.max(from, to) then groups[#groups + 1] = { no = no, h = g } end
+                end
+                table.sort(groups, function(a, b) if from > to then return a.no > b.no end return a.no < b.no end)
+                for _, g in ipairs(groups) do members(g.h, out) end
+            else
+                members(Obj.at(t.text), out)
+            end
+            return out
+        end
+        local function add(sf) if not set[sf] then set[sf], list[#list + 1] = true, sf end end
+        if trim(text or "") == "" then
+            for _, e in ipairs(all()) do add(e.sf) end
+        else
+            local terms = Selection.parse(text)
+            Selection.verify(terms)
+            for _, t in ipairs(terms) do
+                local some = found(t)
+                if t.op == "-" then
+                    local gone, rest = {}, {}
+                    for _, sf in ipairs(some) do gone[sf], set[sf] = true, nil end
+                    for _, sf in ipairs(list) do if not gone[sf] then rest[#rest + 1] = sf end end
+                    list = rest
+                else
+                    for _, sf in ipairs(some) do add(sf) end
+                end
+            end
+        end
+        if #list == 0 then fail("not_found", "\"" .. tostring(text) .. "\" has no fixtures in it.") end
+        return list
+    end
+
+    -- What a fixture is in: a grouping fixture, a truss or another fixture, or nil.
+    local function above(h)
+        local p = Obj.parent(h)
+        return p and indexOf(p) and placeOf(p) and p or nil
+    end
+
+    -- Where a fixture is on the stage: MA3 turns and moves everything in a grouping fixture together with it.
+    -- The second result tells whether that is somewhere else than its own values say.
+    local function onStage(h)
+        local at = placeOf(h)
+        local p, x, y, z, moved, depth = above(h), at.x, at.y, at.z, false, 0
+        while p and depth < 8 do
+            local q = placeOf(p)
+            local function turn(a, b, degrees)
+                local r = math.rad(degrees)
+                return a * math.cos(r) - b * math.sin(r), a * math.sin(r) + b * math.cos(r)
+            end
+            y, z = turn(y, z, q.rot_x)
+            z, x = turn(z, x, q.rot_y)
+            x, y = turn(x, y, q.rot_z)
+            x, y, z = x + q.x, y + q.y, z + q.z
+            for _, f in ipairs(FIELDS) do moved = moved or q[f[1]] ~= 0 end
+            p, depth = above(p), depth + 1
+        end
+        return { x = round(x), y = round(y), z = round(z) }, moved
+    end
+
+    local function short(at)
+        local out = {}
+        for _, f in ipairs(FIELDS) do if #f[1] == 1 or at[f[1]] ~= 0 then out[f[1]] = at[f[1]] end end
+        return out
+    end
+
+    -- Labels in the order of the patch: "1, 2, 3 and 9 more"
+    local function some(ctx, sfs)
+        local out = {}
+        for i = 1, math.min(#sfs, 10) do out[i] = tostring(Fixture.label(Fixture.info(ctx, sfs[i]))) end
+        return table.concat(out, ", ") .. (#sfs > 10 and " and " .. #sfs - 10 .. " more" or "")
+    end
+
+    -- Moving a fixture only changes its picture in 3D, with one exception. With XYZ values MA3 works out pan and
+    -- tilt from where the fixture is, so the real one turns. Returns a sentence when that would happen now, or nil.
+    local function effectOf(ctx, set)
+        local indices, marker, out = {}, false, {}
+        for _, name in ipairs(AIMED) do
+            local ok, i = pcall(function() return (GetAttributeIndex(name)) end)
+            if ok and i then indices[#indices + 1] = { name = name, i = i } end
+        end
+        local function active(sf, only)
+            for _, a in ipairs(indices) do
+                local ui = (not only or a.name == only) and Channel.of(sf, a.i)
+                if ui and (Channel.source(ui) or Channel.source(ui + Value.RELATIVE)) then return true end
+            end
+            return false
+        end
+        local moved = Fixture.family(ctx, set)
+        for _, sf in ipairs(sortedKeys(moved)) do
+            local h = handle(sf)
+            marker = marker or h and Obj.text(h, "IDType") == "MArker"
+            if active(sf) then out[#out + 1] = sf end
+            ctx:work(4)
+        end
+        if marker then -- whatever points at it goes along
+            for sf = 0, Fixture.count() - 1 do
+                if not moved[sf] and active(sf, "XYZ_MArker") then out[#out + 1] = sf end
+                ctx:work(2)
+            end
+        end
+        if #out == 0 then return nil end
+        return "Fixture " .. some(ctx, out) .. (#out == 1 and " is aimed" or " are aimed") .. FROM_XYZ
+            .. (#out == 1 and "the real fixture would turn" or "the real fixtures would turn")
+    end
+
+    local function stopIfAimed(effect)
+        if effect then
+            fail("would_change_stage", effect .. ". This would change the stage output now, so it was not done. "
+                .. "Wait until those values are gone, or pass allow_live=True if the operator agrees.")
+        end
+    end
+
+    -- Sends what is needed and reads it back: one step for Oops, one line in the change log.
+    --   items: list of { address =, h =, to = { x =, y =, z =, turn = } }, with only what changes
+    local PROPERTIES = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "turn", "RotDirect" } }
+    local function move(ctx, summary, items, undoOf)
+        local entry = { kind = "positions", summary = summary, undo_of = undoOf, items = Json.array({}) }
+        local function only(at, to)
+            local out = {}
+            for _, p in ipairs(PROPERTIES) do if to[p[1]] then out[p[1]] = at[p[1]] end end
+            return out
+        end
+        for i, item in ipairs(items) do
+            entry.items[i] = { address = item.address, name = Obj.name(item.h), before = only(placeOf(item.h), item.to) }
+        end
+        ctx.summary = summary
+        local _, id = Thing.change(ctx, entry, function()
+            for i, item in ipairs(items) do
+                for _, p in ipairs(PROPERTIES) do
+                    local v = item.to[p[1]]
+                    if v then
+                        ctx:cmd("Set " .. item.address .. ' Property "' .. p[2] .. '" "' .. (p[1] == "turn" and v or plain(v)) .. '"', true)
+                        local now = placeOf(item.h)
+                        entry.items[i].after = only(now, item.to)
+                        if differs(now, { [p[1]] = v }) then
+                            fail("not_applied", "MA3 said OK, but " .. p[2] .. " of " .. item.address .. " is \"" .. tostring(now[p[1]])
+                                .. "\" and not \"" .. tostring(v) .. "\".")
+                        end
+                    end
+                end
+                ctx:work(20)
+            end
+        end)
+        return id
+    end
+
+    -- Moves fixtures.   plans: list of { sf =, to = { x =, rot_z =, ... } }
+    local function apply(ctx, a, summary, plans)
+        local items, rows, set, more = {}, Json.array({}), {}, {}
+        for _, plan in ipairs(plans) do
+            local f, h = Fixture.info(ctx, plan.sf), handle(plan.sf)
+            local now = h and placeOf(h)
+            if not now then fail("unreadable", "Fixture " .. tostring(Fixture.label(f)) .. " has no position in the patch.") end
+            -- The number of what has no ID leads to another object in MA3, see Handle:ToAddr.
+            local address = f.fid and "Fixture " .. f.fid or f.cid and f.address
+            local there = address and not address:find(".", 1, true) and Obj.at(address)
+            if not there or indexOf(there) ~= plan.sf then
+                fail("bad_argument", "\"" .. tostring(f.name) .. "\" has no ID in the patch, so it cannot be moved here.")
+            end
+            local up = h
+            for _ = 1, 8 do
+                if up and Obj.locked(up) then fail("object_locked", "\"" .. tostring(Obj.name(up)) .. "\" is locked in the patch, so nothing was moved.") end
+                up = up and Obj.parent(up)
+            end
+            local to, wanted = {}, {}
+            for _, field in ipairs(FIELDS) do
+                local key = field[1]
+                local v = plan.to[key]
+                if not v then wanted[key] = now[key]
+                elseif #key == 1 then
+                    v = amount(round(a.relative and now[key] + v or v), key .. " of fixture " .. tostring(Fixture.label(f)), FARTHEST) + 0.0
+                    wanted[key] = math.abs(v - now[key]) > 0.0005 and v or now[key]
+                    if wanted[key] ~= now[key] then to[key] = v end
+                else
+                    wanted[key], to.turn = angle(a.relative and now[key] + v or v), true
+                end
+            end
+            if to.turn then
+                local turn = quaternion(wanted)
+                to.turn = turned(turn, parsed(now.turn)) and written(turn) or nil
+                if not to.turn then wanted.rot_x, wanted.rot_y, wanted.rot_z = now.rot_x, now.rot_y, now.rot_z end
+            end
+            if next(to) then
+                items[#items + 1] = { address = address, h = h, to = to, was = now, wanted = wanted }
+                set[plan.sf] = true
+            end
+            local parent = above(h)
+            local _, elsewhere = onStage(h)
+            if parent and elsewhere then more[Obj.name(parent) or "?"] = true end
+            if (tonumber(Obj.text(h, "MultipatchCount")) or 0) > 0 then
+                ctx:warn("Fixture " .. tostring(Fixture.label(f)) .. " has multipatch fixtures. They have positions of their own, which this does not change.")
+            end
+            ctx:work(20)
+        end
+        for _, name in ipairs(sortedKeys(more)) do
+            ctx:warn("\"" .. name .. "\" is moved or turned itself. The positions of the fixtures in it are relative to it. "
+                .. "on_stage in ma3_get_positions tells where they are.")
+        end
+        local function row(i, was, now)
+            if i > MOST_ROWS then return end
+            local before, after = {}, {}
+            for _, f in ipairs(FIELDS) do if math.abs(was[f[1]] - now[f[1]]) > 0.0005 then before[f[1]], after[f[1]] = was[f[1]], now[f[1]] end end
+            rows[i] = { fixture = Fixture.label(Fixture.info(ctx, indexOf(items[i].h))), was = before, now = after }
+        end
+        for i, item in ipairs(items) do row(i, item.was, item.wanted) end
+        local out = { moved = #items, unchanged = #plans - #items, fixtures_moved = rows, not_listed = #items > #rows and #items - #rows or nil }
+        if #items == 0 then
+            out.note = "All of them are there already, so nothing was changed."
+            return out
+        end
+        local along = countKeys(Fixture.family(ctx, set)) - countKeys(set)
+        if along > 0 then out.fixtures_or_cells_in_them = along end
+        local effect = effectOf(ctx, set)
+        if a.dry_run then
+            out.dry_run, out.summary = true, summary
+            if effect and a.allow_live then ctx:warn(effect .. ".") else out.would_stop = effect end
+            return out
+        end
+        if not a.allow_live then stopIfAimed(effect) end
+        out.change_id = move(ctx, summary, items)
+        for i, item in ipairs(items) do row(i, item.was, placeOf(item.h)) end
+        return out
+    end
+
+    Thing.undo.positions = function(ctx, change, a)
+        local items, does, newer, set = {}, Json.array({}), {}, {}
+        for _, item in ipairs(change.items or {}) do
+            local h = item.after and Obj.at(item.address)
+            local now = h and placeOf(h)
+            if item.after and not now then
+                newer[#newer + 1] = item.address .. " does not exist any more"
+            elseif item.after and differs(now, item.before) then
+                if differs(now, item.after) then newer[#newer + 1] = item.address .. " was moved" end
+                items[#items + 1] = { address = item.address, h = h, to = item.before }
+                set[indexOf(h)] = true
+                local text = {}
+                for _, key in ipairs({ "x", "y", "z" }) do if item.before[key] then text[#text + 1] = key .. " " .. plain(item.before[key]) end end
+                if item.before.turn then text[#text + 1] = "its old rotation" end
+                does[#does + 1] = "put " .. item.address .. " back to " .. table.concat(text, ", ")
+            end
+            ctx:work(5)
+        end
+        local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
+            .. ". Nothing was undone. To lose the newer values, use override=True." or nil
+        local effect = not a.allow_live and effectOf(ctx, set) or nil
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and problem or effect } end
+        if problem and not a.override then fail("changed", problem) end
+        stopIfAimed(effect)
+        return { undone = change.id, summary = change.summary, does = does, change_id = move(ctx, undoneText(change.summary), items, change.id) }
+    end
+
+    operation("pos.get", "read", "the query", function(ctx, a)
+        local out = { positions = Json.array({}), axes = AXES }
+        local types, inside, none, low, high = {}, {}, Json.array({}), {}, {}
+        for _, sf in ipairs(expand(ctx, a.fixtures)) do
+            local f, h = Fixture.info(ctx, sf), handle(sf)
+            local at = placeOf(h)
+            if at then
+                local label, stage, elsewhere = Fixture.label(f), onStage(h)
+                local row = short(at)
+                row.fixture, row.name, row.on_stage = label, f.name, elsewhere and stage or nil
+                out.positions[#out.positions + 1] = row
+                local kind = Obj.name(Obj.field(h, "FixtureType")) or "?"
+                types[kind] = types[kind] or Json.array({})
+                table.insert(types[kind], label)
+                local p = above(h)
+                if p then
+                    local key = indexOf(p)
+                    if not inside[key] then
+                        inside[key] = short(placeOf(p))
+                        inside[key].name, inside[key].fid, inside[key].fixtures = Obj.name(p), tonumber(Obj.field(p, "fid")), Json.array({})
+                    end
+                    table.insert(inside[key].fixtures, label)
+                end
+                if stage.x == 0 and stage.y == 0 and stage.z == 0 then
+                    none[#none + 1] = label
+                else
+                    for _, key in ipairs({ "x", "y", "z" }) do
+                        low[key], high[key] = math.min(low[key] or stage[key], stage[key]), math.max(high[key] or stage[key], stage[key])
+                    end
+                end
+                if (tonumber(Obj.text(h, "MultipatchCount")) or 0) > 0 then
+                    ctx:warn("Fixture " .. tostring(label) .. " has multipatch fixtures. They have positions of their own, which are not listed here.")
+                end
+            end
+            ctx:work(20)
+        end
+        out.count, out.types = #out.positions, Json.array({})
+        for _, kind in ipairs(sortedKeys(types)) do table.insert(out.types, { type = kind, fixtures = types[kind] }) end
+        if next(inside) then
+            out.relative_to = Json.array({})
+            for _, key in ipairs(sortedKeys(inside)) do table.insert(out.relative_to, inside[key]) end
+        end
+        if #none > 0 then out.no_position_yet = { count = #none, fixtures = none } end
+        if low.x then out.lowest, out.highest = low, high end
+        return out
+    end)
+
+    operation("pos.set", "program", "moving the fixtures", function(ctx, a)
+        if type(a.items) ~= "table" or #a.items == 0 then fail("bad_argument", "Say which fixtures go where.") end
+        local plans, seen, texts = {}, {}, {}
+        for _, item in ipairs(a.items) do
+            local to = {}
+            for _, field in ipairs(FIELDS) do
+                local key = field[1]
+                if item[key] ~= nil then to[key] = amount(item[key], key, key:sub(1, 3) == "rot" and 3600 or FARTHEST) end
+            end
+            if not next(to) then
+                fail("bad_argument", "For \"" .. tostring(item.fixtures) .. "\" there is no value. Give at least one of x, y, z, rot_x, rot_y and rot_z.")
+            end
+            if trim(item.fixtures or "") == "" then fail("bad_argument", "Say which fixtures go there.") end
+            for _, sf in ipairs(expand(ctx, item.fixtures)) do
+                if seen[sf] then fail("bad_argument", "Fixture " .. tostring(Fixture.label(Fixture.info(ctx, sf))) .. " is in more than one of the items.") end
+                seen[sf] = true
+                plans[#plans + 1] = { sf = sf, to = to }
+            end
+            texts[#texts + 1] = trim(item.fixtures)
+        end
+        if a.relative then
+            for _, plan in ipairs(plans) do
+                for _, up in ipairs(Fixture.info(ctx, plan.sf).above) do
+                    if seen[up] then
+                        fail("bad_argument", "Fixture " .. tostring(Fixture.label(Fixture.info(ctx, plan.sf))) .. " is inside of fixture "
+                            .. tostring(Fixture.label(Fixture.info(ctx, up))) .. " and moves along with it. Move only one of them by an amount.")
+                    end
+                end
+            end
+        end
+        local text = table.concat(texts, " + ")
+        if #text > 80 then text = #plans .. " fixtures" else text = "Fixture " .. text end
+        return apply(ctx, a, (a.relative and "Moved " or "Placed ") .. (text:gsub("^Fixture ([Ff]ixture )", "%1"):gsub("^Fixture ([Gg]roup )", "%1")), plans)
+    end)
+
+    -- Where the fixtures of a shape go: function(a, n) that returns a list of { x =, y =, z = }, and the
+    -- arguments that it takes.
+    local SHAPES = {}
+
+    SHAPES.line = { { start = true, ["end"] = true }, function(a, n)
+        local from, to, out = point(a.start, "start"), point(a["end"], "end"), {}
+        for i = 1, n do
+            local part = n == 1 and 0.5 or (i - 1) / (n - 1)
+            out[i] = { x = from[1] + (to[1] - from[1]) * part, y = from[2] + (to[2] - from[2]) * part, z = from[3] + (to[3] - from[3]) * part }
+        end
+        return out
+    end }
+
+    SHAPES.grid = { { center = true, columns = true, spacing = true, upright = true }, function(a, n)
+        local center, columns = point(a.center, "center"), math.min(integer(a.columns, "columns", 1, 10000), n)
+        if type(a.spacing) ~= "table" or #a.spacing ~= 2 then
+            fail("bad_argument", "spacing must be two distances in meters: [between columns, between rows].")
+        end
+        local wide, deep = amount(a.spacing[1], "The distance between columns", FARTHEST), amount(a.spacing[2], "The distance between rows", FARTHEST)
+        local rows, out = math.ceil(n / columns), {}
+        for i = 1, n do
+            local side, row = ((i - 1) % columns - (columns - 1) / 2) * wide, ((i - 1) // columns - (rows - 1) / 2) * deep
+            out[i] = { x = center[1] + side, y = center[2] + (a.upright and 0 or row), z = center[3] - (a.upright and row or 0) }
+        end
+        return out
+    end }
+
+    SHAPES.circle = { { center = true, radius = true, from_angle = true, to_angle = true, upright = true, turn_to_center = true }, function(a, n)
+        local center, radius = point(a.center, "center"), amount(a.radius, "radius", FARTHEST)
+        if radius <= 0 then fail("bad_argument", "radius must be more than 0.") end
+        local from, to = amount(a.from_angle or 0, "from_angle", 720), amount(a.to_angle or 360, "to_angle", 720)
+        if math.abs(to - from) > 360 then fail("bad_argument", "From from_angle to to_angle can be 360 degrees at most.") end
+        local steps, out = math.abs(to - from) == 360 and n or math.max(n - 1, 1), {} -- a full circle ends where it starts
+        for i = 1, n do
+            local degrees = from + (to - from) * (i - 1) / steps
+            local side, up = radius * math.cos(math.rad(degrees)), radius * math.sin(math.rad(degrees))
+            out[i] = { x = center[1] + side, y = center[2] + (a.upright and 0 or up), z = center[3] + (a.upright and up or 0) }
+            if a.turn_to_center and a.upright then out[i].rot_x, out[i].rot_y, out[i].rot_z = 0, 90 - degrees, 0
+            elseif a.turn_to_center then out[i].rot_z = degrees + 90 end
+        end
+        return out
+    end }
+
+    operation("pos.arrange", "program", "arranging the fixtures", function(ctx, a)
+        local shape = SHAPES[a.shape]
+        if not shape then fail("bad_argument", "shape must be line, grid or circle.") end
+        for _, key in ipairs({ "start", "end", "center", "columns", "spacing", "radius", "from_angle", "to_angle", "upright", "turn_to_center" }) do
+            if a[key] and not shape[1][key] then fail("bad_argument", key .. " has no meaning for a " .. a.shape .. ".") end
+        end
+        if trim(a.fixtures or "") == "" then fail("bad_argument", "Say which fixtures to arrange.") end
+        local list, turned, plans = expand(ctx, a.fixtures), {}, {}
+        for _, key in ipairs({ "rot_x", "rot_y", "rot_z" }) do turned[key] = a[key] ~= nil and amount(a[key], key, 3600) or nil end
+        local places = shape[2](a, #list)
+        for key in pairs(turned) do
+            if places[1][key] then fail("bad_argument", "turn_to_center sets " .. key .. " already. Leave one of them out.") end
+        end
+        for i, sf in ipairs(list) do
+            for key, v in pairs(turned) do places[i][key] = v end
+            plans[i] = { sf = sf, to = places[i] }
+        end
+        local summary = "Arranged " .. #list .. (#list == 1 and " fixture" or " fixtures") .. " as a " .. a.shape
+        return apply(ctx, { dry_run = a.dry_run, allow_live = a.allow_live }, summary, plans)
+    end)
+end)() end
 -- end positions
 
 
