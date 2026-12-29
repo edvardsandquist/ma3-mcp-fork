@@ -2117,6 +2117,12 @@ do
         return Hash.text(hash)
     end
 
+    -- MA3 works out Color1 and the like for values that come from a preset, and does so again for every cue that is linked to
+    -- one that was touched. That is no change of the cue.
+    function Cue.workedOut(ctx, ui, v)
+        return v.link ~= nil and (Channel.info(ctx, math.floor(ui)).attribute or ""):find("^Color%d+$") ~= nil
+    end
+
     function Cue.valuesPrint(ctx, parts)
         local hash = Hash.new()
         for _, p in ipairs(parts) do
@@ -2124,7 +2130,7 @@ do
             Hash.add(hash, "part " .. p.no .. (p.own and " own" or "") .. (p.readable and "" or " unreadable")
                 .. (p.recipes and " " .. p.recipes or "") .. "\n")
             for _, ui in ipairs(sortedKeys(p.rows)) do
-                Hash.add(hash, ui .. " " .. Value.canon(p.rows[ui]) .. "\n")
+                if not Cue.workedOut(ctx, ui, p.rows[ui]) then Hash.add(hash, ui .. " " .. Value.canon(p.rows[ui]) .. "\n") end
                 ctx:work(1)
             end
         end
@@ -3870,8 +3876,19 @@ end
 
 -- Before a cue is overwritten, merged into or deleted, it is copied to the sequence
 -- "MCP Backup". Nothing is changed when the copy is not the same as the original.
-local Backup = {}
+local Backup = { OBJECT = "MCP Backup", FIRST = 9001, LAST = 9999, COPY = BACKUP_SEQUENCE_NAME .. " of " }
 do
+    -- Whether a sequence with this name holds backups: of cues, or of a whole sequence.
+    function Backup.named(name)
+        return name == BACKUP_SEQUENCE_NAME or (name or ""):sub(1, #Backup.COPY) == Backup.COPY
+    end
+
+    -- Whether a group or a preset is a backup.
+    function Backup.object(h)
+        local no = Obj.no(h)
+        return no ~= nil and no >= Backup.FIRST and no <= Backup.LAST and (Obj.name(h) or ""):sub(1, #Backup.OBJECT) == Backup.OBJECT
+    end
+
     function Backup.sequence(ctx)
         for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
             if Obj.name(h) == BACKUP_SEQUENCE_NAME then return { no = Obj.no(h), h = h, name = BACKUP_SEQUENCE_NAME } end
@@ -3897,8 +3914,6 @@ do
         if not b then fail("backup_failed", "The backup sequence could not be created. Your cues were not changed.") end
         return b
     end
-    Backup.ready = ready
-
     Backup.ready = ready
 
     -- Copies the cue and checks the copy. Returns { sequence, cue, of, print }, or nil when there
@@ -4272,13 +4287,20 @@ do
         if change.setup then Setup.require(ctx, "the undo of a change to the rig") end
         local items, does, newer = {}, Json.array({}), {}
         for _, item in ipairs(change.items or {}) do
-            local h = item.after and Obj.at(item.address)
-            if item.after and not h then
+            local after, unsure = item.after or {}, change.state == "started" -- it was interrupted, and nobody noted how far it came
+            local h = (item.after or unsure) and Obj.at(item.address)
+            if (item.after or unsure) and not h then
                 newer[#newer + 1] = item.address .. " does not exist any more"
-            elseif item.after then
+            elseif h then
                 local values, any = {}, false
                 for name, was in pairs(item.before) do
-                    if item.after[name] then
+                    if unsure and not after[name] then
+                        local now = Obj.text(h, name) or ""
+                        if not Thing.same(now, was, name) then
+                            newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now, and this change was interrupted, so I cannot tell who did that"
+                            values[name], any = was, true
+                        end
+                    elseif after[name] then
                         local now = Obj.text(h, name) or ""
                         if not Thing.same(now, item.after[name], name) and not Thing.same(now, was, name) then
                             newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now"
@@ -6695,7 +6717,8 @@ local function planUndo(ctx, seq, change, t, override)
                 step.does[#step.does + 1] = snap and "take all values out of " .. name .. ", which had none" or "create " .. name .. " again, without values"
             elseif t.backup then
                 problem("no_backup", "The backup of " .. name .. " (sequence " .. t.backup.sequence .. " cue " .. cueText(t.backup.cue)
-                    .. ") is gone or was changed, so the cue cannot be put back.")
+                    .. ") is gone or was changed, so the cue cannot be put back. It also changes together with a group or preset that it uses: "
+                    .. "when one of them was changed or deleted later, undo that first.")
             else
                 problem("no_backup", "There is no backup of " .. name .. " from before this change, so it cannot be put back.")
             end
@@ -7715,7 +7738,7 @@ end)
 -- when it is moved, and comes back with it. Measured on onPC 2.5.1: a cue loses its links when a preset is
 -- deleted, a recipe loses its values as well, and neither comes back with a copy in the same place.
 do (function() -- a function of its own, because Lua allows only 200 local variables in one
-    local BACKUP, FIRST, LAST = "MCP Backup", 9001, 9999
+    local BACKUP, FIRST, LAST = Backup.OBJECT, Backup.FIRST, Backup.LAST
     local TITLE = { group = "Group", preset = "Preset" }
 
     local function address(what, ref) return TITLE[what] .. " " .. ref end
@@ -7785,7 +7808,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
     -- Stops for what nobody may change through here.
     local function changeable(item)
         if not item.h then return end
-        if (Obj.name(item.h) or ""):sub(1, #BACKUP) == BACKUP and tonumber(item.ref:match("%d+$")) >= FIRST then
+        if Backup.object(item.h) then
             fail("backup", item.address .. " is a backup from this server, and an undo may need it. It can be copied, or deleted at the console.")
         elseif Obj.locked(item.h) then
             fail("locked_object", item.address .. " is locked in the show (its setting Lock), so MA3 does not let anybody change it. Nothing was changed.")
@@ -7903,7 +7926,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         if not h then return nil end
         local n
         if what == "group" then n = countKeys(gridOf(ctx, h)) else n = countKeys((valuesIn(ctx, h))) end
-        return { name = givenName(h), appearance = appearanceOf(h) or 0, print = contentPrint(ctx, what, h), count = n }
+        return { name = givenName(h), appearance = appearanceOf(h) or 0, note = Obj.text(h, "Note") or "", print = contentPrint(ctx, what, h), count = n }
     end
 
     local function sizeOf(what, rec) return rec.count .. (what == "group" and " fixture" or " value") .. (rec.count == 1 and "" or "s") end
@@ -7988,12 +8011,12 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         return use
     end
 
-    -- For an answer: { { sequence, sequence_name, in_cues = "1, 2.5", by_recipe }, ... } and the other places. The cues
-    -- in the backup sequence do not matter to anybody.
+    -- For an answer: { { sequence, sequence_name, in_cues = "1, 2.5", by_recipe }, ... } and the other places. The
+    -- backups are not among them, see tellBackups.
     local function usedIn(use)
         local out, bySeq = Json.array({}), {}
         for _, c in ipairs(use.cues) do
-            if c.seq.name ~= BACKUP_SEQUENCE_NAME then
+            if not Backup.named(c.seq.name) then
                 local s = bySeq[c.seq.no]
                 if not s then
                     s = { r = { sequence = c.seq.no, sequence_name = c.seq.name }, ks = {} }
@@ -8022,15 +8045,25 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         return table.concat(out, "; ")
     end
 
+    -- A backup follows an object to another place like any other cue, and its recipes are cooked again when the content changes.
+    -- It is not the same as in the change log then, until this is undone.
+    --   moved: whether the object goes to another place
+    local function tellBackups(ctx, item, use, moved)
+        local seqs = {}
+        for _, c in ipairs(use.cues) do if (moved or c.recipe) and Backup.named(c.seq.name) then seqs[c.seq.no] = true end end
+        if next(seqs) == nil then return end
+        ctx:warn("Backups of older changes use " .. item.address .. " (sequence " .. table.concat(sortedKeys(seqs), ", ")
+            .. "). Those changes can only be undone after this one was undone.")
+    end
+
     -- The sequences that these cues are in, with those that share them.
+    --   use.group: { [number of a sequence] = the same number for all that share their cues }
     local function sequencesOf(ctx, use)
         if not use.seqs then
-            local seen = {}
-            use.seqs = {}
+            use.seqs, use.group = {}, {}
             for _, c in ipairs(use.cues) do
-                for _, s in ipairs(seen[c.seq.no] and {} or Seq.sharing(ctx, c.seq)) do
-                    if not seen[s.no] then use.seqs[#use.seqs + 1] = s end
-                    seen[s.no] = true
+                for _, s in ipairs(use.group[c.seq.no] and {} or Seq.sharing(ctx, c.seq)) do
+                    if not use.group[s.no] then use.seqs[#use.seqs + 1], use.group[s.no] = s, c.seq.no end
                 end
             end
         end
@@ -8055,20 +8088,20 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
             if playing then
                 local head = "Sequence " .. s.no .. " is running"
                 if not current then return head .. ", and its current cue cannot be read" end
-                local recipes, n = {}, 0
+                head = head .. " in cue " .. cueText(current)
+                -- A recipe also counts when nothing of it is visible now: it is cooked again, and fixtures and attributes that
+                -- are new in it track into the current cue.
                 for _, c in ipairs(use.cues) do
-                    if c.recipe then
-                        recipes[c.k .. " " .. c.part] = true
-                        if c.k == current then n = n + 1 end
+                    if c.recipe and use.group[c.seq.no] == use.group[s.no] and (c.k <= current or not Seq.releasesFirst(s)) then
+                        return head .. ", and a recipe in cue " .. cueText(c.k) .. " uses " .. item.address
                     end
                 end
                 for _, e in pairs(Book.look(ctx, Book.open(ctx, s), current, nil, { round = true })) do
-                    local hit = recipes[tostring(e.k) .. " " .. tostring(e.part)]
-                    for at in pairs(not hit and Value.presets(e.v) or {}) do hit = hit or use.links[at] end
-                    if hit then n = n + 1 end
+                    for at in pairs(Value.presets(e.v)) do
+                        if use.links[at] then return head .. ", where values from " .. item.address .. " are on stage" end
+                    end
                     ctx:work(1)
                 end
-                if n > 0 then return head .. " in cue " .. cueText(current) .. ", where values from " .. item.address .. " are on stage" end
             end
         end
         if programmers and next(use.links) ~= nil then
@@ -8114,7 +8147,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         return now == wanted or (wanted ~= "" and now:sub(1, #wanted) == wanted and now:sub(#wanted + 1):match("^#%d+$") ~= nil)
     end
 
-    -- Gives an object its name and appearance, and reads them back.   want: { name, appearance }, nil for as it is
+    -- Gives an object its name, appearance and note, and reads them back.   want: { name, appearance, note }, nil for as it is
     local function decorate(ctx, item, want)
         local h = find(ctx, item.what, item.ref)
         if want.name and not sameName(givenName(h), want.name) then
@@ -8131,6 +8164,13 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
             ctx:cmd("Set " .. item.address .. ' Property "Appearance" "' .. (want.appearance > 0 and want.appearance or "") .. '"', true)
             if not ctx:waitFor(0.5, function() return (appearanceOf(h) or 0) == want.appearance end) then
                 fail("not_applied", "MA3 said OK, but the appearance of " .. item.address .. " did not change.")
+            end
+        end
+        if want.note and (Obj.text(h, "Note") or "") ~= want.note then
+            if want.note:find('["$%c]') then
+                ctx:warn("The note of " .. item.address .. " could not be put back, because a command cannot hold it: " .. want.note)
+            else
+                Thing.set(ctx, item.address, h, "Note", want.note)
             end
         end
     end
@@ -8327,6 +8367,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         local before, use = record(ctx, item.what, item.h), usersOf(ctx, item)
         local problem = occupied(item, before, a)
         if problem and not a.dry_run then fail("occupied", problem) end
+        if before then tellBackups(ctx, item, use) end
         local effect = before and onStage(ctx, item, use, true) or nil
         if not a.dry_run and not a.allow_live then Stage.stopIfLive(effect) end
         return before, use, problem, effect
@@ -8613,7 +8654,9 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
     operation("pool.delete", "program", "deleting", function(ctx, a)
         local item = resolve(ctx, kindOf(a.kind), a.ref)
         changeable(item)
-        local before, used = record(ctx, item.what, item.h), usedIn(usersOf(ctx, item))
+        local before, use = record(ctx, item.what, item.h), usersOf(ctx, item)
+        local used = usedIn(use)
+        tellBackups(ctx, item, use, true)
         local problem = used and not a.override and item.address .. " \"" .. tostring(Obj.name(item.h)) .. "\" is in use: " .. usedText(used)
             .. ". Nothing was changed. Ask the operator; override=True goes on." or nil
         local entry = { summary = "Deleted " .. item.address .. " \"" .. tostring(Obj.name(item.h)) .. "\"", moved = freeSlot(ctx, item) }
@@ -8635,13 +8678,18 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
 
     -- ---- undo ----
 
+    -- For other tools that make a new preset: the undo moves it to the backups, and everything that uses it goes along.
+    --   entry: at least a summary;  run() makes the preset
+    function Thing.newPreset(ctx, ref, entry, run)
+        return change(ctx, resolve(ctx, "preset", ref, true), nil, entry, run)
+    end
+
     Thing.undo.pool = function(ctx, c, a)
         local what, ref = kindOf(c.what), tostring(c.ref)
         local item = { what = what, ref = ref, h = find(ctx, what, ref), address = address(what, ref) }
         local now, before, after = record(ctx, what, item.h), c.before, c.after
-        if not after and not c.gone then -- it was interrupted, so nobody noted what came out of it
-            if c.unknown or c.state == "started" then after = now end
-        end
+        local interrupted = not after and not c.gone and (c.unknown or c.state == "started") -- nobody noted what came out of it
+        if interrupted then after = now end
         local entry = { undo_of = c.id, summary = undoneText(c.summary) }
         local does, newer, blocked, use, run = nil, {}, nil, usersOf(ctx, item), nil
         local effect
@@ -8658,8 +8706,10 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
                 if now.print ~= after.print then newer[1] = "it holds something else now" end
                 local used = usedIn(use)
                 if used then newer[#newer + 1] = "it is in use: " .. usedText(used) end
+                tellBackups(ctx, item, use, true)
                 entry.moved = freeSlot(ctx, item)
                 run = function()
+                    if used then ctx:warn(address(what, entry.moved) .. KEPT) end
                     move(ctx, item, entry.moved, now)
                     decorate(ctx, { what = what, ref = entry.moved, address = address(what, entry.moved) }, { name = backupName(item, now) })
                 end
@@ -8684,7 +8734,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         else
             local want, content = {}, before.print ~= after.print
             local parts = {}
-            for _, field in ipairs({ "name", "appearance" }) do
+            for _, field in ipairs({ "name", "appearance", "note" }) do
                 if before[field] ~= after[field] then
                     want[field], parts[#parts + 1] = before[field], field
                     if now[field] ~= after[field] and now[field] ~= before[field] then newer[#newer + 1] = "its " .. field .. " was changed" end
@@ -8720,13 +8770,21 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
             end
         end
 
-        local problem = blocked or #newer > 0 and not a.override and "Somebody changed " .. item.address .. " since then: " .. table.concat(newer, "; ")
-            .. ". Nothing was undone. To go on anyway, use override=True." or nil
+        local problem = blocked
+        if not blocked and not a.override then
+            if interrupted then
+                problem = "This change was interrupted, so it is not known what it did to " .. item.address .. ", or whether somebody changed it since then. "
+                    .. "Nothing was undone. Look at it; override=True undoes the change anyway."
+            elseif #newer > 0 then
+                problem = "Somebody changed " .. item.address .. " since then: " .. table.concat(newer, "; ")
+                    .. ". Nothing was undone. To go on anyway, use override=True."
+            end
+        end
         if a.dry_run then
             return { dry_run = true, summary = c.summary, does = Json.array({ does }), would_stop = problem or nil, live_effect = effect,
                 used_in = effect and usedIn(use) or nil }
         end
-        if problem then fail(blocked and "cannot_undo" or "changed", problem) end
+        if problem then fail(blocked and "cannot_undo" or interrupted and "interrupted" or "changed", problem) end
         if not a.allow_live then Stage.stopIfLive(effect) end
         ctx.summary = entry.summary
         local id = change(ctx, item, now, entry, run, entry.backup and use)
@@ -9215,14 +9273,6 @@ do
         return out, countKeys(rows)
     end
 
-    local function presetPrint(ctx, h)
-        local rows, _ = presetRows(ctx, h)
-        local hash = Hash.new()
-        Hash.add(hash, (Obj.name(h) or "") .. "\n")
-        for _, name in ipairs(sortedKeys(rows)) do Hash.add(hash, name .. " " .. Value.canon(rows[name]) .. "\n") end
-        return Hash.text(hash)
-    end
-
     -- One number for every step, or a list with one for each.
     local function perStep(v, what, steps, default)
         if v == nil then v = default end
@@ -9319,7 +9369,6 @@ do
                 pv.put(rows)
             end
             if presetAt(p) then fail("changed", "Somebody stored preset " .. p.ref .. " in the meantime. Nothing was stored.") end
-            entry.stored = true
             ctx:cmd("Store Preset " .. p.ref .. " /Universal /Programmer /Active /NoConfirmation", true)
             ctx:waitFor(0.5, function() local h = presetAt(p) return h and select(2, presetRows(ctx, h)) >= #p.items end)
         end, function() return "Preset " .. p.ref .. " was stored." end)
@@ -9331,7 +9380,6 @@ do
                 ctx:warn("The preset is called \"" .. tostring(Obj.name(h)) .. "\": MA3 adds a number when the pool has \"" .. p.name .. "\" already.")
             end
         end
-        entry.print = presetPrint(ctx, h)
         local now, wrong = presetRows(ctx, h), {}
         for _, item in ipairs(p.items) do
             local v = now[item.name .. (a.relative and " relative" or "")]
@@ -9367,79 +9415,12 @@ do
             out.dry_run, out.attributes = true, #p.items
             return out
         end
-        local entry = { kind = "phaser", summary = "Stored phaser preset " .. p.ref .. (p.name and " " .. p.name or ""), preset = p.ref,
-            args = { preset = p.ref, name = a.name, speed = a.speed, attributes = a.attributes,
-                relative = a.relative, width = a.width, transition = a.transition,
-                accel = a.accel, decel = a.decel } }
+        local entry = { summary = "Stored phaser preset " .. p.ref .. (p.name and " " .. p.name or "") }
         local h
-        h, out.change_id = Thing.change(ctx, entry, function() return storePhaser(ctx, p, a, entry) end)
+        out.change_id = Thing.newPreset(ctx, p.ref, entry, function() h = storePhaser(ctx, p, a, entry) end)
         out.name, out.attributes = Obj.name(h), #p.items
         return out
     end)
-
-    -- Where a preset is used, as texts. The first few are enough. Second result: whether a backup uses it.
-    local function usersOf(ctx, h)
-        local address, out, kept = Obj.addr(h), {}, false
-        for _, s in ipairs(Obj.children(Seq.pool(ctx))) do
-            local backups = Obj.name(s) == BACKUP_SEQUENCE_NAME
-            for _, c in ipairs(Seq.cues({ no = Obj.no(s), h = s })) do
-                local hit = false
-                for _, p in ipairs(Cue.values(ctx, c.h)) do
-                    for _, v in pairs(p.rows) do hit = hit or Value.presets(v)[address] ~= nil end
-                    hit = hit or Cue.usesPreset(p.h, address)
-                end
-                kept = kept or (hit and backups)
-                if hit and not backups then out[#out + 1] = "sequence " .. Obj.no(s) .. " cue " .. cueText(c.k) end
-                if #out >= 5 then return out, kept end
-                ctx:work(5)
-            end
-        end
-        return out, kept
-    end
-
-    -- Undo takes the preset away, and the undo of that stores it again from what is in the change log.
-    Thing.undo.phaser = function(ctx, change, a)
-        Preview.needClean()
-        local p = phaserOf(change.args)
-        local h, problem = presetAt(p), nil
-        local again = tostring(change.summary):match("^Undid: (.*)$")
-        local entry = { kind = "phaser", preset = p.ref, args = change.args, undo_of = change.id, deleted = not change.deleted or nil,
-            summary = again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", "") }
-        local does = Json.array({ (change.deleted and "store preset " or "delete preset ") .. p.ref .. (change.deleted and " again" or "") })
-        if change.deleted then
-            if h then fail("changed", "There is another preset " .. p.ref .. " now, so the old one cannot come back there.") end
-            Edit.checkStorePreferences()
-            if change.unlinked then
-                ctx:warn("Recipes and cues that lost preset " .. p.ref .. " when it was deleted do not follow the new one by themselves. "
-                    .. "Give it to their recipe lines again with ma3_set_recipe.")
-            end
-        elseif not h then
-            fail("changed", "Preset " .. p.ref .. " does not exist any more. There is nothing to undo.")
-        else
-            local users, kept = usersOf(ctx, h)
-            entry.unlinked = #users > 0 or nil
-            if kept then
-                ctx:warn("Backups in the sequence \"" .. BACKUP_SEQUENCE_NAME .. "\" use preset " .. p.ref
-                    .. ". Without it, undoing older changes brings the cues back without these values.")
-            end
-            if change.print and presetPrint(ctx, h) ~= change.print then
-                problem = "Somebody changed preset " .. p.ref .. " since then. Nothing was undone. To delete it anyway, use override=True."
-            elseif #users > 0 then
-                problem = "Preset " .. p.ref .. " is used in " .. table.concat(users, ", ") .. ". Nothing was undone. Take it out there first."
-                    .. " With override=True and allow_live=True it is deleted, and these cues lose the values from it."
-            end
-            if problem and not a.dry_run and not (a.override and (#users == 0 or a.allow_live)) then fail(#users > 0 and "in_use" or "changed", problem) end
-        end
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem } end
-        local _, id = Thing.change(ctx, entry, function()
-            if change.deleted then return storePhaser(ctx, p, change.args, entry) end
-            ctx:cmd("Delete Preset " .. p.ref .. " /NoConfirmation", true)
-            if not ctx:waitFor(0.5, function() return presetAt(p) == nil end) then
-                fail("not_applied", "MA3 said OK, but preset " .. p.ref .. " is still there.")
-            end
-        end)
-        return { undone = change.id, summary = change.summary, does = does, change_id = id }
-    end
 end
 -- end recipes
 
@@ -11407,7 +11388,6 @@ do (function() -- in a function of its own, because one function can only have 2
     -- same one, and MA3 writes nothing into other cues. That is also how a cue is put away here (into the backup
     -- sequence) and comes back. The trap: at a number that is taken, MA3 pushes the other cue to a new number.
     local MOST_CUES = 300
-    local COPY_NAME = "MCP Backup of "
 
     -- ---- which cues, and where they go
 
@@ -11627,7 +11607,7 @@ do (function() -- in a function of its own, because one function can only have 2
             for i, line in ipairs(Obj.children(macro)) do look("Macro " .. tostring(Obj.no(macro)) .. " line " .. i, Obj.text(line, "Command")) ctx:work(2) end
         end
         for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
-            if Obj.name(h) ~= BACKUP_SEQUENCE_NAME and not (Obj.name(h) or ""):find(COPY_NAME, 1, true) then
+            if not Backup.named(Obj.name(h)) then
                 for _, c in ipairs(Seq.cues({ h = h })) do
                     for _, p in ipairs(Cue.parts(c.h)) do look("Sequence " .. tostring(Obj.no(h)) .. " cue "
                         .. cueText(c.k), Obj.text(p.h, "Command")) ctx:work(2) end
@@ -12110,7 +12090,7 @@ do (function() -- in a function of its own, because one function can only have 2
                 fail("occupied", "Sequence " .. tostring(Obj.no(h)) .. " is already called \"" .. clean .. "\". Nothing was changed. Choose another name.")
             end
         end
-        if clean and (clean == BACKUP_SEQUENCE_NAME or clean:find(COPY_NAME, 1, true) == 1) then
+        if Backup.named(clean) then
             fail("bad_argument", "This name is for the backups. Nothing was changed.")
         end
         return clean
@@ -12118,7 +12098,7 @@ do (function() -- in a function of its own, because one function can only have 2
 
     local function checkSequence(seq)
         checkEditable(seq, -1)
-        if (seq.name or ""):find(COPY_NAME, 1, true) == 1 then
+        if Backup.named(seq.name) then
             fail("bad_argument", "Sequence " .. seq.no .. " is the backup of a sequence that was deleted here. Nothing was changed.")
         end
     end
@@ -12331,7 +12311,7 @@ do (function() -- in a function of its own, because one function can only have 2
         for key, v in pairs(more) do entry[key] = v end
         entry.expect = nil
         Thing.change(ctx, entry, function()
-            local _, copied = copySequence(ctx, seq, free, COPY_NAME .. seq.no .. os.date(" %Y-%m-%d %H%M%S ") .. free)
+            local _, copied = copySequence(ctx, seq, free, Backup.COPY .. seq.no .. os.date(" %Y-%m-%d %H%M%S ") .. free)
             entry.backup = { sequence = free, print = copied }
             ctx:hold(function()
                 if not Obj.alive(seq.h) or Seq.find(ctx, seq.no) == nil then fail("changed", "Somebody deleted sequence " .. seq.no .. " just now.") end
@@ -12375,9 +12355,18 @@ do (function() -- in a function of its own, because one function can only have 2
         end
         if not b or not b.h or printOfSequence(ctx, b.h) ~= change.backup.print then
             fail("no_backup", "The backup of sequence " .. no .. (b and " (sequence " .. b.no .. ")" or "")
-                .. " is gone or was changed, so it cannot be brought back.")
+                .. " is gone or was changed, so it cannot be brought back. It also changes together with a group or preset that it uses: "
+                .. "when one of them was changed or deleted later, undo that first.")
         end
-        local out, does = { sequence = no, sequence_name = change.name, summary = change.summary }, Json.array({ "bring sequence " .. no
+        -- MA3 does not let two sequences have the same name.
+        local name, taken, n = change.name, {}, 2
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do taken[lower(Obj.name(h) or "")] = Obj.no(h) end
+        if name and taken[lower(name)] then
+            while taken[lower(name .. "#" .. n)] do n = n + 1 end
+            ctx:warn("Sequence " .. taken[lower(name)] .. " is called \"" .. name .. "\" now, so this one gets the name \"" .. name .. "#" .. n .. "\".")
+            name = name .. "#" .. n
+        end
+        local out, does = { sequence = no, sequence_name = name, summary = change.summary }, Json.array({ "bring sequence " .. no
             .. " back from sequence " .. b.no })
         out.does = does
         for _, address in ipairs(change.executors or {}) do
@@ -12387,7 +12376,7 @@ do (function() -- in a function of its own, because one function can only have 2
         local entry, h = { kind = "sequence", action = "create", sequence = no, undo_of = change.id, summary = undoneText(change.summary) }, nil
         Thing.change(ctx, entry, function()
             local print
-            h, print = copySequence(ctx, b, no, change.name)
+            h, print = copySequence(ctx, b, no, name)
             entry.name, entry.print = Obj.name(h), print
             for _, address in ipairs(change.executors or {}) do
                 if address:match("^Page %d+%.%d+$") and not Obj.at(address) then
@@ -12574,6 +12563,18 @@ local function cloning() -- a function has 200 local names of its own, and the f
 
     -- ---- which objects ----
 
+    -- The objects of one kind: groups, worlds, sequences, or the presets of a pool.
+    local function objects(ctx, kind, no)
+        if kind == "cue" then return Obj.children(Seq.pool(ctx)) end
+        for _, p in ipairs(kind == "preset" and Preset.pools() or {}) do if Obj.no(p) == no then return Obj.children(p) end end
+        return kind == "preset" and {} or pool(ctx, POOLS[kind])
+    end
+
+    local function isBackup(kind, h)
+        if kind == "cue" then return Backup.named(Obj.name(h)) end
+        return kind ~= "world" and Backup.object(h)
+    end
+
     -- "Sequence 1 Thru 5 + 8 + Sequence 9 Cue 2 + Preset 4 + Preset 2.1 + Group 3" as a list of
     -- { kind, pool, from, to, first, last }. MA3 answers OK for objects that do not exist, so each of them has to be there.
     local function scopeOf(ctx, text)
@@ -12602,7 +12603,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
                 add("preset", tonumber(p), tonumber(no), tonumber(no))
             elseif kind == "preset" then
                 local from, to = range(s)
-                for _, p in ipairs(Preset.pools()) do if Obj.no(p) >= from and Obj.no(p) <= to and Obj.first(p) then add("preset", Obj.no(p)) end end
+                for _, p in ipairs(Preset.pools()) do if Obj.no(p) >= from and Obj.no(p) <= to and Obj.first(p) then add("preset", Obj.no(p), 1, math.huge) end end
                 if #terms == 0 or terms[#terms].pool == nil or terms[#terms].pool < from then fail("not_found", "There is no preset in \"" .. trim(piece) .. "\".") end
             elseif kind == "sequence" then
                 add("cue", nil, range(s))
@@ -12615,50 +12616,48 @@ local function cloning() -- a function has 200 local names of its own, and the f
         if text == "" then
             add("group", nil, 1, math.huge)
             add("world", nil, 1, math.huge)
-            for _, p in ipairs(Preset.pools()) do if Obj.first(p) then add("preset", Obj.no(p)) end end
+            for _, p in ipairs(Preset.pools()) do if Obj.first(p) then add("preset", Obj.no(p), 1, math.huge) end end
             add("cue", nil, 1, math.huge)
         end
         -- The backups must stay as they are, or nothing that was done before could be undone.
-        local backup = Backup.sequence(ctx)
         for _, t in ipairs(terms) do
-            if t.kind == "preset" then
-                if t.from then Preset.resolve(t.pool .. "." .. t.from) end
-                out[#out + 1] = t
-            else
-                local low, high
-                local function close()
-                    if low then out[#out + 1] = { kind = t.kind, from = low, to = high, first = t.first, last = t.last } end
-                    low, high = nil, nil
-                end
-                local numbers, before = {}, #out
-                for _, h in ipairs(t.kind == "cue" and Obj.children(Seq.pool(ctx)) or pool(ctx, POOLS[t.kind])) do
-                    local no = Obj.no(h)
-                    if no and no >= t.from and no <= t.to then numbers[#numbers + 1] = no end
-                end
-                table.sort(numbers)
-                for _, no in ipairs(numbers) do
-                    if t.kind == "cue" and backup and backup.no == no then close() else low, high = low or no, no end
-                end
-                close()
-                if text ~= "" and #out == before then
-                    fail("not_found", "There is no " .. (t.kind == "cue" and "sequence" or t.kind) .. " " .. t.from .. (t.to ~= t.from and " to " .. t.to or "") .. " to clone in.")
-                end
-                if t.first then
-                    local any = false
-                    for _, q in ipairs(Seq.cues(Seq.resolve(ctx, t.from))) do any = any or q.k >= t.first and q.k <= t.last end
-                    if not any then fail("not_found", "Sequence " .. t.from .. " has no such cue: " .. cueText(t.first) .. ".") end
-                end
+            if t.kind == "preset" and t.to ~= math.huge then Preset.resolve(t.pool .. "." .. t.from) end
+            local low, high
+            local function close()
+                if low then out[#out + 1] = { kind = t.kind, pool = t.pool, from = low, to = high, first = t.first, last = t.last } end
+                low, high = nil, nil
+            end
+            local list, before, backups = {}, #out, 0
+            for _, h in ipairs(objects(ctx, t.kind, t.pool)) do
+                local no = Obj.no(h)
+                if no and no >= t.from and no <= t.to then list[#list + 1] = { no = no, backup = isBackup(t.kind, h) } end
+            end
+            table.sort(list, function(a, b) return a.no < b.no end)
+            for _, o in ipairs(list) do
+                if o.backup then backups = backups + 1 close() else low, high = low or o.no, o.no end
+            end
+            if t.kind == "preset" and low and backups == 0 and t.to == math.huge then low, high = 1, math.huge end -- the whole pool
+            close()
+            if text ~= "" and #out == before then
+                if backups > 0 then fail("backup", "There are only backups of this server in \"" .. text .. "\". They must stay as they are.") end
+                fail("not_found", "There is no " .. (t.kind == "cue" and "sequence" or t.kind) .. " "
+                    .. (t.kind == "preset" and "in pool " .. t.pool or t.from .. (t.to ~= t.from and " to " .. t.to or "")) .. " to clone in.")
+            end
+            if t.first then
+                local any = false
+                for _, q in ipairs(Seq.cues(Seq.resolve(ctx, t.from))) do any = any or q.k >= t.first and q.k <= t.last end
+                if not any then fail("not_found", "Sequence " .. t.from .. " has no such cue: " .. cueText(t.first) .. ".") end
             end
         end
         return out
     end
 
-    -- The same for the command line, behind If.
+    -- The same for the command line, behind If. The trap: MA3 says OK to "Preset 4.1 Thru 4.8" and does nothing.
     local function scopeText(terms)
         local out = {}
         for i, t in ipairs(terms) do
             if t.kind == "preset" then
-                out[i] = "Preset " .. t.pool .. (t.from and "." .. t.from or "")
+                out[i] = "Preset " .. t.pool .. (t.to ~= math.huge and "." .. t.from .. (t.to ~= t.from and " Thru " .. t.to or "") or "")
             else
                 out[i] = ({ cue = "Sequence ", group = "Group ", world = "World " })[t.kind] .. t.from .. (t.to ~= t.from and " Thru " .. t.to or "")
                     .. (t.first and " Cue " .. cueText(t.first) .. (t.last ~= t.first and " Thru " .. cueText(t.last) or "") or "")
@@ -12675,9 +12674,9 @@ local function cloning() -- a function has 200 local names of its own, and the f
     local function inScope(terms, box)
         for _, t in ipairs(terms) do
             if t.kind == box.kind and t.kind == "preset" then
-                if t.pool == box.pool and (not t.from or t.from == box.number) then return true end
+                if t.pool == box.pool and box.number >= t.from and box.number <= t.to then return not box.backup end
             elseif t.kind == box.kind and (not t.first or box.k >= t.first and box.k <= t.last) then
-                for _, no in ipairs(box.numbers) do if no >= t.from and no <= t.to then return true end end
+                for _, no in ipairs(box.numbers) do if no >= t.from and no <= t.to then return not box.backup end end
             end
         end
         return false
@@ -12701,7 +12700,8 @@ local function cloning() -- a function has 200 local names of its own, and the f
         return n
     end
 
-    -- Everything that a clone can reach, in this data pool, without the backups.
+    -- Everything that a clone can reach, in this data pool. Of the backups only groups and presets are in it, with
+    -- box.backup: something that was deleted here goes there, and cues can still use it.
     --   wanted: { [channel] = anything }
     local function readAll(ctx, wanted)
         local boxes = {}
@@ -12714,7 +12714,8 @@ local function cloning() -- a function has 200 local names of its own, and the f
             for _, h in ipairs(pool(ctx, POOLS[kind])) do
                 local no = Obj.no(h)
                 if no then
-                    local box = add({ kind = kind, h = h, numbers = { no }, key = (kind == "group" and "Group " or "World ") .. no, set = {} })
+                    local box = add({ kind = kind, h = h, numbers = { no }, key = (kind == "group" and "Group " or "World ") .. no, set = {},
+                        backup = isBackup(kind, h) })
                     for _, m in ipairs(members(h)) do box.set[m.sf] = true end
                     ctx:work(20 + countKeys(box.set))
                 end
@@ -12731,7 +12732,8 @@ local function cloning() -- a function has 200 local names of its own, and the f
         for _, p in ipairs(Preset.pools()) do
             for _, h in ipairs(Obj.children(p)) do
                 if Obj.no(h) then
-                    local box = add({ kind = "preset", h = h, pool = Obj.no(p), number = Obj.no(h), key = "Preset " .. Obj.no(p) .. "." .. Obj.no(h) })
+                    local box = add({ kind = "preset", h = h, pool = Obj.no(p), number = Obj.no(h), key = "Preset " .. Obj.no(p) .. "." .. Obj.no(h),
+                        backup = isBackup("preset", h) })
                     readRows(ctx, box, wanted)
                     recipes(box)
                     box.forTypes = ({ global = true, universal = true })[lower(Obj.text(h, "PresetMode") or "")]
@@ -12744,9 +12746,11 @@ local function cloning() -- a function has 200 local names of its own, and the f
             local seq = { no = Obj.no(h), h = h, name = Obj.name(h) }
             local first = Obj.first(h)
             local address = first and Obj.addr(first) or ""
-            if seq.no and seq.name ~= BACKUP_SEQUENCE_NAME and numbers[address] then
+            if not seq.no or Backup.named(seq.name) then
+                ctx:work(1)
+            elseif numbers[address] then
                 table.insert(numbers[address], seq.no)
-            elseif seq.no and seq.name ~= BACKUP_SEQUENCE_NAME then
+            else
                 numbers[address] = { seq.no }
                 for _, c in ipairs(Seq.cues(seq)) do
                     for _, p in ipairs(Cue.parts(c.h)) do
@@ -12895,7 +12899,11 @@ local function cloning() -- a function has 200 local names of its own, and the f
                 elseif box.kind == "preset" then
                     presets[box.address] = { key = box.key, want = want }
                     for ui in pairs(want) do channels[ui] = true end
-                elseif box.kind == "group" then groups[box.address or ""] = box.key end
+                elseif box.kind == "group" then
+                    local mode = Obj.text(box.h, "Mode") or ""
+                    if mode ~= "" and lower(mode) ~= "none" then return box.key .. " is a group master (mode " .. mode .. "), and this would change its fixtures" end
+                    groups[box.address or ""] = box.key
+                end
             end
         end
         local function uses(ui, v)
@@ -13011,6 +13019,12 @@ local function cloning() -- a function has 200 local names of its own, and the f
         for _, box in ipairs(c.boxes) do
             if box.planned and box.unreadable then ctx:warn(box.key .. " holds values that the console does not hand out, so they are not in these numbers.") end
         end
+        local kept = {}
+        for _, box in ipairs(c.boxes) do if box.backup and box.want and next(box.want) ~= nil then kept[#kept + 1] = box.key end end
+        if #kept > 0 then
+            ctx:warn(some(kept) .. (#kept == 1 and " was" or " were") .. " deleted here and moved to the backups, but recipes or cues still use "
+                .. (#kept == 1 and "it" or "them") .. ", so MA3 clones in there too. The undo of that deletion needs override=True then.")
+        end
         local double = inTwoParts(c)
         if #double > 0 then
             ctx:warn("In " .. some(double)
@@ -13024,14 +13038,17 @@ local function cloning() -- a function has 200 local names of its own, and the f
 
     -- ---- afterwards ----
 
-    -- Fingerprints of an object: of everything in it, and of the targets only. MA3 works out Color1 and the like whenever it
-    -- wants, for values that come from a preset, so those do not count.
+    -- Fingerprints of an object: of everything in it, and of the targets only. Oops brings the whole object back, so its name,
+    -- times and so on are in the first one.
     local function prints(ctx, c, box)
         local all, mine = Hash.new(), Hash.new()
         local function add(key, text, target)
             Hash.add(all, key .. " " .. text .. "\n")
             if target then Hash.add(mine, key .. " " .. text .. "\n") end
         end
+        if box.kind == "cue" then add("cue", Cue.propsPrint(Cue.props(box.cue)) .. " " .. tostring(Obj.text(box.cue, "Note")))
+        else for _, name in ipairs({ "Name", "Note", "Appearance" }) do add(name, tostring(Obj.text(box.h, name))) end end
+        ctx:work(20)
         if box.set then
             local targets = {}
             for _, p in ipairs(c.pairs) do targets[p.to] = true end
@@ -13041,8 +13058,8 @@ local function cloning() -- a function has 200 local names of its own, and the f
             readRows(ctx, full)
             for _, ui in ipairs(sortedKeys(full.types)) do add(ui, "type", c.from[ui] ~= nil) end
             for _, ui in ipairs(sortedKeys(full.rows)) do
-                local v, channel = full.rows[ui], math.floor(ui)
-                if not (v.link and Channel.info(ctx, channel).attribute:find("^Color%d+$")) then add(ui, Value.canon(v), c.from[channel] ~= nil) end
+                local v = full.rows[ui]
+                if not Cue.workedOut(ctx, ui, v) then add(ui, Value.canon(v), c.from[math.floor(ui)] ~= nil) end
             end
         end
         return Hash.text(all), Hash.text(mine)
@@ -13207,7 +13224,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
 
         local entry = { kind = "clone", summary = (change and "Redid: " or "") .. "Cloned " .. text .. " (" .. c.mode .. ")", saved = saved,
             items = Json.array({}), undo_of = change and change.id,
-            args = { source = a.source, target = a.target, scope = a.scope, mode = a.mode, no_dependencies = a.no_dependencies, save_show = a.save_show, override = a.override } }
+            args = { source = a.source, target = a.target, scope = a.scope, mode = a.mode, no_dependencies = a.no_dependencies, save_show = a.save_show } }
         entry.step = "MCP: Clone " .. tostring(ctx.id)
         ctx:openUndo(entry.step)
         ctx.step = "cloning"
@@ -13264,7 +13281,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
         if change.undid then -- undoing an undo means cloning again, with all the checks
             local args = { dry_run = a.dry_run, allow_live = a.allow_live }
             for key, v in pairs(change.args) do args[key] = v end
-            args.override = args.override or a.override
+            args.override = a.override -- what was fine to lose then is not what would be lost now
             local out = run(ctx, args, change)
             out.undone, out.summary = out.change_id and change.id, change.summary
             return out

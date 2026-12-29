@@ -273,6 +273,28 @@ def test_delete_and_undo(console):
     assert console.sequence(5) is None
 
 
+def test_a_sequence_comes_back_when_its_name_is_taken(console):
+    console.operator.cmd("Assign Sequence 5 At Page 1.201")
+    r = call(server.ma3_delete_sequence, 5, override=True)
+    console.sequence(1).name = "Busking"
+    back = undo(r)
+    assert console.sequence(5).name == "Busking#2" and "Sequence 1 is called" in str(back["warnings"])
+    assert console.pool.Pages._kids[0]._kids[0].target is console.sequence(5)
+
+
+def test_a_backup_that_ma3_worked_out_again(console):
+    """It writes Color1 into every cue that is linked to a preset that was touched."""
+    from fake_ma3 import Value
+    with console.lock:
+        console.add_fixture(50, attributes=["Dimmer", "Color1"])
+    r = call(server.ma3_delete_sequence, 5, override=True)
+    part = console.sequence(r["backup"]["sequence"]).cue(1).part(0)
+    with console.lock:
+        part.values[console.ui(50, "Color1")] = Value(0, active=False, preset=console._find("Preset 4.1"))
+    undo(r)
+    assert console.sequence(5)
+
+
 def test_delete_needs_the_cues_read(console):
     assert error(server.ma3_delete_sequence, 5).code == error(server.ma3_move_cues, 1, 9).code
     read(5)

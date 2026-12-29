@@ -336,33 +336,41 @@ def test_undo_and_redo_of_a_phaser(recipes, stage):
     done = call(server.ma3_store_phaser, "21.40", {"Dimmer": [0, 100]}, 30, "Pulse")
     after = presets(recipes)
     undone = call(server.ma3_undo_change, done["change_id"])
-    assert presets(recipes) == before
+    kept = presets(recipes)
+    assert kept.pop(9001)[0] == "MCP Backup 21-40 Pulse" and kept == before
     call(server.ma3_undo_change, undone["change_id"])
     assert presets(recipes) == after
 
 
 def test_undo_of_a_phaser_that_was_changed_or_is_used(recipes):
     done = call(server.ma3_store_phaser, "21.40", {"Dimmer": [0, 100]}, 30, "Pulse")
-    recipes.operator.cmd('Label Preset 21.40 "Mine"')
-    assert error(server.ma3_undo_change, done["change_id"]).code == "changed"
-    recipes.operator.cmd('Label Preset 21.40 "Pulse"')
     call(server.ma3_set_recipe, 20, "PARs", "21.40")
-    e = error(server.ma3_undo_change, done["change_id"], override=True)
-    assert e.code == "in_use" and "sequence 1 cue 20" in e.message
+    e = error(server.ma3_undo_change, done["change_id"])
+    assert e.code == "changed" and "cue 20 of sequence 1 (recipe)" in e.message
     call(server.ma3_set_recipe, 20, line=1, wings=2, override=True)
-    assert "Backups" in str(call(server.ma3_undo_change, done["change_id"], dry_run=True)["warnings"])
-    assert 40 in presets(recipes) and "cue 20" in call(server.ma3_undo_change, done["change_id"], dry_run=True)["would_stop"]
+    plan = call(server.ma3_undo_change, done["change_id"], dry_run=True)
+    assert "only be undone after" in str(plan["warnings"]) and "cue 20" in plan["would_stop"] and 40 in presets(recipes)
+    recipes.update_preset("21.40", {"Dimmer": 30})
+    assert "holds something else" in str(error(server.ma3_undo_change, done["change_id"]))
 
 
-def test_undo_of_a_phaser_that_a_running_cue_uses(recipes):
+def test_undo_of_a_phaser_keeps_it_for_what_uses_it(recipes):
+    """Also for a recipe in a preset, and for a running cue."""
+    from area_recipes import make_classes
     done = call(server.ma3_store_phaser, "21.40", {"Dimmer": [0, 100]}, 30, "Pulse")
     call(server.ma3_set_recipe, 20, "PARs", "21.40")
+    with recipes.lock:
+        blue = recipes._find("Preset 4.1")
+        line = make_classes()[1](recipes, blue)
+        line.selection, line.values = recipes._find("Group 2"), recipes._find("Preset 21.40")
+        blue._kids.append(line)
     play(recipes, "Goto Sequence 1 Cue 20")
-    assert error(server.ma3_undo_change, done["change_id"], override=True).code == "in_use" and cooked(recipes, 1, 20)
-    undone = call(server.ma3_undo_change, done["change_id"], override=True, allow_live=True)
-    assert 40 not in presets(recipes) and not cooked(recipes, 1, 20)
-    again = call(server.ma3_undo_change, undone["change_id"])
-    assert 40 in presets(recipes) and "do not follow" in again["warnings"][0] and not cooked(recipes, 1, 20)
+    look = cooked(recipes, 1, 20)
+    assert "a recipe in preset 4.1" in str(error(server.ma3_undo_change, done["change_id"]))
+    undone = call(server.ma3_undo_change, done["change_id"], override=True)
+    assert 40 not in presets(recipes) and look and cooked(recipes, 1, 20) == look
+    call(server.ma3_undo_change, undone["change_id"])
+    assert line.values is recipes._find("Preset 21.40") and cooked(recipes, 1, 20) == look
 
 
 def test_the_change_log(recipes):

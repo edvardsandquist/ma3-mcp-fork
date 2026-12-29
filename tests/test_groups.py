@@ -273,6 +273,54 @@ def test_undo_after_somebody_changed_the_content(console):
     assert console._find("Preset 4.1").gives(next(iter(console._find("Preset 4.1").rows()))).level == 100
 
 
+def test_a_recipe_that_shows_nothing_now_counts_on_stage(console):
+    """It is cooked again, and what is new in it tracks into the running cue."""
+    console.add_recipe(1, 1, 2, "4.1")
+    play(console, "Goto Sequence 1 Cue 3")
+    before = look(console)
+    for tool, args in ((server.ma3_store_group, ("2", "5")), (server.ma3_store_preset, ("4.1", LOOK))):
+        e = error(tool, *args, override=True)
+        assert e.code == "would_change_stage" and "recipe in cue 1" in str(e) and look(console) == before
+    play(console, "Goto Sequence 5 Cue 1")
+    play(console, "Off Sequence 1")
+    call(server.ma3_store_group, "2", "5", override=True)  # the recipe is in another sequence
+
+
+def test_undo_of_an_interrupted_change(console, impatient):
+    before = look(console)
+    console.after("^Store Preset", console.kill)
+    assert error(server.ma3_store_preset, "4.1", LOOK, override=True).ran == "unknown"
+    console.wait(lambda: not console.calls)
+    console.call()
+    change = call(server.ma3_get_change_log)["changes"][0]["id"]
+    assert error(server.ma3_undo_change, change).code == "interrupted"
+    call(server.ma3_undo_change, change, override=True)
+    assert look(console) == before
+
+
+def test_an_undo_keeps_a_newer_note(console):
+    change = call(server.ma3_store_preset, "4.1", LOOK, override=True)["change_id"]
+    console._find("Preset 4.1")._props["note"] = "ask Kim first"
+    call(server.ma3_undo_change, change)
+    assert console._find("Preset 4.1")._props["note"] == "ask Kim first"
+
+
+def test_the_backup_of_a_sequence_is_no_user(pools):
+    with pools.lock:
+        pools.sequence(5).cue(1).part(0).values = dict(pools.sequence(1).cue(2).part(0).values)
+        for cue in pools.sequence(1).cues:
+            for ui in list(cue.part(0).values):
+                if cue.part(0).values[ui].preset is pools._find("Preset 4.1"):
+                    cue.part(0).values.pop(ui)
+    change = call(server.ma3_delete_sequence, 5, override=True)["change_id"]
+    r = call(server.ma3_delete_object, "preset", "4.1")
+    assert "used_in" not in r and "only be undone after" in str(r["warnings"])
+    assert "undo that first" in str(error(server.ma3_undo_change, change))
+    call(server.ma3_undo_change, r["change_id"])
+    call(server.ma3_undo_change, change)
+    assert pools.sequence(5)
+
+
 # ---- what is refused --------------------------------------------------------------------
 
 

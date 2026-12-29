@@ -1493,7 +1493,7 @@ def ma3_store_phaser(
 
     The preset is universal: it works for every fixture with these attributes. Every fixture does the same
     in it; the recipe spreads the phase over them. An existing preset is never overwritten. The stage does
-    not change. ma3_undo_change deletes the preset again.
+    not change. ma3_undo_change moves the preset to the backups; what uses it goes along.
 
     Args:
         preset: Where: pool and free number, for example "21.40". Pool 21 takes all attributes.

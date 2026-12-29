@@ -45,6 +45,13 @@ class Step:
                 self.back.append((p, {"fixtures": p.fixtures, "data": p.data}))
         for part in parts(console):
             self.back.append((part, {"values": dict(part.values)}))
+        # The trap: whole objects come back, also what somebody else set in them since then.
+        cues = {id(c): c for s in console.pool.Sequences._kids for c in s.cues}.values()
+        for h in [*cues, *parts(console), *(h for h, _ in list(self.back) if h.kind in ("Group", "Preset"))]:
+            fields = ("own_name", "note", "trigger", "trigger_time", "command") if h in cues or hasattr(h, "times") else ("name",)
+            self.back.append((h, {name: getattr(h, name) for name in fields if hasattr(h, name)} | {"_props": dict(h._props)}))
+            if hasattr(h, "times"):
+                self.back.append((h, {"times": dict(h.times)}))
 
     def restore(self):
         for h, fields in self.back:
@@ -127,8 +134,10 @@ def scope_of(console, text):
                 if int(m[0]) <= s.no <= int(m[1] or m[0]):
                     out += [p for c in s.cues if not m[2] or float(m[2]) * 1000 <= c.no <= float(m[3] or m[2]) * 1000 for p in c._kids]
         elif kind == "preset":
-            no, _, single = item.partition(".")
-            out += [q for p, q in presets if p == int(no) and (not single or q.no == int(single))]
+            no, _, single = item.lower().partition(".")
+            low, _, high = single.partition(" thru ")
+            if "." not in high:  # the trap: with the pool in the second number nothing happens, without a word
+                out += [q for p, q in presets if p == int(no) and (not low or int(low) <= q.no <= int(high or low))]
         else:
             low, _, high = item.lower().partition(" thru ")
             out += [h for h in {"group": pool.Groups, "world": pool.Worlds}[kind]._kids if int(low) <= h.no <= int(high or low)]

@@ -35,7 +35,7 @@ LUA = {"5.4": lua54, "5.5": lua55}[os.environ.get("MA3_LUA", "5.5")]
 COLORS = ("ColorRGB_R", "ColorRGB_G", "ColorRGB_B")
 XYZ = ("XYZ_X", "XYZ_Y", "XYZ_Z")
 SPOT = ("Dimmer", "Pan", "Tilt", *COLORS, "Zoom")  # what a fixture has unless a test says something else
-ATTRIBUTES = (*SPOT, *XYZ)
+ATTRIBUTES = (*SPOT, *XYZ, "Color1")  # MA3 works out Color1 by itself
 DEFAULTS = {"Dimmer": 0.0, "Pan": 50.0, "Tilt": 50.0, **dict.fromkeys(COLORS, 100.0), "Zoom": 50.0, **dict.fromkeys(XYZ, 50.0)}
 # A command for one attribute of an activation group activates all of them. Of the groups in one
 # deactivation group, a fixture can only use one at a time.

@@ -362,6 +362,10 @@ Measured on onPC 2.5.1 as well.
 - `SaveShow /NoConfirmation` takes the option for a name: it saves a new show "NoConfirmation" and goes on working in that. `SaveShow "name" /NoConfirmation` with the name of the open show is right. After that `NeedShowSave()` is false. It is no step for Oops.
 - `Clone Fixture 1 + 2 At Fixture 5 + 6 If <scope> /MergeLowPriority /NoConfirmation` pairs in the order written. Fewer sources are repeated in turn, sources that are left over are ignored, and overlaps are accepted.
 - `If` takes `Group`, `World`, `Preset 4`, `Preset 4.1` and `Sequence`, also with `Thru` and `+`. `If Sequence 1 Cue 2 Thru 3` works alone. In `If Group 160 + World 40 + Sequence 910 Cue 1 + Sequence 912` MA3 took all cues of sequence 910, so cues get a command of their own. A scope that does not exist answers OK and changes nothing.
+- A range of presets is `If Preset 4.1 Thru 8`. MA3 answers OK to `If Preset 4.1 Thru 4.8` and does nothing.
+- `Oops` after a clone brings whole cues back, also a name that somebody else gave them after the clone.
+- A clone (and its `Oops`) makes MA3 work out `Color1` again in every cue that is linked to a preset it touched, also in the backups.
+  Fingerprints leave it out (`Cue.workedOut`).
 - MergeLowPriority is the default. It looks at each part and preset by itself: when the target has the absolute or the relative value of a channel there, neither is written. If it has the channel in another part, both stay, and the higher part counts.
 - MergeHighPriority replaces the absolute and the relative value separately. Overwrite makes the target like the source and removes it where the source has nothing.
 - Presets and groups that the values and recipes use are cloned along, in the same mode. With `/NoDependencies` a value keeps its link only if the target is in the preset already or the preset is Global or Universal. Otherwise it becomes a plain value.

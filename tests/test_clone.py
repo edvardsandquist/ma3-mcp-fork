@@ -267,6 +267,60 @@ def test_backups_are_left_alone(show):
     call(server.ma3_undo_change, r["cues"][0]["change_id"], override=True)
 
 
+def test_backups_of_groups_presets_and_sequences_are_left_alone(show):
+    """Or the undo of what was done before does not find them any more."""
+    from area_groups import LOOK
+    changes = [call(server.ma3_store_group, "2", "1", override=True)["change_id"],
+               call(server.ma3_store_preset, "4.1", LOOK, override=True)["change_id"]]
+    gone = call(server.ma3_delete_sequence, 5, override=True)
+    kept = [set(show._find("Group 9001").fids), rows_of(show, show._find("Preset 4.9001")), state(show, gone["backup"]["sequence"])]
+    r = clone("1", "11", override=True)
+    text = show.sent("^Clone")[0]
+    assert "9001" not in text and "99" not in text and " Thru " in text
+    assert kept == [set(show._find("Group 9001").fids), rows_of(show, show._find("Preset 4.9001")), state(show, gone["backup"]["sequence"])]
+    assert 11 in show._find("Group 2").fids and "differences" not in r
+    assert error(server.ma3_clone, "1", "12", "Preset 4.9001").code == "backup"
+    call(server.ma3_undo_change, r["change_id"])
+    for change in (gone["change_id"], *reversed(changes)):
+        call(server.ma3_undo_change, change)
+
+
+def test_a_deleted_preset_that_is_still_used(show):
+    with show.lock:
+        for v in show.sequence(1).cue(2).part(0).values.values():
+            v.preset = show._find("Preset 21.1") if v.preset else None
+        specials = show._find("Preset 21.1")
+        specials.data = {show.ui(1, "Dimmer"): (next(iter(show.sequence(1).cue(1).part(0).values.values())), 1)}
+        show.sequence(1).cue(2).part(0).values[show.ui(1, "Dimmer")] = next(
+            iter(show.sequence(1).cue(2).part(0).values.values())).__class__(80.0, active=False, preset=specials)
+    call(server.ma3_delete_object, "preset", "21.1", override=True)
+    r = clone("1", "11", "Sequence 1 Cue 2", dry_run=True)
+    assert "Preset 21.9001 was deleted here" in str(r["warnings"])
+
+
+def test_undo_stops_when_somebody_renamed_a_cue(show):
+    """Oops would take that back as well."""
+    r = clone("1", "11", CUE)
+    show.sequence(1).cue(1).part(0).own_name = "Renamed"
+    e = error(server.ma3_undo_change, r["change_id"])
+    assert e.code == "changed" and CUE in str(e) and show.sequence(1).cue(1).name == "Renamed"
+    call(server.ma3_undo_change, r["change_id"], override=True)
+    assert show.sequence(1).cue(1).name != "Renamed"  # the trap
+
+
+def test_a_group_master(show):
+    show._find("Group 1")._props["mode"] = "Positive"
+    e = error(server.ma3_clone, "1", "11", "Group 1")
+    assert e.code == "would_change_stage" and "group master" in str(e) and show.sent("^Clone") == []
+
+
+def test_the_redo_asks_again_before_it_replaces(show):
+    put(show, 1, {(11, "Dimmer"): 5})
+    undone = call(server.ma3_undo_change, clone("1", "11", CUE, "Overwrite", override=True)["change_id"])["change_id"]
+    assert error(server.ma3_undo_change, undone).code == "would_overwrite"
+    call(server.ma3_undo_change, undone, override=True)
+
+
 # ---- what stops it --------------------------------------------------------------------
 
 
