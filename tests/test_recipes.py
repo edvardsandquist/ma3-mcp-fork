@@ -354,6 +354,17 @@ def test_undo_of_a_phaser_that_was_changed_or_is_used(recipes):
     assert 40 in presets(recipes) and "cue 20" in call(server.ma3_undo_change, done["change_id"], dry_run=True)["would_stop"]
 
 
+def test_undo_of_a_phaser_that_a_running_cue_uses(recipes):
+    done = call(server.ma3_store_phaser, "21.40", {"Dimmer": [0, 100]}, 30, "Pulse")
+    call(server.ma3_set_recipe, 20, "PARs", "21.40")
+    play(recipes, "Goto Sequence 1 Cue 20")
+    assert error(server.ma3_undo_change, done["change_id"], override=True).code == "in_use" and cooked(recipes, 1, 20)
+    undone = call(server.ma3_undo_change, done["change_id"], override=True, allow_live=True)
+    assert 40 not in presets(recipes) and not cooked(recipes, 1, 20)
+    again = call(server.ma3_undo_change, undone["change_id"])
+    assert 40 in presets(recipes) and "do not follow" in again["warnings"][0] and not cooked(recipes, 1, 20)
+
+
 def test_the_change_log(recipes):
     call(server.ma3_set_recipe, 5, line=1, wings=2, override=True)
     call(server.ma3_store_phaser, "21.40", {"Dimmer": [0, 100]}, name="Pulse")

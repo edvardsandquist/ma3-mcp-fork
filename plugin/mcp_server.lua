@@ -9390,10 +9390,15 @@ do
         if change.deleted then
             if h then fail("changed", "There is another preset " .. p.ref .. " now, so the old one cannot come back there.") end
             Edit.checkStorePreferences()
+            if change.unlinked then
+                ctx:warn("Recipes and cues that lost preset " .. p.ref .. " when it was deleted do not follow the new one by themselves. "
+                    .. "Give it to their recipe lines again with ma3_set_recipe.")
+            end
         elseif not h then
             fail("changed", "Preset " .. p.ref .. " does not exist any more. There is nothing to undo.")
         else
             local users, kept = usersOf(ctx, h)
+            entry.unlinked = #users > 0 or nil
             if kept then
                 ctx:warn("Backups in the sequence \"" .. BACKUP_SEQUENCE_NAME .. "\" use preset " .. p.ref
                     .. ". Without it, undoing older changes brings the cues back without these values.")
