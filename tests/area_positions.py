@@ -73,20 +73,15 @@ def put(console, fid, **values):
 
 def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
-    add, add_group = console._add, console.add_group
+    add = console._add
 
     def add_placed(f):
-        if not f.is_cell:  # the trap: a cell has no position, there is no value at all
+        if not f.is_cell and "rotdirect" not in f._props:  # the trap: a cell has no position, there is no value at all
             f._props.update({**dict.fromkeys(PLACES[:3], Length()), "idtype": "Fixture", "multipatchcount": 0})
             turn(f, 0, 0, 0, 1)
         return add(f)
 
-    def add_listed(no, name, fids):
-        add_group(no, name, fids)
-        group = console.pool.Groups._kids[-1]
-        group._props.setdefault("selectiondata", console.table([{"sf_index": console.fixture(fid).index} for fid in fids]))
-
-    console._add, console.add_group = add_placed, add_listed
+    console._add = add_placed
 
 
 def command(console, user, word, rest, options, text):

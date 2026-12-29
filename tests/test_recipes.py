@@ -286,7 +286,9 @@ def test_the_undo_of_another_edit_keeps_the_recipes(recipes):
 
 
 def presets(console, pool=21):
-    return {q.no: (q.name, q.values, getattr(q, "more", {})) for p in console.pool.PresetPools._kids if p.no == pool for q in p._kids}
+    """{number: (name, {attribute: levels}, {attribute: speed, phase and so on})}"""
+    return {q.no: (q.name, {console.attribute(ui): v.shown for ui, (v, _) in q.rows().items()}, {console.attribute(ui): v.more for ui, (v, _) in q.rows().items()})
+            for p in console.pool.PresetPools._kids if p.no == pool for q in p._kids}
 
 
 def test_a_phaser(recipes, stage):

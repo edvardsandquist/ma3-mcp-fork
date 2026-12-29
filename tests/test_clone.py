@@ -189,7 +189,7 @@ def test_a_preset_that_is_used_live_stops_it(show):
     from fake_ma3 import Value
     with show.lock:
         specials = show._find("Preset 21.1")
-        specials.rows = {**rows_of(show, specials), show.ui(2, "Zoom"): Value(3, active=False)}
+        specials.data = specials.rows() | {show.ui(2, "Zoom"): (Value(3, active=False), 1)}
     show.operator.cmd("Fixture 2 At Preset 21.1")
     e = error(server.ma3_clone, "1", "2", "Preset 21.1", "Overwrite", override=True)
     assert e.code == "would_change_stage" and "live programmer" in str(e)

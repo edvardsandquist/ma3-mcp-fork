@@ -6,8 +6,9 @@ import re
 from pathlib import Path
 
 import anyio
+import area_recipes
 import pytest
-from areas import collect
+from areas import AREAS, collect
 from conftest import call, error, state
 from fake_ma3 import PLUGIN
 from lupa import lua54, lua55
@@ -196,6 +197,7 @@ def test_a_trigger_time_needs_a_trigger_that_has_one(console, trigger):
 
 def test_every_tool_that_changes_cues_can_do_a_dry_run(console, tools):
     """They can all tell what they would do, and none of them changes anything then."""
+    area_recipes.with_recipes(console)
     call(server.ma3_get_cue_values, 2)
     change = call(server.ma3_set_cue_timing, 2, fade_in=1)["change_id"]
     call(server.ma3_select, "1")
@@ -210,11 +212,11 @@ def test_every_tool_that_changes_cues_can_do_a_dry_run(console, tools):
     assert set(calls) == {name for name, t in tools.items() if "dry_run" in t.inputSchema["properties"]}
     others = {"ma3_assign_to_executor", "ma3_recover", "ma3_set_attribute", "ma3_set_attribute_single", "ma3_set_color", "ma3_set_position"}
     assert set(calls) >= {name for name, t in tools.items() if "override" in t.inputSchema["properties"]} - others
-    before = state(console)
+    before = state(console), [area.look(console) for area in AREAS]
     for name, args in calls.items():
         assert call(getattr(server, name), *args, dry_run=True)["dry_run"] is True, name
-        assert state(console) == before, name
-    assert console.sent("Store|Set Sequence|Delete|Copy") == console.sent("Set Sequence 1 Cue 2 Part 0")
+        assert (state(console), [area.look(console) for area in AREAS]) == before, name
+    assert console.sent("Store|Set Sequence|Delete|Copy|Move|Clone|Import|SaveShow") == console.sent("Set Sequence 1 Cue 2 Part 0")
     assert len(call(server.ma3_get_change_log)["changes"]) == 1
 
 

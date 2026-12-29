@@ -46,7 +46,7 @@ def test_overview(rig):
 def test_fixtures(rig):
     rig.fixture(1)._props |= {"dmxinvertpan": True, "offsettilt": -45.5, "note": "Left"}
     one, five = call(server.ma3_get_patch, "1 + 5")["patched"]
-    assert one == {"fixture": 1, "name": "Spot 1", "type": "Tester", "mode": "Default", "address": "1.001", "channels": 54,
+    assert one == {"fixture": 1, "name": "Spot 1", "type": "Spot", "mode": "Default", "address": "1.001", "channels": 54,
                    "dmx_invert_pan": True, "offset_tilt": -45.5, "note": "Left"}
     assert (five["address"], five["channels"]) == ("2.001,3.001", [3, 2])
 

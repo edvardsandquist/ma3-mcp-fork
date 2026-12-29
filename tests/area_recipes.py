@@ -156,21 +156,19 @@ def cook(console, part, command=False):
         preset, found = line.values, {}
         chosen = [console.fixture(fid) for fid in line.selection.fids] if line.selection else []
         for i, f in enumerate(chosen):
-            for name, level in (preset.values if preset else {}).items():
-                attribute, _, relative = name.partition(" ")
-                if preset.fixtures and f.fid not in preset.fixtures:
-                    continue
-                for ui in f.reached(attribute):
-                    steps, more = level if isinstance(level, tuple) else (), dict(getattr(preset, "more", {}).get(name, {}))
+            for ui in (ui for sf in console._with_cells([f.index]) for ui in console.fixtures[sf].channels):
+                for place in (ui, ui + fake.RELATIVE):
+                    if not preset or not (v := preset.gives(place)):
+                        continue
+                    more = dict(v.more)
                     phase, speed = spread(line, "Phase", i, len(chosen)), spread(line, "Speed", i, len(chosen))
-                    if steps:
+                    if v.steps:
                         more["phase"] = ((phase or 0) + more.get("phase", 0)) % 360
                         more["speed"] = more.get("speed", 1.0) if speed is None else speed / 60
                     for key in ("Fade", "Delay"):
-                        if (v := spread(line, key, i, len(chosen))) is not None:
-                            more[key.lower()] = v
-                    found[ui + (fake.RELATIVE if relative else 0)] = fake.Value(
-                        float(steps[0] if steps else level), preset, False, steps, cooked=True, more=more)
+                        if (time := spread(line, key, i, len(chosen))) is not None:
+                            more[key.lower()] = time
+                    found[place] = fake.Value(v.level, preset, False, v.steps, cooked=True, more=more)
         line.empty = not found
         if line.enabled:
             cooked |= found
@@ -226,7 +224,7 @@ def undo(change):
 ARGUMENTS: dict = {
     "ma3_get_recipes": [1],
     "ma3_set_recipe": [20, "1", "4.1"],
-    "ma3_delete_recipe": [1, 1],
+    "ma3_delete_recipe": [5, 1],
     "ma3_store_phaser": ["21.40", {"Dimmer": [0, 100]}],
 }
 # For test_faults.py, see EDITS and TOOLS there: {"name": (what happened before, the tool)}
@@ -246,7 +244,7 @@ def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
     fake, g = handles(), console.lua.globals()
     console.pool.MAtricks = fake.Handle(console, 8, "MAtricks", console.pool)
-    set_plain, read_part = g["SetProgPhaser"], g["GetPresetData"]
+    set_plain = g["SetProgPhaser"]
 
     def set_prog_phaser(ui, data):
         steps = []
@@ -261,20 +259,7 @@ def install(console):
         f, a = console.channels[ui]
         return console.note_stage(f"SetProgPhaser {f.name} {a}")
 
-    def preset_data(handle, *args):
-        if not isinstance(handle, fake.Preset) or not handle._valid:
-            return read_part(handle, *args)
-        rows = {}
-        for name, level in handle.values.items():
-            attribute, _, relative = name.partition(" ")
-            f = next(f for f in console.fixtures if attribute in f.attributes)
-            steps = level if isinstance(level, tuple) else ()
-            v = fake.Value(steps[0] if steps else level, None, False, steps, more=getattr(handle, "more", {}).get(name, {}))
-            ui = f.channels[f.attributes.index(attribute)]
-            rows[ui] = console._row(None if relative else v, v if relative else None, cue=True) | {"ui_channel_index": ui}
-        return console.table({**rows, "count": len(rows)})
-
-    g["SetProgPhaser"], g["GetPresetData"] = set_prog_phaser, preset_data
+    g["SetProgPhaser"] = set_prog_phaser
 
 
 def cue_of(console, no, k):
@@ -309,16 +294,6 @@ def command(console, user, word, rest, options, text):
             line.internal = any(v.active for v in user.env.programmer.values())  # the trap: it takes what is in the programmer
             part._kids.append(line)
         return None
-    if word == "store" and "universal" in options and (m := re.fullmatch(r"preset (\d+)\.(\d+)", rest, re.I)):
-        console._asks(text, options)
-        if console._known(rest):
-            raise error("Canceled")
-        rows = console._to_store(user, options)
-        preset = console.add_preset(f"{m[1]}.{m[2]}", f"Preset {m[2]}", {console.attribute(ui): v.steps or v.level for ui, v in rows.items()})
-        preset.more = {console.attribute(ui): v.more for ui, v in rows.items()}
-        for ui in rows:
-            user.env.programmer[ui].active = False
-        return None
     if word == "set" and (m := re.fullmatch(rf'({LINE}) property "(\w+)" "([^"]*)"', rest, re.I)):
         line = find(console, m[1])
         if not line:
@@ -335,13 +310,6 @@ def command(console, user, word, rest, options, text):
         line._parent._kids.remove(line)
         line._valid = False
         cook(console, line._parent)
-        return None
-    if word == "delete" and (gone := re.fullmatch(r"preset \d+\.\d+", rest, re.I) and console._known(rest)):
-        console._delete(rest, options, text)
-        for part in (p for s in console.pool.Sequences._kids for c in s.cues for p in c._kids if p._kids):
-            for line in part._kids:
-                line.values = None if line.values is gone else line.values
-            cook(console, part)
         return None
     if word == "cook" and (m := re.fullmatch(PART, rest, re.I)):
         console._asks(text, options)
@@ -391,6 +359,6 @@ def look(console):
     """Everything that the tools of this area can change, to compare before and after."""
     recipes = {(s.no, c.no, p.no): (lines(console, s.no, c.no / 1000, p.no), cooked(console, s.no, c.no / 1000, p.no))
                for s in console.pool.Sequences._kids if s.no != 9900 for c in s.cues for p in c._kids if p._kids}
-    presets = [(p.no, q.no, q.name, json.dumps(q.values, sort_keys=True), json.dumps(getattr(q, "more", {}), sort_keys=True))
+    presets = [(p.no, q.no, q.name, [(ui, v.shown, repr(v.more), scope) for ui, (v, scope) in q.rows().items()])
                for p in console.pool.PresetPools._kids for q in p._kids]
     return recipes, presets

@@ -41,16 +41,17 @@ FAULTS: dict = {
 OPTIONS: set = set()
 
 
-def mode(console, f, *channels, address=None):
+def mode(console, f, *channels, address=None, own=True):
     """
     Gives a fixture a mode with this many channels for each of its addresses.
 
     address: "1.001", or "1.001,2.001" for several
+    own: it keeps this mode, whatever its type has
     """
     m = fake_ma3.Handle(console, None, f"Mode {channels}", kind="DMXMode")
     ends = [x for n in channels for x in (0, n - 1)]
     m._props["dmxfootprint"] = ",".join(map(str, ends + [-1] * (16 - len(ends))))
-    f.ModeDirect, f.channels_per_break = m, channels
+    f.ModeDirect, f.channels_per_break, f.own_mode = m, channels, own
     given = (f.patch if address is None else address).split(",")
     for i in range(1, 9):
         f._props[f"break{i}"] = given[i - 1] if i <= min(len(given), len(channels)) else ""
@@ -73,33 +74,23 @@ def add_multipatch(console, no, main, address):
 
 def open_patch(console, by_us=False):
     """Somebody opens the patch menu, at the station of the plugin or at another one."""
-    console.patch_menu._kids = [fake_ma3.Handle(console, 1, "Stages")]
-    console.patch_open = "here" if by_us else "elsewhere"
+    console.rig.go(console.station if by_us else console.operator, "ShowData.Patch")
 
 
 def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
-    add, add_group = console._add, console.add_group
-    kind = fake_ma3.Handle(console, 1, "Tester", kind="FixtureType")
-    console.patch_open = None
+    add = console._add
     console.patch_menu = fake_ma3.Handle(console, 10, "Patch")
     console.lua.globals().ShowData()._kids.append(console.patch_menu)
 
     def add_fixture(f):
         add(f)
-        if f.kind == "Fixture":
-            f.FixtureType = kind
-            f._props |= {"note": "", "mode": "1 Default", **dict.fromkeys(FLAGS, False), **dict.fromkeys(OFFSETS, 0.0)}
-            mode(console, f, 1)
+        if f.kind == "Fixture" and not hasattr(f, "channels_per_break"):
+            f._props |= {"note": "", **dict.fromkeys(FLAGS, False), **dict.fromkeys(OFFSETS, 0.0)}
+            mode(console, f, 1, own=False)
         return f
 
-    def add_a_group(no, name, fids):
-        g = add_group(no, name, fids)
-        h = next(h for h in console.pool.Groups._kids if h.no == no)
-        h._props["selectiondata"] = console.table([{"sf_index": console.fixture(fid).index} for fid in fids])
-        return g
-
-    console._add, console.add_group = add_fixture, add_a_group
+    console._add = add_fixture
 
 
 def command(console, user, word, rest, options, text):
@@ -111,7 +102,7 @@ def command(console, user, word, rest, options, text):
     f = find(console, f"{m[1]} {m[2]}") or console.fixture(int(m[2]))
     if not f:
         raise fake_ma3.CommandError("Object not found")
-    if console.patch_open == "elsewhere":
+    if console.rig.owner not in (None, user):
         raise fake_ma3.CommandError("Multi user access conflict")
     if key == "name":
         f.name = fake_ma3.clean_name(m[4]) or "Tester"

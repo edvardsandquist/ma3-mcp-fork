@@ -37,12 +37,12 @@ class Step:
     def __init__(self, console, label):
         self.label, self.back = label, []
         for g in console.pool.Groups._kids:
-            self.back.append((g, {"fids": list(g.fids), "places": dict(places(g))}))
+            self.back.append((g, {"fids": list(g.fids), "grid": g.grid}))
         for w in console.pool.Worlds._kids:
             self.back.append((w, {"fids": w.fids and list(w.fids)}))
         for pool in console.pool.PresetPools._kids:
             for p in pool._kids:
-                self.back.append((p, {"fixtures": p.fixtures, "rows": getattr(p, "rows", None)}))
+                self.back.append((p, {"fixtures": p.fixtures, "data": p.data}))
         for part in parts(console):
             self.back.append((part, {"values": dict(part.values)}))
 
@@ -56,65 +56,25 @@ def parts(console):
     return {id(p): p for s in console.pool.Sequences._kids for c in s.cues for p in c._kids}.values()
 
 
-def places(group):
-    """{fixture ID: x in the grid of the selection}: the order in which they were selected."""
-    if not hasattr(group, "places"):
-        group.places = {fid: x for x, fid in enumerate(group.fids)}
-    return group.places
-
-
 def rows_of(console, preset):
     """{channel: value} of what a preset holds for single fixtures, {} for one that is for all of a type."""
-    from fake_ma3 import Value
-    if getattr(preset, "rows", None) is not None:
-        return preset.rows
-    out = {}
-    for f in console.fixtures:
-        if preset.fixtures and f.fid in preset.fixtures:
-            for name, v in preset.values.items():
-                if name.partition(" ")[0] in f.attributes:
-                    out[console.ui(f.fid, name)] = Value(max(v) if isinstance(v, (list, tuple)) else v, active=False)
-    return out
+    rows = preset.rows()
+    return {ui: v for ui, (v, _) in rows.items()} if all(scope == 1 for _, scope in rows.values()) else {}
 
 
 def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
-    from fake_ma3 import Handle, Preset
+    from fake_ma3 import Handle
 
-    class Group(Handle):
-        kind = "Group"
-
-        def _property(self, key):
-            """The trap: sorted by the patch. Only the grid tells in which order they were selected."""
-            if key != "selectiondata":
-                return super()._property(key)
-            order = sorted(self.fids, key=lambda fid: console.fixture(fid).index)
-            return (console.table([{"sf_index": console.fixture(fid).index, "grid": {"x": places(self)[fid], "y": 0, "z": 0}} for fid in order]),) * 3
-
-    add_group, add = console.add_group, console._add
-
-    def group(*args):
-        add_group(*args)
-        console.pool.Groups._kids[-1].__class__ = Group
+    add = console._add
 
     def fixture(f):
         f._props.setdefault("fixturetype", re.sub(r" [\d.]+$", "", f.name))
         return add(f)
 
-    console.add_group, console._add = group, fixture
+    console._add = fixture
     lua = console.lua.globals()
-    preset_data, close_undo, create_undo = lua["GetPresetData"], lua["CloseUndo"], lua["CreateUndo"]
-
-    def data(handle, *more):
-        if not isinstance(handle, Preset):
-            return preset_data(handle, *more)
-        rows, selective = rows_of(console, handle), True
-        if handle.fixtures is None:  # for all of a type: the values are those of the first fixture
-            first = next((f for f in console.fixtures if all(a.partition(" ")[0] in f.attributes for a in handle.values)), None)
-            rows, selective = rows_of(console, Preset(console, 0, "", None, handle.values, [first.fid] if first else [])), False
-        channels = {int(ui) for ui in rows}
-        out = {ui: console._row(rows.get(ui), rows.get(ui + RELATIVE), cue=True) | {"ui_channel_index": ui, "selective": selective} for ui in channels}
-        return console.table(out | {"count": len(channels)})
+    close_undo, command_object = lua["CloseUndo"], lua["CmdObj"]
 
     def close(undo):
         close_undo(undo)
@@ -122,11 +82,11 @@ def install(console):
             console.station.undo[-1] = undo.clone
 
     def cmd_obj():
-        line, undos = Handle(console, 1, "Cmdline 1"), Handle(console, 1, "Undos")
+        line, undos = command_object(), Handle(console, 1, "Undos")
         line._kids, undos._kids = [undos], [Handle(console, i, getattr(step, "label", "Something")) for i, step in enumerate(console.station.undo, 1)]
         return line
 
-    lua["GetPresetData"], lua["CloseUndo"], lua["CreateUndo"], lua["CmdObj"] = data, close, create_undo, cmd_obj
+    lua["CloseUndo"], lua["CmdObj"] = close, cmd_obj
     console.saved_at = None
     lua["NeedShowSave"] = lambda: console.saved_at is None or any(
         re.match("(Store|Set|Copy|Move|Clone|Delete|Label|Assign|Oops)", text) for *_, text in console.commands[console.saved_at:])
@@ -220,22 +180,26 @@ def clone(console, rest, options):
                 h.values = merge(h.values)
             else:
                 def linked(v, ui):
-                    return not v.preset or v.preset.fixtures is None or ui in rows_of(console, v.preset)
+                    return not v.preset or not (rows := rows_of(console, v.preset)) or ui in rows
 
                 h.values = merge(h.values, lambda v, ui: v if linked(v, ui) else replace(v, preset=None))
         elif isinstance(h, Preset):
-            if h.fixtures is not None and h._props.get("presetmode") != "Global":
-                h.rows = merge(rows_of(console, h))
-                h.fixtures = sorted({console.channels[int(ui)][0].owner.fid for ui in h.rows})
+            if rows := rows_of(console, h):
+                h.data = {ui: (v, 1) for ui, v in merge(rows).items()}
+                h.fixtures = sorted({console.channels[int(ui)][0].owner.fid for ui in h.data})
         elif h.fids is not None:
             had, h.fids = set(h.fids), list(h.fids)
+            grid = dict(h.places()) if h.kind == "Group" else {}
             for s, t in pairs:
                 if s.fid in had and t.fid not in had:
                     h.fids.append(t.fid)
-                    if h.kind == "Group":
-                        places(h)[t.fid] = places(h)[s.fid]
+                    if grid:
+                        grid[t.index] = grid[s.index]
                 elif over and s.fid not in had and t.fid in had:
                     h.fids.remove(t.fid)
+                    grid.pop(t.index, None)
+            if h.kind == "Group":
+                h.grid = grid
 
 
 def find(console, address):

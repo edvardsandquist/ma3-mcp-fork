@@ -8,6 +8,8 @@ behind a deleted fixture gets other numbers.
 import copy
 import json
 
+import area_patch
+
 from ma3_mcp import server
 
 LIBRARY = {"ayrton@alienpix.xml": ("Alienpix", "Ayrton", [("Basic", 52)])}
@@ -18,7 +20,7 @@ CONFLICT = "Multi user access conflict"
 # Tools with arguments that they need, for test_transport.py: {"ma3_x": [1, "y"]}
 ARGUMENTS: dict = {
     "ma3_import_fixture_type": ["ayrton@alienpix.xml"],
-    "ma3_add_fixtures": ["Aura", 2, 301],
+    "ma3_add_fixtures": ["Aura", 2, 301, "", "Standard"],
     "ma3_delete_fixtures": ["5"],
 }
 
@@ -123,6 +125,7 @@ class Rig:
             m = self.branch(name, h.DMXModes, i, "DMXMode")
             m.patch, m.type, m.size = patch, h, size
             m.DMXFootprint = self.console.table([{"size": size, "valid": size > 0}, {"size": 0, "valid": False}])
+            m._props["dmxfootprint"] = ",".join(map(str, ([0, size - 1] if size else []) + [-1] * (14 if size else 16)))
 
     def node(self, parent, fid, name, address, mode, props=None):
         h = self.branch(name, parent, fid or len(parent._kids) + 1, "Fixture")
@@ -130,8 +133,10 @@ class Rig:
         return h
 
     def type_of(self, f):
-        """(type, mode) of a fixture. What build_show() made goes by its name."""
-        return getattr(f, "made_of", (f.name.split()[0], "Default"))
+        """(type, mode) of a fixture. What build_show() made goes by its first name."""
+        if not hasattr(f, "made_of"):
+            f.made_of = (f.name.split() or ["?"])[0], "Default"
+        return f.made_of
 
     @staticmethod
     def mode(patch, made_of):
@@ -158,6 +163,7 @@ class Rig:
             if self.owner not in (None, user):
                 return CONFLICT
             self.owner, self.copy, self.path = user, self.build("Patch", 10), []
+            self.console.patch_menu._kids = self.copy._kids
             return "OK"
         if self.owner is not user:
             return "Failed"
@@ -198,6 +204,7 @@ class Rig:
         """The copy takes the place of the patch."""
         console, patch = self.console, self.copy
         self.owner, self.copy = None, None
+        console.patch_menu._kids = []
         self.types = [h.data for h in patch.FixtureTypes._kids]
         old, old_channels = console.fixtures, console.channels
         console.fixtures, console.channels, new_ui, new_sf = [], [], {}, {}
@@ -213,6 +220,8 @@ class Rig:
             g.index = g.SubfixtureIndex = len(console.fixtures)
             before, g.channels = (f.channels if f else []), []
             console._add(g)
+            if not f:
+                area_patch.mode(console, g, *[node.ModeDirect.size] * (node.ModeDirect.size > 0), own=False)
             new_ui.update(zip(before, g.channels))
             if f:
                 new_sf[f.index] = g.index
@@ -240,23 +249,26 @@ class Rig:
         fids = {f.fid for f in console.fixtures}
         for g in console.pool.Groups._kids:
             g.fids = [fid for fid in g.fids if fid in fids]
+            g.grid = g.grid and {new_sf[i]: at for i, at in g.grid.items() if i in new_sf}
+        for preset in (p for pool in console.pool.PresetPools._kids for p in pool._kids):
+            preset.data = preset.data and moved(preset.data)
+        console.linked = {(part, new_ui[int(ui)] + ui % 1, preset): scope for (part, ui, preset), scope in console.linked.items() if int(ui) in new_ui}
         self.live = self.build("LivePatch", 9)
 
     def refresh(self):
         """What the handles of fixtures and groups also have."""
         console = self.console
         for f in console.fixtures:
-            f.ModeDirect = self.mode(self.live, self.type_of(f))
-            f.FixtureType = f.ModeDirect and f.ModeDirect.type
-        for g in console.pool.Groups._kids:
-            g._props["selectiondata"] = console.table([{"sf_index": f.index} for fid in getattr(g, "fids", ()) for f in [console.fixture(fid)] if f])
+            if found := self.mode(self.live, self.type_of(f)):
+                f.FixtureType, f._props["mode"] = found.type, f"{found.no} {found.name}"
+                f.ModeDirect = f.ModeDirect if f.own_mode else found
 
 
 def install(console):
     """Adds to a new console what this area needs. The Lua functions are in console.lua.globals()."""
     g = console.lua.globals()
     rig = console.rig = Rig(console)
-    count, preset_data = g["GetSubfixtureCount"], g["GetPresetData"]
+    count = g["GetSubfixtureCount"]
 
     def patch():
         if rig.owner is not console.station:
@@ -268,16 +280,6 @@ def install(console):
         patch()
         return count()
 
-    def data_of(h, *args):
-        """Presets can be read as well."""
-        if h.GetClass() != "Preset":
-            return preset_data(h, *args)
-        rows = {}
-        for f in console.fixtures if h.fixtures else ():  # a universal preset names no fixtures
-            if f.fid in h.fixtures:
-                rows |= {f.channels[f.attributes.index(a)]: {1: {"absolute": 1.0}} for a in h.values if a in f.attributes}
-        return console.table(rows)
-
     def command_object():
         h = console.Handle(console)
         h.Destination = rig.here()
@@ -288,10 +290,9 @@ def install(console):
         rig.branch(name, layout, i, "Element")._props = {"assigntype": "Fixture", "object": name}
     console.pool.Layouts = layout._parent
     console.Handle = rig.Handle
-    g["Patch"], g["GetSubfixtureCount"], g["GetPresetData"], g["CmdObj"], g["AddFixtures"] = patch, subfixture_count, data_of, command_object, rig.add
+    g["Patch"], g["GetSubfixtureCount"], g["CmdObj"], g["AddFixtures"] = patch, subfixture_count, command_object, rig.add
     g["CheckFIDCollision"] = lambda fid, *_: console.fixture(fid) is None
     g["CheckDMXCollision"] = lambda mode, address, *_: all(n.patch != address for n in rig.patch().Stages._kids[0].Fixtures._kids)
-    g["NeedShowSave"] = lambda: console.saves == 0
     g["GetPath"] = lambda kind: kind
     g["DirList"] = lambda path, wanted: console.table([{"name": name} for name in LIBRARY] if path == "user" else [])
     console.lua.execute('Enums.PathType = { FixtureLibrary = "MA", UserFixtures = "user" }')
@@ -300,9 +301,6 @@ def install(console):
 def command(console, user, word, rest, options, text):
     """Runs a command. NotImplemented when it is none of this area. word is in small letters."""
     rig = console.rig
-    if word == "saveshow" and not rest and options:  # MA3 takes the option for the name of a new show
-        console.socket._props["showfile"] = "NoConfirmation"
-        return NotImplemented
     if word == "changedestination":
         return rig.go(user, rest)
     if word == "delete" and rest.isdigit():
