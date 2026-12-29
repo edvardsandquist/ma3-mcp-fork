@@ -8340,7 +8340,7 @@ do (function() -- in a function of its own, because one function can only have 2
         auto_start = { "AutoStart", YESNO, quiet = true }, auto_stop = { "AutoStop", YESNO }, auto_fix = { "AutoFix", YESNO, quiet = true },
         master_go = { "MasterGoMode", { "None", "Go", "On", "Top" } },
         swap_protect = { "SwapProtect", YESNO }, kill_protect = { "KillProtect", YESNO, quiet = true },
-        speed_master = { "SpeedMaster", master("Speed", 16, "BPM") }, rate_master = { "RateMaster", master("Speed", 16) },
+        speed_master = { "SpeedMaster", master("Speed", 15, "BPM") }, rate_master = { "RateMaster", master("Speed", 15) },
         playback_master = { "PlaybackMaster", master("Playback", 50) },
         speed_scale = { "SpeedScale", SCALE }, rate_scale = { "RateScale", SCALE }, speed_from_rate = { "SpeedFromRate", YESNO },
         use_executor_time = { "UseExecutorTime", YESNO }, include_link_last_go = { "IncludeLinkLastGo", YESNO, quiet = true },
@@ -8694,7 +8694,7 @@ do (function() -- in a function of its own, because one function can only have 2
                 end
             end
         end)
-        if #(change.executors or {}) > 0 then ctx:warn("The executors have the sequence again, but with the default functions of their buttons and faders.") end
+        if #(change.executors or {}) > 0 then ctx:warn("The executors have the sequence again, but in the default size and with the default buttons and faders.") end
         if #(change.others or {}) > 0 then
             ctx:warn("These had to do with the sequence and are not linked to it again: " .. table.concat(change.others, ", ") .. ".")
         end

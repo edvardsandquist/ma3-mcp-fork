@@ -66,8 +66,8 @@ CHOICES = {
     "sequmib": ("Enabled", "Never", "Force Early", "Force UponGo", "Force Late"), "sequmibmode": ("None", "Early", "UponGo", "Late"),
     "restartmode": ("First Cue", "Current Cue", "Next Cue"), "mastergomode": ("None", "Go", "On", "Top"),
     "priority": ("Super", "Swap", "HTP", "Highest", "High", "LTP", "Low", "Lowest"), "ratescale": SCALE, "speedscale": SCALE,
-    "playbackmaster": ("None", *(f"Playback{i}" for i in range(1, 51))), "ratemaster": ("None", *(f"Speed{i}" for i in range(1, 17))),
-    "speedmaster": ("None", "BPM", *(f"Speed{i}" for i in range(1, 17))),
+    "playbackmaster": ("None", *(f"Playback{i}" for i in range(1, 51))), "ratemaster": ("None", *(f"Speed{i}" for i in range(1, 16))),
+    "speedmaster": ("None", "BPM", *(f"Speed{i}" for i in range(1, 16))),
 }
 OFF = ("autofix", "autoprepos", "autostomp", "xfadereload", "swapprotect", "killprotect", "speedfromrate", "prefercueappearance")
 DEFAULTS = {key: "No" if key in OFF else "None" if key == "speedmaster" else values[0] for key, values in CHOICES.items() if key not in ("tracking", "priority")} | {"note": ""}

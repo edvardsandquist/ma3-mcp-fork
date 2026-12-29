@@ -1410,7 +1410,8 @@ def ma3_delete_sequence(sequence: int, dry_run: bool = False, override: bool = F
     Delete a sequence with all its cues.
 
     A complete copy stays at a number from 9900 on. ma3_undo_change brings the sequence back from
-    it and puts it on its executors again, but with default buttons and faders.
+    it and puts it on its executors again, but in default size, with default buttons and faders,
+    and does not start it.
 
     Args:
         sequence: Its number. Here 0 does not work
