@@ -3187,8 +3187,8 @@ do
         for i = #order, 1, -1 do
             local list, e = versions[order[i]], nil
             local wanted = not id or order[i] == id
-            for _, v in ipairs(list) do -- on the way back to a change only the undos matter
-                wanted = wanted or type(v) == "table" or v:find('"undo_of"', 1, true) ~= nil
+            for _, v in ipairs(list) do -- on the way back to a change only the undos matter, and what gives cues other numbers
+                wanted = wanted or type(v) == "table" or v:find('"undo_of"', 1, true) ~= nil or v:find('"kind":"order"', 1, true) ~= nil or v:find('"kind":"sequence"', 1, true) ~= nil
             end
             if wanted then
                 for j = #list, 1, -1 do -- a line can be damaged
@@ -3879,6 +3879,7 @@ do
         if not b then fail("backup_failed", "The backup sequence could not be created. Your cues were not changed.") end
         return b
     end
+    Backup.ready = ready
 
     Backup.ready = ready
 
@@ -4261,7 +4262,7 @@ do
         if problem and not a.override then fail("changed", problem) end
         local again = tostring(change.summary):match("^Undid: (.*)$")
         local _, id = Thing.setAll(ctx, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""), items,
-            { undo_of = change.id, setup = change.setup })
+            { undo_of = change.id, setup = change.setup, kind = change.kind })
         return { undone = change.id, summary = change.summary, does = does, change_id = id }
     end
 
@@ -7099,6 +7100,7 @@ operation("change.undo", "program", "the undo", function(ctx, a)
     local t = change.kind == "cue" and type(change.targets) == "table" and change.targets[1]
     if not t then fail("cannot_undo", "This kind of change cannot be undone here. It was: " .. tostring(change.summary) .. ".") end
     local seq = Seq.resolve(ctx, change.sequence)
+    Thing.moved(ctx, change, seq)
     checkEditable(seq, t.k)
     local step
     if rest then
@@ -9555,8 +9557,1014 @@ end
 -- ---- sequences and the order of cues ------------------------------------------
 
 -- begin sequences
-do
-end
+do (function() -- in a function of its own, because one function can only have 200 local variables
+    -- Moving and copying cues, and sequences as a whole. The command Move brings a cue to another number just as
+    -- it is, also into another sequence: links, parts, trigger, note and tracking break stay, the cue object is the
+    -- same one, and MA3 writes nothing into other cues. That is also how a cue is put away here (into the backup
+    -- sequence) and comes back. The trap: at a number that is taken, MA3 pushes the other cue to a new number.
+    local MOST_CUES = 300
+    local COPY_NAME = "MCP Backup of "
+
+    -- ---- which cues, and where they go
+
+    -- The cues in these ranges in ascending order.   ranges: { { first, last }, ... }, last can be missing
+    local function chosen(ctx, seq, ranges)
+        if type(ranges) ~= "table" or #ranges == 0 or #ranges > 100 then fail("bad_argument", "Name at least one cue, for example \"2 Thru 5\".") end
+        local out, spans = {}, {}
+        for i, r in ipairs(ranges) do
+            spans[i] = { cueNumber(r[1]), r[2] and cueNumber(r[2]) or math.huge }
+            if spans[i][1] > spans[i][2] then fail("bad_argument", "A range has to go upwards, for example \"2 Thru 5\".") end
+        end
+        local found = {}
+        for _, c in ipairs(Seq.cues(seq)) do
+            local wanted = false
+            for i, s in ipairs(spans) do if c.k >= s[1] and c.k <= s[2] then wanted, found[i] = true, true end end
+            if wanted then out[#out + 1] = c end
+            ctx:work(1)
+        end
+        for i, s in ipairs(spans) do
+            if not found[i] then
+                fail("not_found", "Sequence " .. seq.no .. " has no cue " .. cueText(s[1])
+                    .. (s[2] == s[1] and "" or s[2] == math.huge and " or higher" or " to " .. cueText(s[2])) .. ". Nothing was changed.")
+            end
+        end
+        if #out > MOST_CUES then fail("bad_argument", "These are " .. #out .. " cues. Take at most " .. MOST_CUES .. " at once.") end
+        return out
+    end
+
+    -- The new number of each cue: with its distance to the first one, or in equal steps.
+    local function places(cues, a)
+        local to, step, out = cueNumber(a.to), a.step and integer(a.step, "The step (in thousandths)", 1, 999999999) or nil, {}
+        for i, c in ipairs(cues) do
+            out[i] = to + (step and step * (i - 1) or c.k - cues[1].k)
+            if out[i] > 999999999 then fail("bad_argument", "There is no cue number above 999999.999.") end
+        end
+        return out
+    end
+
+    -- Cue numbers for a message.
+    local function listed(numbers)
+        local out = {}
+        for i, k in ipairs(numbers) do
+            if i > 10 then out[11] = "..." break end
+            out[i] = cueText(k)
+        end
+        return (#numbers == 1 and "cue " or "cues ") .. table.concat(out, ", ")
+    end
+
+    -- ---- what it does to the sequence and the stage
+    --
+    -- Steps of one sequence, done one after the other:
+    --   out, into: number that a cue leaves, and number where one appears. One of them can be nil
+    --   snap:      the cue
+
+    local function pageOfStep(s)
+        s.page = s.page or pageWith(s.into, s.snap.parts, fieldsOf(s.snap.props))
+        return s.page
+    end
+
+    local function apply(book, s)
+        if s.out then book = Book.with(book, s.out, nil) end
+        if s.into then book = Book.with(book, s.into, pageOfStep(s)) end
+        return book
+    end
+
+    -- Where cue k is after these steps, nil when it is gone. Second result: whether another one has its number.
+    local function follow(steps, k, last)
+        local gone, replaced = false, false
+        for i = 1, last or #steps do
+            local s = steps[i]
+            if gone then
+                replaced = replaced or s.into == k
+            elseif s.out == k then
+                if s.into then k = s.into else gone = true end
+            end
+        end
+        if gone then return replaced and k or nil, replaced end
+        return k, false
+    end
+
+    -- The channels that these steps can change, as a set. Everything when a cue gets past another one, because
+    -- something else tracks into it there, and when a release or a tracking distance is part of it.
+    local function reachOf(ctx, seq, book, steps)
+        local out, all, last = {}, false, -1
+        for _, page in ipairs(book.pages) do
+            local k, replaced = follow(steps, page.k)
+            if k and not replaced then all, last = all or k < last, math.max(last, k) end
+            ctx:work(1)
+        end
+        for _, s in ipairs(steps) do
+            for _, p in ipairs(s.snap.parts) do for ui in pairs(p.rows) do out[ui] = true end ctx:work(p.count // 4 + 1) end
+            all = all or fieldsOf(s.snap.props).release ~= ""
+        end
+        for _, c in ipairs(all and {} or Seq.cues(seq)) do
+            for _, p in ipairs(Cue.parts(c.h)) do all = all or Cue.flag(p.h, "TrackingDistance") ~= nil end
+            ctx:work(4)
+        end
+        for _, page in ipairs(all and book.pages or {}) do
+            Book.rows(ctx, book, page.k) -- reads the page
+            for _, p in ipairs(page.parts) do for ui in pairs(p.rows) do out[ui] = true end ctx:work(p.count // 4) end
+        end
+        return out
+    end
+
+    -- How many of these channels look different in cue ka of one book and cue kb of another one.
+    local function differ(ctx, a, ka, b, kb, channels, way)
+        if next(channels) == nil then return 0 end
+        local n, x, y = 0, Book.look(ctx, a, ka, channels, way), Book.look(ctx, b, kb, channels, way)
+        for ui in pairs(channels) do if not Book.same(x[ui] and x[ui].v, y[ui] and y[ui].v) then n = n + 1 end end
+        ctx:work(countKeys(channels) // 4)
+        return n
+    end
+
+    -- The cues that look different afterwards, by their new number, or nil.
+    local function changedCues(ctx, before, after, steps, channels)
+        local out = Json.array({})
+        for _, page in ipairs(next(channels) ~= nil and before.pages or {}) do
+            local k, replaced = follow(steps, page.k)
+            if k and not replaced and differ(ctx, before, page.k, after, k, channels) > 0 then out[#out + 1] = k end
+        end
+        table.sort(out)
+        for i, k in ipairs(out) do out[i] = cueText(k) end
+        return #out > 0 and out or nil
+    end
+
+    local function sharing(ctx, seq)
+        ctx.sharing = ctx.sharing or {}
+        ctx.sharing[seq.no] = ctx.sharing[seq.no] or Seq.sharing(ctx, seq)
+        return ctx.sharing[seq.no]
+    end
+
+    -- What these steps would do to the stage now, as a sentence, or nil. Second result: whether nobody may allow
+    -- it: the running cue would be taken away.
+    local function effectOf(ctx, seq, steps, quick)
+        for i, s in ipairs(sharing(ctx, seq)) do
+            local playing, current = Seq.playing(ctx, s, quick or i > 1)
+            if playing then
+                local head = "Sequence " .. s.no .. (i > 1 and ", which has the same cues as sequence " .. seq.no .. "," or "") .. " is running"
+                if not current then return head .. ", and its current cue cannot be read" end
+                head = head .. " in cue " .. cueText(current)
+                local before = Book.open(ctx, s)
+                local after, channels, planned = before, reachOf(ctx, s, before, steps), {}
+                for j, step in ipairs(steps) do
+                    local at, replaced = follow(steps, current, j)
+                    if not at or replaced then return head .. ", which is the cue that would be taken away", true end
+                    after = apply(after, step)
+                    local n = differ(ctx, before, current, after, at, channels)
+                    if n == 0 and before.wraps and before.tracks and not before.first then
+                        n = differ(ctx, before, current, after, at, channels, { round = true })
+                    end
+                    if n > 0 then return head .. ", where this would change " .. n .. (n == 1 and " value" or " values") .. " by tracking" end
+                    if step.out then planned[step.out] = false end
+                    if step.into then planned[step.into] = { type = step.snap.props.trigger_type or "Go", time = step.snap.props.trigger_time or 0 } end
+                end
+                local now, new = Seq.goesOn(s, current), Seq.goesOn(s, follow(steps, current), planned)
+                local same = not now and not new
+                if now and new then
+                    local k = now.k
+                    if k ~= Seq.OFF then k = follow(steps, k) end
+                    same = k == new.k and lower(now.type) == lower(new.type) and Obj.sameTime(now.time, new.time)
+                end
+                if not same then
+                    local function name(c) return not c and "nothing" or c.k == Seq.OFF and "the OffCue" or "cue " .. cueText(c.k)
+                        .. (lower(c.type) ~= "go" and " (trigger " .. c.type .. ")" or "") end
+                    return head .. ", and " .. name(new) .. " would be the next to play instead of " .. name(now)
+                end
+            end
+        end
+        return nil
+    end
+
+    local function stopIfLive(effect, never, allowLive)
+        if effect and never then
+            fail("would_change_stage", effect .. ". Nothing was changed. Do it when the sequence is in another cue or off. allow_live does not help here.")
+        end
+        if not allowLive then Stage.stopIfLive(effect) end
+    end
+
+    -- Tells about tracking distances that name a cue number, when these steps change what that means.
+    local function tellDistances(ctx, seq, steps, done)
+        local names = {}
+        for _, c in ipairs(Seq.cues(seq)) do
+            for _, p in ipairs(Cue.parts(c.h)) do
+                local text = Cue.flag(p.h, "TrackingDistance")
+                local n = text and tonumber(trim(text):match("^%+?%s*(%d+%.?%d*)$"))
+                local limit, other = n and math.floor(n * 1000 + 0.5), false
+                for _, s in ipairs(limit and steps or {}) do
+                    if s.out and s.into then other = other or (s.out <= limit) ~= (s.into <= limit) or (done and s.into or s.out) == c.k end
+                end
+                if other then names[#names + 1] = cueText(c.k) .. " (until cue " .. cueText(limit) .. ")" break end
+            end
+            ctx:work(4)
+        end
+        if #names > 0 then
+            ctx:warn("There is a tracking distance with a cue number in cue " .. table.concat(names, ", ")
+                .. ". MA3 does not change that number, so check whether it still is the right one.")
+        end
+    end
+
+    -- Commands in macros and cues that name one of these cues, or the sequence when numbers is nil. MA3 does not
+    -- change them. Finds only what is written out: "Goto Cue 5 Sequence 1".
+    --   numbers: { [k] = true }
+    local function mentions(ctx, seq, numbers)
+        local out = Json.array({})
+        local function look(where, text)
+            text = lower(text or "")
+            if text == "" or #out >= 20 then return end
+            local no = text:match("sequence%s+(%d+)")
+            local found = not numbers and tonumber(no) == seq.no
+            if numbers and (not no or tonumber(no) == seq.no) then
+                for n in text:gmatch("cue%s+(%d+%.?%d*)") do found = found or numbers[math.floor(tonumber(n) * 1000 + 0.5)] end
+            end
+            if found then out[#out + 1] = where .. ": " .. text end
+        end
+        local pools = Obj.parent(Seq.pool(ctx))
+        for _, macro in ipairs(pools and Obj.children(Obj.field(pools, "Macros")) or {}) do
+            for i, line in ipairs(Obj.children(macro)) do look("Macro " .. tostring(Obj.no(macro)) .. " line " .. i, Obj.text(line, "Command")) ctx:work(2) end
+        end
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            if Obj.name(h) ~= BACKUP_SEQUENCE_NAME and not (Obj.name(h) or ""):find(COPY_NAME, 1, true) then
+                for _, c in ipairs(Seq.cues({ h = h })) do
+                    for _, p in ipairs(Cue.parts(c.h)) do look("Sequence " .. tostring(Obj.no(h)) .. " cue "
+                        .. cueText(c.k), Obj.text(p.h, "Command")) ctx:work(2) end
+                end
+            end
+        end
+        return #out > 0 and out or nil
+    end
+
+    -- ---- doing it
+
+    -- Sequences by their number, looked up once.
+    local function finder(ctx, ...)
+        local known = {}
+        for _, seq in ipairs({ ... }) do known[seq.no] = seq end
+        return function(no)
+            no = math.floor(no)
+            known[no] = known[no] or Seq.resolve(ctx, no)
+            return known[no]
+        end
+    end
+
+    -- Two looks at the same cue, also under another number. Second result: only details differ
+    local function sameCue(ctx, a, b)
+        if a.print.props ~= b.print.props then return false end
+        return a.print.values == b.print.values or (a.readable and b.readable and Cue.sameValues(a.parts, b.parts)), a.print.values ~= b.print.values
+    end
+
+    -- Brings one cue to a free number and checks that it is there.
+    local function moveOne(ctx, m)
+        local from, to = Cue.address(m.from, m.k), Cue.address(m.into, m.to)
+        if Cue.find(m.into, m.to) then
+            fail("changed", "Somebody created cue " .. cueText(m.to) .. " in sequence " .. m.into.no .. " just now. It was not touched.")
+        end
+        ctx:cmd("Move " .. from .. " At " .. to .. " /NoConfirmation", true)
+        local function there() return Cue.find(m.into, m.to) ~= nil and Cue.find(m.from, m.k) == nil end
+        if not there() then
+            ctx:pause(0.1)
+            if not there() then
+                fail("not_applied", "MA3 said OK, but cue " .. cueText(m.k) .. " of sequence " .. m.from.no .. " did not move to " .. cueText(m.to) .. ".")
+            end
+        end
+        m.item.done = true
+    end
+
+    -- Moves cues in one go, so that nobody can do anything in between.
+    --   seq:   the sequence that the change is about
+    --   moves: { { from =, k =, into =, to =, snap = }, ... }, from and into are sequences. Each number has to be
+    --          free by then
+    --   more:  { allow_live, summary, undo_of, prepare = function to run when nothing can stop it any more }
+    -- Returns the entry in the change log, and the steps.
+    local function moveAll(ctx, seq, moves, more)
+        local entry = { kind = "order", sequence = seq.no, items = Json.array({}), summary = more.summary, undo_of = more.undo_of }
+        local steps, watched = {}, {}
+        for i, m in ipairs(moves) do
+            m.item = { act = "move", sequence = m.from.no, k = m.k, to_sequence = m.into.no, to = m.to, print = m.snap.print, known = m.known }
+            entry.items[i] = m.item
+            local s = { out = m.from.no == seq.no and m.k or nil, into = m.into.no == seq.no and m.to or nil, snap = m.snap }
+            if s.out or s.into then steps[#steps + 1] = s end
+            -- The values of many cues take too long to read in one frame. Moving a cue does not lose any.
+            if s.out then watched[#watched + 1] = { k = m.k, snap = m.snap, what = #moves > 20 and "props" or nil } end
+        end
+        local function effect(quick) return effectOf(ctx, seq, steps, quick) end
+        local text, never = effect()
+        stopIfLive(text, never, more.allow_live)
+        ctx:openUndo("MCP: " .. tostring(more.summary):sub(1, 60))
+        local was = Stage.ready(ctx, seq, watched, function(quick)
+            local now, cannot = effect(quick)
+            stopIfLive(now, cannot, more.allow_live)
+            return nil
+        end, false)
+        Log.begin(ctx, entry)
+        local ok, err = pcall(function()
+            ctx:atOnce(function() for _, m in ipairs(moves) do moveOne(ctx, m) end end)
+        end)
+        ctx.cleaning = true -- only the log and the answer are missing
+        if ok then
+            ctx:pause()
+            ok, err = pcall(function()
+                for _, m in ipairs(moves) do
+                    local h = Cue.find(m.into, m.to)
+                    m.after = h and Cue.snapshot(ctx, h) or nil
+                    if not m.after or not sameCue(ctx, m.snap, m.after) then
+                        ctx:warn("Cue " .. cueText(m.to) .. " in sequence " .. m.into.no
+                            .. " is not the same as before it moved. Somebody may have changed it in the same moment. Please look at it.")
+                    end
+                end
+            end)
+        end
+        Log.close(ctx, entry, ok, err)
+        for _, place in ipairs(was) do
+            local playing, k = Seq.playing(ctx, place.seq, true)
+            if playing and (not place.k or k ~= follow(steps, place.k)) then
+                ctx:warn("Sequence " .. place.seq.no .. " started or went on to " .. (k and "cue " .. cueText(k) or "another cue")
+                    .. " in the same moment. Look at the stage, and tell the operator.")
+            end
+        end
+        return entry, steps
+    end
+
+    -- The sequence for what is put away, and the first free number in it.
+    local function putAwayTo(ctx)
+        local b = Backup.ready(ctx)
+        local cues = Seq.cues(b)
+        return b, (#cues > 0 and cues[#cues].k // 1000 or 0) + 1
+    end
+
+    local function answer(ctx, seq, steps, before)
+        local out, after = sequenceHead(seq), before
+        for _, s in ipairs(steps) do after = apply(after, s) end
+        out.tracks_into = changedCues(ctx, before, after, steps, reachOf(ctx, seq, before, steps))
+        if tellOpen(ctx, after, out.tracks_into) then out.breaks_ignored = true end
+        return out
+    end
+
+    operation("cues.move", "program", "moving cues", function(ctx, a)
+        Preview.needClean()
+        local seq = Seq.resolve(ctx, a.sequence)
+        local cues = chosen(ctx, seq, a.cues)
+        local to, moves, leaves, taken, problem = places(cues, a), {}, {}, {}, nil
+        for i, c in ipairs(cues) do
+            checkEditable(seq, c.k)
+            leaves[c.k] = true
+            if to[i] ~= c.k then
+                local snap = Cue.snapshot(ctx, c.h)
+                local seen = a.seen and a.seen[tostring(c.k)]
+                -- No value gets lost, so it does not take more than the list of cues. But who has read more knows more.
+                local read = type(seen) == "table" and seen[tostring(seq.no)] or nil
+                local stop, known = Cue.guard(seq, c.k, snap, seen, a.override, read and read.values and "values" or "props", a.dry_run)
+                problem, read = problem or stop, known and read or nil
+                moves[#moves + 1] = { from = seq, k = c.k, into = seq, to = to[i], snap = snap, name = snap.props.name,
+                    known = read and { props = true, values = read.values == snap.print.values or nil } or nil }
+            end
+        end
+        for _, m in ipairs(moves) do if Cue.find(seq, m.to) and not leaves[m.to] then taken[#taken + 1] = m.to end end
+        if #taken > 0 then
+            fail("occupied", "In sequence " .. seq.no .. " there is already " .. listed(taken)
+                .. ". Nothing was moved. Choose other numbers, or move or delete what is there first.")
+        end
+        if #moves == 0 then fail("bad_argument", "These cues have these numbers already. Nothing was moved.") end
+        -- The order stays the same, so this way each number is free when its turn comes.
+        table.sort(moves, function(x, y)
+            local upX, upY = x.to > x.k, y.to > y.k
+            if upX ~= upY then return upX end
+            if upX then return x.k > y.k end
+            return x.k < y.k
+        end)
+        local steps, numbers, before = {}, {}, Book.open(ctx, seq)
+        for i, m in ipairs(moves) do steps[i], numbers[m.k] = { out = m.k, into = m.to, snap = m.snap }, true end
+        local out = answer(ctx, seq, steps, before)
+        tellDistances(ctx, seq, steps)
+        out.named_in_commands = mentions(ctx, seq, numbers)
+        if out.named_in_commands then ctx:warn("Commands name cues that get another number, see named_in_commands. They are not changed.") end
+        local function show()
+            out.moved = Json.array({})
+            for i, m in ipairs(moves) do out.moved[i] = { from = cueText(m.k), to = cueText(m.to), name = m.name } end
+            table.sort(out.moved, function(x, y) return tonumber(x.from) < tonumber(y.from) end)
+        end
+        show()
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effectOf(ctx, seq, steps)
+            return out
+        end
+        local first, last = moves[1], cues[#cues]
+        local entry = moveAll(ctx, seq, moves, { allow_live = a.allow_live, summary = "Moved " .. (#moves == 1 and "cue " .. cueText(first.k)
+            .. " to " .. cueText(first.to)
+            or #moves .. " cues (" .. cueText(cues[1].k) .. " to " .. cueText(last.k) .. ") to " .. cueText(to[1]) .. " and up") .. " in sequence " .. seq.no })
+        -- The client forgets the old numbers first, and what it knew about the new ones.
+        out.change_id, out.prints = entry.id, Json.array({})
+        for _, m in ipairs(moves) do for _, k in ipairs({ m.k, m.to }) do table.insert(out.prints, { k = k }) end end
+        for _, m in ipairs(moves) do
+            if m.known and m.after and sameCue(ctx, m.snap, m.after) then
+                table.insert(out.prints, { k = m.to, print = { props = m.after.print.props, values = m.known.values and m.after.print.values or nil } })
+            end
+        end
+        return out
+    end)
+
+    operation("cues.copy", "program", "copying cues", function(ctx, a)
+        Preview.needClean()
+        local from = Seq.resolve(ctx, a.sequence)
+        local seq = a.to_sequence and Seq.resolve(ctx, a.to_sequence) or from
+        local cues = chosen(ctx, from, a.cues)
+        local to, items, taken, source, same = places(cues, a), {}, {}, {}, false
+        for _, s in ipairs(sharing(ctx, seq)) do same = same or s.no == from.no end
+        for _, c in ipairs(cues) do source[c.k] = same or nil end
+        local steps = {}
+        for i, c in ipairs(cues) do
+            checkEditable(seq, to[i])
+            if source[to[i]] then
+                fail("bad_argument", "Cue " .. cueText(to[i])
+                    .. " is one of the cues to copy, and one of the numbers to copy to. Nothing was copied. Choose a number behind them.")
+            end
+            local item = { k = c.k, h = c.h, to = to[i], snap = Cue.snapshot(ctx, c.h) }
+            if not item.snap.readable then
+                fail("unreadable", "The console does not hand out the values of cue " .. cueText(c.k)
+                    .. ", so a copy could not be checked. Nothing was copied.")
+            end
+            local old = Cue.find(seq, to[i])
+            if old then
+                taken[#taken + 1], item.old = to[i], Cue.snapshot(ctx, old)
+                steps[#steps + 1] = { out = to[i], snap = item.old }
+            end
+            steps[#steps + 1] = { into = to[i], snap = item.snap }
+            items[i] = item
+        end
+        local problem = #taken > 0 and not a.override and "In sequence " .. seq.no .. " there is already " .. listed(taken)
+            .. ". Nothing was copied. Choose other numbers, or replace what is there with override=True." or nil
+        if problem and not a.dry_run then fail("occupied", problem) end
+        local out = answer(ctx, seq, steps, Book.open(ctx, seq))
+        if from.no ~= seq.no then out.from_sequence = from.no end
+        out.copied, out.replaced = Json.array({}), #taken > 0 and Json.array({}) or nil
+        for i, item in ipairs(items) do out.copied[i] = { from = cueText(item.k), to = cueText(item.to), name = item.snap.props.name, values = item.snap.count } end
+        for i, k in ipairs(taken) do out.replaced[i] = cueText(k) end
+        for _, item in ipairs(items) do
+            for _, p in ipairs(item.snap.props.parts) do
+                if p.tracking_distance and not trim(p.tracking_distance):find("^[^%d+]") then
+                    ctx:warn("Cue " .. cueText(item.k) .. " has a tracking distance with a cue number (" .. trim(p.tracking_distance)
+                        .. "). The copy gets the same number. Check whether that is right.")
+                    break
+                end
+            end
+        end
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, problem, effectOf(ctx, seq, steps)
+            return out
+        end
+        stopIfLive(effectOf(ctx, seq, steps), select(2, effectOf(ctx, seq, steps, true)), a.allow_live)
+        local away, free
+        local entry = { kind = "order", sequence = seq.no, items = Json.array({}), summary = "Copied " .. (#cues == 1 and "cue " .. cueText(cues[1].k)
+            or #cues .. " cues (" .. cueText(cues[1].k) .. " to " .. cueText(cues[#cues].k) .. ")") .. (from.no ~= seq.no and " of sequence " .. from.no or "")
+            .. " to cue " .. cueText(to[1]) .. (#cues > 1 and " and up" or "") .. " in sequence " .. seq.no }
+        ctx:openUndo("MCP: " .. entry.summary:sub(1, 60))
+        if #taken > 0 then away, free = putAwayTo(ctx) end
+        local begun, at = false, 1
+        local ok, err = pcall(function()
+            for _, item in ipairs(items) do
+                local rest = {}
+                for j = at, #steps do rest[#rest + 1] = steps[j] end
+                Stage.ready(ctx, seq, { { k = item.to, snap = item.old } }, function(quick)
+                    local text, never = effectOf(ctx, seq, rest, quick)
+                    stopIfLive(text, never, a.allow_live)
+                    return nil
+                end, false, function() Cue.unchanged(ctx, from, item.k, item.snap) end)
+                if not begun then Log.begin(ctx, entry) begun = true end
+                local note = { act = "copy", from_sequence = from.no, from = item.k, to_sequence = seq.no, to = item.to, print = item.snap.print }
+                ctx:atOnce(function()
+                    if item.old then
+                        local gone = { act = "move", sequence = seq.no, k = item.to, to_sequence = away.no, to = free * 1000, print = item.old.print }
+                        table.insert(entry.items, gone)
+                        moveOne(ctx, { from = seq, k = item.to, into = away, to = free * 1000, item = gone })
+                        free = free + 1
+                    end
+                    table.insert(entry.items, note)
+                    copyCue(ctx, Cue.address(from, item.k), item.h, Cue.address(seq, item.to), false, true)
+                end)
+                at = at + (item.old and 2 or 1)
+                ctx:pause()
+                local h = Cue.find(seq, item.to)
+                local now = h and Cue.snapshot(ctx, h) or nil
+                if now then note.print, note.done = now.print, true end
+                local fine, details = false, nil
+                if now then fine, details = sameCue(ctx, item.snap, now) end
+                if not fine then
+                    fail("not_applied", "MA3 said OK, but cue " .. cueText(item.to) .. " is not the same as cue " .. cueText(item.k)
+                        .. ". The change can be undone.")
+                end
+                if details then
+                    ctx:warn("Cue " .. cueText(item.to) .. " holds the same values, but not every detail of them (for example a recipe, or times per fixture).")
+                end
+            end
+        end)
+        ctx.cleaning = true -- only the log and the answer are missing
+        if not begun then error(err, 0) end
+        Log.close(ctx, entry, ok, err)
+        out.change_id, out.prints = entry.id, Json.array({})
+        for i, item in ipairs(items) do out.prints[i] = { k = item.to } end
+        return out
+    end)
+
+    -- Moves and copies are undone by moving: a copy goes to the backup sequence, and everything else back.
+    Thing.undo.order = function(ctx, change, a)
+        local seq = Seq.resolve(ctx, change.sequence)
+        local find, moves, newer, does = finder(ctx, seq), {}, {}, Json.array({})
+        local there = {} -- { ["1 2000"] = whether there is such a cue by then }
+        local function is(s, k)
+            local v = there[s.no .. " " .. k]
+            if v == nil then v = Cue.find(s, k) ~= nil end
+            return v
+        end
+        checkEditable(seq, -1)
+        local away, free
+        local unclear = change.state == "started"
+        for i = #(change.items or {}), 1, -1 do
+            local item = change.items[i]
+            local now, k = find(item.to_sequence), math.floor(item.to)
+            local h = Cue.find(now, k)
+            local snap = h and Cue.snapshot(ctx, h) or nil
+            local mine = snap and snap.print.props == item.print.props and snap.print.values == item.print.values
+            -- Of an interrupted change nobody knows how far it got. What is not there was not done.
+            if item.done or (mine and unclear) then
+                local where = "cue " .. cueText(k) .. " in sequence " .. now.no
+                if not snap then
+                    fail("changed", "There is no " .. where .. " any more, so this cannot be undone. Nothing was changed. Read the sequence.")
+                elseif not mine then
+                    newer[#newer + 1] = where
+                end
+                local m = { from = now, k = k, snap = snap, known = item.known }
+                if item.act == "move" then
+                    m.into, m.to = find(item.sequence), math.floor(item.k)
+                    does[#does + 1] = now.no == m.into.no and "move cue " .. cueText(k) .. " back to " .. cueText(m.to) or "bring cue "
+                        .. cueText(m.to) .. " of sequence " .. m.into.no .. " back"
+                else
+                    if not away then
+                        away, free = Backup.sequence(ctx), 1
+                        if not a.dry_run then
+                            ctx:openUndo("MCP: undo " .. change.id)
+                            away, free = putAwayTo(ctx)
+                        end
+                    end
+                    m.into, m.to, free = away or { no = 0 }, free * 1000, free + 1
+                    does[#does + 1] = "take away " .. where
+                end
+                if m.into.no > 0 and m.into.no ~= (away and away.no) and is(m.into, m.to) then
+                    fail("occupied", "There is another cue " .. cueText(m.to) .. " in sequence " .. m.into.no .. " by now, so cue " .. cueText(k)
+                        .. " cannot go back. Nothing was changed.")
+                end
+                there[now.no .. " " .. k], there[m.into.no .. " " .. m.to] = false, true
+                checkEditable(seq, now.no == seq.no and k or m.to)
+                moves[#moves + 1] = m
+            end
+        end
+        local problem
+        if unclear then
+            problem = "This change was interrupted, so it is not known how far it got. Look at the sequence; override=True takes back what is there of it."
+        end
+        if #newer > 0 then
+            problem = "Somebody changed " .. table.concat(newer, ", ")
+                .. " since then. Nothing was undone. Read the cue; override=True goes on with it as it is now."
+        end
+        if #moves == 0 then fail("cannot_undo", "Nothing of this change is there to be undone.") end
+        local steps = {}
+        for _, m in ipairs(moves) do
+            local s = { out = m.from.no == seq.no and m.k or nil, into = m.into.no == seq.no and m.to or nil, snap = m.snap }
+            if s.out or s.into then steps[#steps + 1] = s end
+        end
+        local out = answer(ctx, seq, steps, Book.open(ctx, seq))
+        out.summary, out.does = change.summary, does
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem or nil, effectOf(ctx, seq, steps)
+            return out
+        end
+        if problem and not a.override then fail(unclear and "interrupted" or "changed", problem) end
+        local entry = moveAll(ctx, seq, moves, { allow_live = a.allow_live, summary = undoneText(change.summary), undo_of = change.id })
+        out.undone, out.change_id, out.prints = change.id, entry.id, Json.array({})
+        for _, m in ipairs(moves) do
+            if m.from.no == seq.no then table.insert(out.prints, { k = m.k }) end
+            if m.into.no == seq.no then table.insert(out.prints, { k = m.to }) end
+        end
+        for _, m in ipairs(moves) do
+            if change.by == ctx.clientId and m.known and m.into.no == seq.no and m.after and sameCue(ctx, m.snap, m.after) then
+                table.insert(out.prints, { k = m.to, print = { props = m.after.print.props, values = m.known.values and m.after.print.values or nil } })
+            end
+        end
+        return out
+    end
+
+    -- Stops the undo of an older change to a cue when the cue has another number by now, or its sequence was
+    -- deleted: the number can belong to another cue.
+    function Thing.moved(ctx, change, seq)
+        local numbers, shared, list = {}, {}, Log.newest(ctx, nil, change.id)
+        for _, s in ipairs(sharing(ctx, seq)) do shared[s.no] = true end
+        for _, t in ipairs(change.targets or {}) do numbers[math.floor(t.k)] = true end
+        for _, name in ipairs({ "written", "taken_back", "to_take_back" }) do
+            for _, w in ipairs(change[name] or {}) do numbers[math.floor(w.k)] = true end
+        end
+        for k in pairs(numbers) do
+            local at, away, by, lost = k, nil, nil, false -- away: the sequence it was put away to
+            for i = #list - 1, 1, -1 do
+                local e = list[i]
+                if e.kind == "sequence" and shared[math.floor(e.sequence)] and (e.state == "done" or e.state == "started") then
+                    lost, by = e.action == "delete" or not e.undo_of, e.id
+                end
+                for _, item in ipairs(e.kind == "order" and e.items or {}) do
+                    local from, into = math.floor(item.sequence or 0), math.floor(item.to_sequence)
+                    local here = item.act == "move" and item.k == at and (away and from == away or not away and shared[from])
+                    if here and not item.done and e.state == "started" then
+                        fail("interrupted", "Change " .. e.id .. " that moves cue " .. cueText(k)
+                            .. " was interrupted, so it is not known which cue this is now. Nothing was undone. Undo that change first.")
+                    elseif here and item.done then
+                        at, away, by = math.floor(item.to), not shared[into] and into or nil, e.id
+                    end
+                end
+            end
+            if lost then
+                fail("moved", "Sequence " .. seq.no .. " was deleted or created again since then, by change " .. by
+                    .. ". So this cannot be undone. Nothing was changed.")
+            elseif at ~= k or away then
+                fail("moved", "Cue " .. cueText(k) .. (away and " was put away" or " is cue " .. cueText(at) .. " now") .. ", because of change " .. by
+                    .. ". So this would hit another cue, and nothing was undone. Undo change " .. by .. " first.")
+            end
+        end
+    end
+
+    -- ---- sequences as a whole
+
+    -- What can be set, with its values. "quiet": it does not change what is on stage now.
+    local YESNO = { "Yes", "No" }
+    local SCALE = { "One" }
+    for i = 1, 8 do table.insert(SCALE, "Mul" .. (1 << i)) table.insert(SCALE, "Div" .. (1 << i)) end
+    local function master(name, count, more) return { pattern = "^" .. name .. "(%d+)$", name = name, count = count, more or "None", "None" } end
+    local SETTINGS = {
+        tracking = { "Tracking", YESNO }, wrap_around = { "WrapAround", YESNO }, release_first_cue = { "ReleaseFirstCue", YESNO },
+        restart_mode = { "RestartMode", { "First Cue", "Current Cue", "Next Cue" }, quiet = true },
+        priority = { "Priority", { "Super", "Swap", "HTP", "Highest", "High", "LTP", "Low", "Lowest" } }, soft_ltp = { "SoftLTP", YESNO },
+        off_when_overridden = { "OffWhenOverridden", YESNO }, auto_stomp = { "AutoStomp", YESNO },
+        auto_start = { "AutoStart", YESNO, quiet = true }, auto_stop = { "AutoStop", YESNO }, auto_fix = { "AutoFix", YESNO, quiet = true },
+        master_go = { "MasterGoMode", { "None", "Go", "On", "Top" } },
+        swap_protect = { "SwapProtect", YESNO }, kill_protect = { "KillProtect", YESNO, quiet = true },
+        speed_master = { "SpeedMaster", master("Speed", 15, "BPM") }, rate_master = { "RateMaster", master("Speed", 15) },
+        playback_master = { "PlaybackMaster", master("Playback", 50) },
+        speed_scale = { "SpeedScale", SCALE }, rate_scale = { "RateScale", SCALE }, speed_from_rate = { "SpeedFromRate", YESNO },
+        use_executor_time = { "UseExecutorTime", YESNO }, include_link_last_go = { "IncludeLinkLastGo", YESNO, quiet = true },
+        xfade_mode = { "XFadeMode", { "AB", "Split" } }, xfade_reload = { "XFadeReload", YESNO },
+        cue_command = { "CueCommand", { "Enabled", "Force No", "Force Yes" }, quiet = true },
+        mib = { "SequMIB", { "Enabled", "Never", "Force Early", "Force UponGo", "Force Late" } },
+        mib_mode = { "SequMIBMode", { "None", "Early", "UponGo", "Late" } }, auto_prepos = { "AutoPrePos", YESNO },
+        prefer_cue_appearance = { "PreferCueAppearance", YESNO, quiet = true }, note = { "Note", quiet = true },
+    }
+
+    local function choices(setting)
+        local values = setting[2]
+        if not values then return "a text" end
+        local text = table.concat(values, ", ")
+        return values.pattern and values[1] .. (values[1] ~= "None" and ", None" or "") .. ", " .. values.name .. "1 to " .. values.name .. values.count or text
+    end
+
+    -- What was asked for as { [property] = value for the command }, and whether that can change the stage.
+    local function checkSettings(settings)
+        local out, live = {}, false
+        for _, name in ipairs(sortedKeys(settings or {})) do
+            local setting, v = SETTINGS[name], settings[name]
+            if not setting then
+                fail("bad_argument", "\"" .. tostring(name) .. "\" is not one of the settings: " .. table.concat(sortedKeys(SETTINGS), ", ")
+                    .. ". Nothing was changed.")
+            end
+            local values, found = setting[2], nil
+            if v == true then v = "Yes" elseif v == false then v = "No" elseif type(v) == "number" then v = plain(v) end
+            v = trim(tostring(v))
+            if not values then
+                found = v:gsub("[" .. CONTROL .. "]", " ")
+                if found:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in a note.") end
+            else
+                local wanted = lower(v):gsub(" ", "")
+                for _, value in ipairs(values) do if lower(value):gsub(" ", "") == wanted then found = value end end
+                local n = values.pattern and tonumber(wanted:match(lower(values.pattern)))
+                if n and n >= 1 and n <= values.count then found = values.name .. math.floor(n) end
+            end
+            if not found then fail("bad_argument", name .. " can be " .. choices(setting) .. ". It cannot be \"" .. v .. "\". Nothing was changed.") end
+            out[setting[1]], live = found, live or not setting.quiet
+        end
+        return out, live
+    end
+
+    local function settingsOf(h)
+        local out = {}
+        for name, setting in pairs(SETTINGS) do
+            local v = Obj.text(h, setting[1])
+            if v and v ~= "" then out[name] = v end
+        end
+        return out
+    end
+
+    -- MA3 gives a second sequence with the same name another one: "Main#2".
+    local function checkName(ctx, no, name)
+        local clean = cleanName(name)
+        if name ~= nil and not clean then fail("bad_argument", "This name is empty, or the console does not take any of its characters.") end
+        for _, h in ipairs(clean and Obj.children(Seq.pool(ctx)) or {}) do
+            if Obj.no(h) ~= no and lower(Obj.name(h) or "") == lower(clean) then
+                fail("occupied", "Sequence " .. tostring(Obj.no(h)) .. " is already called \"" .. clean .. "\". Nothing was changed. Choose another name.")
+            end
+        end
+        if clean and (clean == BACKUP_SEQUENCE_NAME or clean:find(COPY_NAME, 1, true) == 1) then
+            fail("bad_argument", "This name is for the backups. Nothing was changed.")
+        end
+        return clean
+    end
+
+    local function checkSequence(seq)
+        checkEditable(seq, -1)
+        if (seq.name or ""):find(COPY_NAME, 1, true) == 1 then
+            fail("bad_argument", "Sequence " .. seq.no .. " is the backup of a sequence that was deleted here. Nothing was changed.")
+        end
+    end
+
+    -- Everything about a sequence but its name, as a short text to compare. Also the cues as { k, print }.
+    local function printOfSequence(ctx, h)
+        local hash, cues, off = Hash.new(), Json.array({}), Obj.first(h)
+        Hash.add(hash, Json.encode(settingsOf(h)))
+        if off then Hash.add(hash, tostring(Obj.text(off, "TrigType")) .. tostring(Obj.time(off, "TrigTime"))) end
+        for i, c in ipairs(Seq.cues({ h = h })) do
+            local snap = Cue.snapshot(ctx, c.h)
+            cues[i] = { k = c.k, print = snap.print, snap = snap }
+            Hash.add(hash, c.k .. " " .. snap.print.props .. " " .. snap.print.values .. "\n")
+        end
+        return Hash.text(hash), cues
+    end
+
+    -- What uses a sequence: its executors, sequences with the same cues, and other objects as texts.
+    local function usersOf(ctx, seq)
+        local executors, others = Json.array({}), Json.array({})
+        local ok, list = pcall(function() return seq.h:GetReferences() end)
+        for _, h in ipairs(ok and type(list) == "table" and list or {}) do
+            local class = Obj.class(h)
+            if class == "Executor" then
+                local page = Obj.parent(h)
+                executors[#executors + 1] = "Page " .. tostring(page and Obj.no(page)) .. "." .. tostring(Obj.no(h))
+            elseif class ~= "Output" and class ~= "Sequence" then
+                others[#others + 1] = tostring(class) .. " " .. tostring(Obj.no(h) or "") .. (Obj.name(h) and " \"" .. Obj.name(h) .. "\"" or "")
+            end
+        end
+        for i, s in ipairs(sharing(ctx, seq)) do if i > 1 then others[#others + 1] = "Sequence " .. s.no .. " (it has the same cues)" end end
+        if not ok then others[#others + 1] = "something that the console does not tell" end
+        table.sort(executors)
+        return executors, others
+    end
+
+    -- Copies a sequence to a free number and compares the two. Unlike the copy of a single cue this is safe, with
+    -- all cues and settings.
+    local function copySequence(ctx, from, no, name)
+        ctx:cmd("Copy Sequence " .. from.no .. " At Sequence " .. no .. " /NoConfirmation", true)
+        local h
+        ctx:waitFor(1, function() h = Seq.find(ctx, no) return h ~= nil end)
+        if not h then fail("not_applied", "MA3 said OK, but there is no copy of sequence " .. from.no .. ".") end
+        if name then Thing.set(ctx, "Sequence " .. no, h, "Name", name) end
+        local print = printOfSequence(ctx, h)
+        if print ~= printOfSequence(ctx, from.h) then fail("not_applied", "The copy of sequence " .. from.no .. " is not the same as the original.") end
+        return h, print
+    end
+
+    -- The next free number behind the last sequence, below the backups.
+    local function freeNumber(ctx)
+        local last, taken = 0, {}
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            local no = Obj.no(h) or 0
+            taken[no] = true
+            if no < BACKUP_SEQUENCE_FIRST then last = math.max(last, no) end
+        end
+        if last + 1 < BACKUP_SEQUENCE_FIRST then return math.floor(last + 1) end
+        for no = 1, BACKUP_SEQUENCE_FIRST - 1 do if not taken[no] then return no end end
+        fail("occupied", "There is no free sequence number below " .. BACKUP_SEQUENCE_FIRST .. ".")
+    end
+
+    operation("seq.create", "program", "creating the sequence", function(ctx, a)
+        local no = integer(a.sequence, "The sequence number", 0, 999999, 0)
+        if no == 0 then no = freeNumber(ctx) end
+        local old = Seq.find(ctx, no)
+        if old then
+            fail("occupied", "Sequence " .. no .. " exists already" .. (Obj.name(old) and " (" .. Obj.name(old) .. ")" or "")
+                .. ". Nothing was changed. Choose another number, or 0 for the next free one.")
+        end
+        local from, name, values = a.copy_from and Seq.resolve(ctx, a.copy_from) or nil, checkName(ctx, no, a.name), checkSettings(a.settings)
+        if from then name = name or checkName(ctx, no, (from.name or "Sequence " .. from.no) .. " copy") end
+        local out = { sequence = no, sequence_name = name, copy_of = from and from.no or nil, cue_count = from and #Seq.cues(from) or 0 }
+        if a.dry_run then out.dry_run = true return out end
+        local entry = { kind = "sequence", action = "create", sequence = no, summary = "Created sequence " .. no .. (name and " (" .. name
+            .. ")" or "") .. (from and " as a copy of sequence " .. from.no or "") }
+        local h
+        Thing.change(ctx, entry, function()
+            if from then
+                h = copySequence(ctx, from, no, name)
+            else
+                -- Store Sequence would take along what is active in the programmer.
+                ctx:check()
+                Station.check()
+                ctx.touched = true
+                pcall(function() Seq.pool(ctx):Create(no, "Sequence", ctx.undo) end)
+                ctx:waitFor(0.5, function() h = Seq.find(ctx, no) return h ~= nil end)
+                if not h then fail("not_applied", "MA3 did not create sequence " .. no .. ".") end
+                if name then Thing.set(ctx, "Sequence " .. no, h, "Name", name) end
+            end
+            for _, property in ipairs(sortedKeys(values)) do Thing.set(ctx, "Sequence " .. no, h, property, values[property]) end
+            entry.name, entry.print = Obj.name(h), printOfSequence(ctx, h)
+        end)
+        out.sequence_name, out.settings, out.change_id = Obj.name(h), settingsOf(h), entry.id
+        out.cue_count = #Seq.cues({ h = h })
+        return out
+    end)
+
+    -- What a change of these properties does to the cues: the numbers of those that look different, and a sentence
+    -- when a running sequence is one of them.
+    local function effectOfSettings(ctx, seq, values, live)
+        local text, later
+        for i, s in ipairs(sharing(ctx, seq)) do
+            -- Tracking belongs to the cues, so it counts for all sequences with the same ones.
+            if live and not text and (i == 1 or values.Tracking) and Seq.playing(ctx, s, i > 1) then
+                text = "Sequence " .. s.no .. " is running, and this setting counts at once"
+            end
+        end
+        if values.Tracking or values.ReleaseFirstCue then
+            local before = Book.open(ctx, seq)
+            local after, channels = Book.with(before, -1, nil), {}
+            if values.Tracking then after.tracks = values.Tracking == "Yes" end
+            if values.ReleaseFirstCue then after.first = values.ReleaseFirstCue == "Yes" end
+            if after.tracks ~= before.tracks then
+                for _, page in ipairs(before.pages) do
+                    Book.rows(ctx, before, page.k)
+                    for _, p in ipairs(page.parts) do for ui in pairs(p.rows) do channels[ui] = true end ctx:work(p.count // 4) end
+                end
+            end
+            later = changedCues(ctx, before, after, {}, channels)
+        end
+        return text, later
+    end
+
+    operation("seq.set", "program", "the settings of the sequence", function(ctx, a)
+        local seq = Seq.resolve(ctx, a.sequence)
+        checkSequence(seq)
+        local values, live = checkSettings(a.settings)
+        local name = checkName(ctx, seq.no, a.name)
+        if name then values.Name = name end
+        local out, changes = sequenceHead(seq), {}
+        for property, v in pairs(values) do if (Obj.text(seq.h, property) or "") ~= v then changes[property] = v end end
+        if next(values) == nil then
+            if not a.dry_run then fail("bad_argument", "There is nothing to change: no name and no settings were given.") end
+            out.dry_run, out.settings, out.choices = true, settingsOf(seq.h), {}
+            for key, setting in pairs(SETTINGS) do out.choices[key] = choices(setting) end
+            return out
+        end
+        out.set = Json.array({})
+        for i, property in ipairs(sortedKeys(changes)) do out.set[i] = property .. ": " .. tostring(Obj.text(seq.h, property) or "") .. " -> "
+            .. changes[property] end
+        local quiet = true
+        for _, setting in pairs(SETTINGS) do if changes[setting[1]] and not setting.quiet then quiet = false end end
+        local text, later = effectOfSettings(ctx, seq, changes, live and not quiet)
+        out.tracks_into = later
+        if a.dry_run then
+            out.dry_run, out.live_effect = true, text
+            return out
+        end
+        if next(changes) == nil then out.unchanged = true return out end
+        if not a.allow_live then Stage.stopIfLive(text) end
+        local _, id = Thing.setAll(ctx, "Set " .. table.concat(out.set, ", ") .. " of sequence " .. seq.no,
+            { { address = "Sequence " .. seq.no, h = seq.h, values = changes } }, { kind = "sequence_settings" })
+        out.sequence_name, out.settings, out.change_id = Obj.name(seq.h), settingsOf(seq.h), id
+        return out
+    end)
+
+    Thing.undo.sequence_settings = function(ctx, change, a)
+        local item = change.items and change.items[1]
+        local seq = Seq.resolve(ctx, tonumber(tostring(item and item.address):match("%d+")))
+        checkSequence(seq)
+        local quiet, values = true, {}
+        for _, setting in pairs(SETTINGS) do
+            local was = (item.after or {})[setting[1]] and item.before[setting[1]]
+            if was and was ~= Obj.text(seq.h, setting[1]) then values[setting[1]], quiet = was, quiet and setting.quiet or false end
+        end
+        local text, later = effectOfSettings(ctx, seq, values, not quiet)
+        if not a.dry_run and not a.allow_live then Stage.stopIfLive(text) end
+        local out = Thing.undo.props(ctx, change, a)
+        out.tracks_into = later
+        if a.dry_run then out.live_effect = text end
+        return out
+    end
+
+    -- Deletes a sequence, after it was copied to a free number of the backups.   more: fields for the change log
+    local function deleteSequence(ctx, seq, a, more)
+        local print, cues = printOfSequence(ctx, seq.h)
+        local executors, others = usersOf(ctx, seq)
+        local problem
+        if #executors + #others > 0 then
+            local all = {}
+            for _, list in ipairs({ executors, others }) do for _, text in ipairs(list) do all[#all + 1] = text end end
+            problem = { code = "in_use", message = "Sequence " .. seq.no .. " is used by " .. table.concat(all, ", ")
+                .. ". Nothing was deleted. override=True deletes it all the same." }
+        end
+        for _, c in ipairs(cues) do
+            if problem or more.undo_of then break end
+            problem = Cue.guard(seq, c.k, c.snap, a.seen and a.seen[tostring(c.k)], false, "props", true)
+        end
+        if more.expect and more.expect ~= print then
+            problem = { code = "changed", message = "Somebody changed sequence " .. seq.no
+                .. " since then. Nothing was undone. Read it; override=True takes it away all the same." }
+        end
+        local out = sequenceHead(seq)
+        out.cue_count, out.executors, out.used_by = #cues, #executors > 0 and executors or nil, #others > 0 and others or nil
+        out.named_in_commands = mentions(ctx, seq)
+        local live = Seq.playing(ctx, seq) and "Sequence " .. seq.no .. " is running, and deleting it switches it off" or nil
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem and problem.message or nil, live
+            return out
+        end
+        if problem and not a.override then fail(problem.code, problem.message) end
+        if not a.allow_live then Stage.stopIfLive(live) end
+        local free
+        for no = BACKUP_SEQUENCE_FIRST, BACKUP_SEQUENCE_LAST do if not Seq.find(ctx, no) then free = no break end end
+        if not free then
+            fail("backup_failed", "There is no free sequence number for the backup (9900 to 9999). Nothing was deleted. The operator can delete old ones.")
+        end
+        local entry = { kind = "sequence", action = "delete", sequence = seq.no, name = seq.name, executors = executors, others = others }
+        for key, v in pairs(more) do entry[key] = v end
+        entry.expect = nil
+        Thing.change(ctx, entry, function()
+            local _, copied = copySequence(ctx, seq, free, COPY_NAME .. seq.no .. os.date(" %Y-%m-%d %H%M%S ") .. free)
+            entry.backup = { sequence = free, print = copied }
+            ctx:hold(function()
+                if not Obj.alive(seq.h) or Seq.find(ctx, seq.no) == nil then fail("changed", "Somebody deleted sequence " .. seq.no .. " just now.") end
+                if not a.allow_live then Stage.stopIfLive(Seq.runs(seq.h) and "Sequence " .. seq.no .. " was started just now" or nil) end
+                if #cues ~= #Seq.cues(seq) then fail("changed", "Somebody changed sequence " .. seq.no .. " just now. It was not deleted.") end
+                for _, c in ipairs(cues) do Cue.unchanged(ctx, seq, c.k, c.snap, #cues > 20 and "props" or nil) end
+                ctx:cmd("Delete Sequence " .. seq.no .. " /NoConfirmation", true)
+            end)
+            if not ctx:waitFor(1, function() return Seq.find(ctx, seq.no) == nil end) then
+                fail("not_applied", "MA3 said OK, but sequence " .. seq.no .. " is still there.")
+            end
+        end)
+        if #others > 0 then ctx:warn("An undo brings the sequence and its executors back, but not the link to: " .. table.concat(others, ", ") .. ".") end
+        out.deleted, out.change_id, out.backup, out.prints = true, entry.id, { sequence = free }, Json.array({})
+        for i, c in ipairs(cues) do out.prints[i] = { k = c.k } end
+        return out
+    end
+
+    operation("seq.delete", "program", "deleting the sequence", function(ctx, a)
+        Preview.needClean()
+        if integer(a.sequence, "The sequence number", 1, 999999) then a.sequence = math.floor(a.sequence) end -- never "the selected one"
+        local seq = Seq.resolve(ctx, a.sequence)
+        checkSequence(seq)
+        return deleteSequence(ctx, seq, a, { summary = "Deleted sequence " .. seq.no .. (seq.name and " (" .. seq.name .. ")" or "") })
+    end)
+
+    Thing.undo.sequence = function(ctx, change, a)
+        local no = math.floor(change.sequence)
+        if change.action == "create" then
+            local seq = Seq.resolve(ctx, no)
+            checkSequence(seq)
+            local out = deleteSequence(ctx, seq, a, { summary = undoneText(change.summary), undo_of = change.id, expect = change.print or "?" })
+            out.summary, out.does, out.undone = change.summary, Json.array({ "delete sequence " .. no }), not a.dry_run and change.id or nil
+            return out
+        end
+        local b = change.backup and { no = math.floor(change.backup.sequence) }
+        b = b and { no = b.no, h = Seq.find(ctx, b.no) }
+        if Seq.find(ctx, no) then
+            fail("occupied", "There is a sequence " .. no .. " again" .. (change.state == "done" and "" or ", because it was not deleted")
+                .. ". Nothing was changed.")
+        end
+        if not b or not b.h or printOfSequence(ctx, b.h) ~= change.backup.print then
+            fail("no_backup", "The backup of sequence " .. no .. (b and " (sequence " .. b.no .. ")" or "")
+                .. " is gone or was changed, so it cannot be brought back.")
+        end
+        local out, does = { sequence = no, sequence_name = change.name, summary = change.summary }, Json.array({ "bring sequence " .. no
+            .. " back from sequence " .. b.no })
+        out.does = does
+        for _, address in ipairs(change.executors or {}) do
+            does[#does + 1] = Obj.at(address) and "leave " .. address .. " as it is, because something else is on it" or "put it on " .. address .. " again"
+        end
+        if a.dry_run then out.dry_run = true return out end
+        local entry, h = { kind = "sequence", action = "create", sequence = no, undo_of = change.id, summary = undoneText(change.summary) }, nil
+        Thing.change(ctx, entry, function()
+            local print
+            h, print = copySequence(ctx, b, no, change.name)
+            entry.name, entry.print = Obj.name(h), print
+            for _, address in ipairs(change.executors or {}) do
+                if address:match("^Page %d+%.%d+$") and not Obj.at(address) then
+                    ctx:cmd("Assign Sequence " .. no .. " At " .. address .. " /NoConfirmation", true)
+                    ctx:pause()
+                    local exec = Obj.at(address)
+                    local target = exec and assignedTo(exec)
+                    if not target or Obj.no(target) ~= no then
+                        fail("not_applied", "MA3 said OK, but " .. address .. " does not hold sequence " .. no .. ".")
+                    end
+                end
+            end
+        end)
+        if #(change.executors or {}) > 0 then ctx:warn("The executors have the sequence again, but in the default size and with the default buttons and faders.") end
+        if #(change.others or {}) > 0 then
+            ctx:warn("These had to do with the sequence and are not linked to it again: " .. table.concat(change.others, ", ") .. ".")
+        end
+        out.undone, out.change_id = change.id, entry.id
+        return out
+    end
+end)() end
 -- end sequences
 
 

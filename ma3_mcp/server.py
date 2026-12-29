@@ -2,6 +2,7 @@
 
 import functools
 import math
+import re
 from inspect import cleandoc, signature
 from typing import Any, Callable, Literal, Optional, Union
 
@@ -1610,6 +1611,158 @@ def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool 
 # =============================================================================
 
 # begin sequences
+def _cue_ranges(cues: float | str) -> list[list[int]]:
+    """"1 + 3 Thru 5 + 8 Thru" -> [[1000, 1000], [3000, 5000], [8000]]"""
+    ranges = []
+    for piece in str(cues).split("+"):
+        m = re.fullmatch(r"\s*(?:cue\s+)?(\d+(?:\.\d+)?)(?:\s*(thru)\s*(\d+(?:\.\d+)?)?)?\s*", piece, re.I)
+        if not m:
+            raise MA3Error(f'"{cues}" does not name any cues. Examples: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on).', code="bad_argument")
+        first = _thousandths(float(m[1]))
+        ranges.append([first] if m[2] and not m[3] else [first, _thousandths(float(m[3] or m[1]))])
+    return ranges
+
+
+@tool(changes=True, destructive=True)
+def ma3_move_cues(
+    cues: float | str,
+    to: float,
+    step: Optional[float] = None,
+    sequence: int = 0,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Move cues to other places in their sequence, or give them other numbers.
+
+    Everything in the cues stays as it is. In a new order other values track into the cues
+    behind the old and the new place: "tracks_into" lists the cues that look different then, by
+    their new numbers. Renumbering in the same order changes no look. Stops when a cue that is
+    not moved has one of the new numbers, also with override. Commands in macros and cues that
+    name the old numbers are listed in "named_in_commands", but not changed.
+
+    Args:
+        cues: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on)
+        to: New number of the first of these cues
+        step: Distance between the new numbers: cues "1 Thru", to 5, step 5 makes 5, 10, 15 ...
+            Left out: the cues keep their distances
+        sequence: 0 = selected sequence
+        dry_run: Only show the new numbers and which cues would look different
+        override: Move cues that changed since you read them, or that you did not read
+        allow_live: Go on although a running sequence would change the stage now, or would go on
+            to another cue next
+    """
+    ranges = _cue_ranges(cues)
+    return _show(_call("cues.move", changes=not dry_run, cues=ranges, to=_thousandths(to), step=None if step is None else _thousandths(step),
+                       sequence=sequence, dry_run=dry_run, override=override, allow_live=allow_live, seen=connection.seen_within(ranges)))
+
+
+@tool(changes=True, destructive=True)
+def ma3_copy_cues(
+    cues: float | str,
+    to: float,
+    step: Optional[float] = None,
+    from_sequence: int = 0,
+    to_sequence: Optional[int] = None,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Copy cues with their parts, presets, times and triggers, also into another sequence.
+
+    Copies what is stored in the cues, not what tracks into them. So a copy can look different
+    at its new place. "tracks_into" lists the cues there that look different afterwards.
+
+    Args:
+        cues: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on)
+        to: Number of the first copy
+        step: Distance between the numbers of the copies. Left out: the distances of the cues
+        from_sequence: 0 = selected sequence
+        to_sequence: Left out = the same sequence. It has to exist, see ma3_create_sequence
+        dry_run: Only show the numbers and which cues would look different
+        override: Replace cues that have these numbers already. They go to the sequence
+            "MCP Backup", and ma3_undo_change brings them back
+        allow_live: Go on although a running sequence would change the stage now, or would go on
+            to another cue next
+    """
+    return _show(_call("cues.copy", changes=not dry_run, cues=_cue_ranges(cues), to=_thousandths(to), step=None if step is None else _thousandths(step),
+                       sequence=from_sequence, to_sequence=to_sequence, dry_run=dry_run, override=override, allow_live=allow_live))
+
+
+@tool(changes=True)
+def ma3_create_sequence(
+    sequence: int = 0,
+    name: str = "",
+    copy_from: Optional[int] = None,
+    settings: Optional[dict[str, str | bool | int]] = None,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create an empty sequence, or a copy of another one with all cues and settings.
+
+    Never touches a sequence that exists. It is on no executor, see ma3_assign_to_executor.
+
+    Args:
+        sequence: Number, 0 = the next one behind the last sequence
+        name: Has to be a new one, because MA3 changes a name that exists already
+        copy_from: Number of the sequence to copy. Left out = an empty one
+        settings: Like in ma3_set_sequence, for example {"tracking": false}
+        dry_run: Only tell the number and what would be created
+    """
+    return _show(_call("seq.create", changes=not dry_run, sequence=sequence, name=name or None, copy_from=copy_from, settings=settings or None, dry_run=dry_run))
+
+
+@tool(changes=True)
+def ma3_set_sequence(
+    sequence: int = 0,
+    name: str = "",
+    settings: Optional[dict[str, str | bool | int]] = None,
+    dry_run: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Change the name and the settings of a sequence. Shows them all with dry_run=True alone.
+
+    Settings, most of them true or false: tracking, wrap_around, release_first_cue,
+    restart_mode ("First Cue", "Current Cue", "Next Cue"), off_when_overridden, auto_start,
+    auto_stop, auto_fix, auto_stomp, master_go ("None", "Go", "On", "Top"), priority ("Super",
+    "Swap", "HTP", "Highest", "High", "LTP", "Low", "Lowest"), soft_ltp, swap_protect,
+    kill_protect, speed_master and rate_master ("Speed1", "None"), playback_master
+    ("Playback1", "None"), speed_scale, rate_scale ("One", "Mul2", "Div2"), speed_from_rate,
+    use_executor_time, include_link_last_go, xfade_mode ("AB", "Split"), xfade_reload,
+    cue_command, mib, mib_mode, auto_prepos, prefer_cue_appearance, note.
+
+    Args:
+        sequence: 0 = selected sequence
+        name: New name. Empty = no change
+        settings: For example {"wrap_around": false, "priority": "High"}
+        dry_run: Only show what would change. Without name and settings: all settings as they are
+            now, with their possible values
+        allow_live: Go on although the sequence is running and the setting counts at once
+    """
+    return _show(_call("seq.set", changes=not dry_run, sequence=sequence, name=name or None, settings=settings or None, dry_run=dry_run, allow_live=allow_live))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_sequence(sequence: int, dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+    """
+    Delete a sequence with all its cues.
+
+    A complete copy stays at a number from 9900 on. ma3_undo_change brings the sequence back from
+    it and puts it on its executors again, but in default size, with default buttons and faders,
+    and does not start it.
+
+    Args:
+        sequence: Its number. Here 0 does not work
+        dry_run: Only show what is in it and what uses it
+        override: Delete it although it is on an executor or used elsewhere, or although you did
+            not read its cues or they changed since then
+        allow_live: Delete it although it is running. That switches it off
+    """
+    return _show(_call("seq.delete", changes=not dry_run, sequence=sequence, dry_run=dry_run, override=override, allow_live=allow_live,
+                       seen=connection.seen_within([[1]], sequence)))
 # end sequences
 
 
