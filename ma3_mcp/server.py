@@ -1229,6 +1229,140 @@ def ma3_record(
 # =============================================================================
 
 # begin groups
+
+
+@tool(changes=True, destructive=True)
+def ma3_store_group(
+    group: str,
+    fixtures: str,
+    name: str = "",
+    mode: Literal["merge", "overwrite", "remove"] = "merge",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create a group, or change which fixtures are in it. Selects in Preview, so nothing changes on stage.
+
+    The order of the fixtures counts in MA3, for example for effects and fans. "in_order" in the
+    answer is the order in the group. A changed group also changes the recipes that use it.
+    The old group is copied to a slot from 9001 on ("backup"), and ma3_undo_change brings it back.
+
+    Args:
+        group: Number, or the name of a group that exists
+        fixtures: In the order that you want: "5 + 3 + 1", "10 Thru 1", "Group 5 + Group 7"
+        name: Name for the group
+        mode: For a group that exists: "merge" adds these at the end, "overwrite" replaces all,
+            "remove" takes these out
+        override: Change a group that exists. Without it this only creates new ones.
+        allow_live: Go on although a running cue uses the group, or it is a group master
+        dry_run: Only tell what would be stored
+    """
+    return _show(_call("group.store", changes=not dry_run, group=group, fixtures=fixtures, name=name or None, mode=mode,
+                       override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_store_preset(
+    preset: str,
+    looks: list[Look],
+    name: str = "",
+    mode: Literal["merge", "overwrite", "remove"] = "merge",
+    scope: Literal["", "Selective", "Global", "Universal"] = "",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create a preset, or change its values. Builds the values in Preview, not in the live programmer.
+
+    Every cue that uses the preset follows. "used_in" lists them; look at a dry_run and tell the
+    operator before you change one. It stops when such values are on stage now. The old preset is
+    copied to a slot from 9001 on ("backup"), and ma3_undo_change brings it back.
+
+    Args:
+        preset: "4.12" (pool 4, number 12), or the name of a preset that exists. Pools: 1 Dimmer,
+            2 Position, 3 Gobo, 4 Color, 5 Beam, 6 Focus, 7 Control, 8 Shapers, 9 Video. They only
+            take their own attributes; pools 21 to 25 take everything.
+        looks: What it holds, for example
+            [{"fixtures": "Group 1", "values": {"ColorRGB_R": 100, "ColorRGB_G": 40, "ColorRGB_B": 0}}].
+            A look can also start from other presets: {"fixtures": "1", "presets": ["4.1"]}
+        name: Name for the preset
+        mode: For a preset that exists: "merge" adds or changes these values, "overwrite" replaces
+            all, "remove" takes these attributes of these fixtures out (the numbers do not matter)
+        scope: "Selective" is for exactly these fixtures, "Global" also for others of the same type,
+            "Universal" for every fixture. Left out: as the preset or its pool is set, but Selective
+            when the fixtures have different values. A Selective preset that cues use stays Selective
+        override: Change a preset that exists. Without it this only creates new ones.
+        allow_live: Go on although values of the preset are on stage or in a programmer now
+        dry_run: Only tell what would be stored
+    """
+    items = [{"fixtures": look.fixtures, "presets": look.presets, "values": list(look.values.items())}
+             for look in (Look.model_validate(look) for look in looks)]
+    return _show(_call("preset.store", changes=not dry_run, preset=preset, looks=items, name=name or None, mode=mode,
+                       scope=scope or None, override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True)
+def ma3_label_object(kind: Literal["group", "preset"], ref: str, name: str = "", color: str = "", dry_run: bool = False) -> str:
+    """
+    Give a group or a preset a name, a color, or both. What is in it stays the same.
+
+    Args:
+        kind: "group" or "preset"
+        ref: Number or name: "5", "4.12"
+        name: The new name. Left out = no change
+        color: "#FF8000", or the number or name of an appearance of the show, or "none". MA3 colors
+            its pools with appearances, so for a new color one is made (from number 9001 on).
+        dry_run: Only tell what would be changed
+    """
+    return _show(_call("pool.label", changes=not dry_run, kind=kind, ref=ref, name=name or None, color=color or None, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_copy_object(
+    kind: Literal["group", "preset"],
+    source: str,
+    target: str,
+    name: str = "",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Copy a group or a preset, with its color.
+
+    Args:
+        kind: "group" or "preset"
+        source: Number or name of the original: "5", "4.12"
+        target: Number for the copy: "6", "4.13"
+        name: Name for the copy
+        override: Replace what is in the target. A backup is made, and ma3_undo_change brings it back.
+        allow_live: Replace it although something on stage uses it now
+        dry_run: Only tell what would be done
+    """
+    return _show(_call("pool.copy", changes=not dry_run, kind=kind, source=source, target=target, name=name or None,
+                       override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_object(kind: Literal["group", "preset"], ref: str, override: bool = False, dry_run: bool = False) -> str:
+    """
+    Take a group or a preset out of its place. Tells what uses it and stops then.
+
+    It is not lost: it is moved to a slot from 9001 on in the same pool ("moved_to") and called
+    "MCP Backup ...". Cues and recipes that use it follow it there, so the stage never changes, and
+    ma3_undo_change puts it back with all of its links. Only the operator deletes it for good.
+
+    Args:
+        kind: "group" or "preset"
+        ref: Number or name: "5", "4.12"
+        override: Go on although cues, recipes or others use it. Ask the operator first.
+        dry_run: Only tell what uses it
+    """
+    return _show(_call("pool.delete", changes=not dry_run, kind=kind, ref=ref, override=override, dry_run=dry_run))
+
+
 # end groups
 
 
