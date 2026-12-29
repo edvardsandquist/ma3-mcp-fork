@@ -7,6 +7,7 @@ import json
 import re
 
 import pytest
+from area_fixtures import FAULTS as NO_OOPS  # Oops of MA3 cannot bring back what was changed in the patch
 from areas import AREAS, collect
 from conftest import build_show, call, error, state
 from fake_ma3 import Console
@@ -197,7 +198,7 @@ def test_a_command_does_nothing(attempt, name, fault):
             assert bad.answer != good.answer, f"{command}: nobody noticed that it was {fault}"
 
 
-@pytest.mark.parametrize("name", [*EDITS, "store", "store a part", "assign", "label", *collect("FAULTS")])
+@pytest.mark.parametrize("name", [*EDITS, "store", "store a part", "assign", "label", *(name for name in collect("FAULTS") if name not in NO_OOPS)])
 def test_an_edit_is_one_step_for_oops(attempt, name):
     """Everything that changes the show has to be in the same undo group of MA3."""
     sent = attempt(name).sent

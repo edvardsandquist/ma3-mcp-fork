@@ -302,6 +302,10 @@ class Connection:
             if first <= cue <= last and cue not in cues:
                 by_sequence.pop(str(sequence), None)
 
+    def forget_all(self) -> None:
+        """The patch was changed: the fingerprints name channels by numbers that can belong to others now."""
+        self._seen.clear()
+
     def seen(self, cue: int) -> dict[str, dict[str, str]]:
         """Fingerprints of this cue number, by sequence. The plugin knows which sequence it is."""
         return self._seen.get(cue, {})
