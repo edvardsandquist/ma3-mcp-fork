@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from areas import AREAS
 from lupa import lua54, lua55
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugin" / "mcp_server.lua"
@@ -34,7 +35,7 @@ LUA = {"5.4": lua54, "5.5": lua55}[os.environ.get("MA3_LUA", "5.5")]
 COLORS = ("ColorRGB_R", "ColorRGB_G", "ColorRGB_B")
 XYZ = ("XYZ_X", "XYZ_Y", "XYZ_Z")
 SPOT = ("Dimmer", "Pan", "Tilt", *COLORS, "Zoom")  # what a fixture has unless a test says something else
-ATTRIBUTES = (*SPOT, *XYZ)
+ATTRIBUTES = (*SPOT, *XYZ, "Color1")  # MA3 works out Color1 by itself
 DEFAULTS = {"Dimmer": 0.0, "Pan": 50.0, "Tilt": 50.0, **dict.fromkeys(COLORS, 100.0), "Zoom": 50.0, **dict.fromkeys(XYZ, 50.0)}
 # A command for one attribute of an activation group activates all of them. Of the groups in one
 # deactivation group, a fixture can only use one at a time.
@@ -84,6 +85,7 @@ class Value:
     step_presets: tuple = ()  # a phaser can have another preset in each step
     release: bool = False  # ends what tracks in from earlier cues
     remove: bool = False  # a store takes the channel out of the cue
+    more: dict = field(default_factory=dict)  # speed, phase, fade ... and in "steps" the shape of each step
 
     @property
     def shown(self):
@@ -92,7 +94,7 @@ class Value:
     def stored(self) -> "Value":
         """What a store makes of a programmer value."""
         return Value(self.level, None if self.by_hand else self.preset, False, self.steps, step_presets=self.step_presets,
-                     release=self.release, remove=self.remove)
+                     release=self.release, remove=self.remove, more=self.more)
 
 
 def same_look(a: Value | None, b: Value | None) -> bool:
@@ -842,6 +844,7 @@ class Show:
         self.flash._props = {"rgba": "00FFFF40"}
         self.previewed_cue: tuple[int, int] | None = None  # sequence and cue that the station has started in Preview
         self.shots: list[Shot] = []
+        self.saves = 0  # how often the show was saved
         self.dead = False  # nothing that sequences play reaches the stage any more, see _copy
         self.starts = 0
         self._stage: dict[int, float] = {}
@@ -1053,7 +1056,7 @@ class Show:
         """Splits off the options: Store X /Merge /CueOnly "On" -> (Store X, {merge: "", cueonly: On})"""
         options = {k.lower(): v for k, v in re.findall(r'\s/(\w+)(?:\s+"([^"]*)")?', text)}
         known = {"programmer", "active", "merge", "overwrite", "remove", "noconfirmation", "nc", "cueonly",
-                 "copycuesource", "copycuedestination", "trackingshield", "nooops", "screen", "xresolution"}
+                 "copycuesource", "copycuedestination", "trackingshield", "nooops", "screen", "xresolution"}.union(*(area.OPTIONS for area in AREAS))
         if set(options) - known:
             raise CommandError("Syntax Error")
         rest = re.sub(r'\s/(\w+)(?:\s+"([^"]*)")?', "", text).strip()
@@ -1089,6 +1092,12 @@ class Show:
         body, options = self._options(text)
         word, _, rest = body.partition(" ")
         word = word.lower()
+        for area in AREAS:
+            if (answer := area.command(self, user, word, rest, options, text)) is not NotImplemented:
+                return answer
+        if word == "saveshow":
+            self.saves += 1
+            return None
         if word == "preview" or word == "view" or (word in ("store", "delete") and re.match(self.POOLED, rest, re.I)):
             return self._view(user, word, rest, options, text)
         if word == "oops":
@@ -1639,6 +1648,9 @@ class Show:
 
     def _find(self, text):
         """Handle for an address like 'Sequence 5', 'Page 1.201' or 'Macro 3.1'."""
+        return self._known(text) or next(filter(None, (area.find(self, text) for area in AREAS)), None)
+
+    def _known(self, text):
         if m := re.match(self.POOLED, text, re.I):
             return next((q for q in self._pooled(self.station, m[1])._kids if q.no == int(m[2])), None)
         if m := re.fullmatch(self.CUE, text, re.I):
@@ -1751,6 +1763,8 @@ class Console(Show):
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._install()
+        for area in AREAS:
+            area.install(self)
         self.load_plugin()
 
     def load_plugin(self):
@@ -1836,6 +1850,9 @@ class Console(Show):
         for v, level, short, bit in both:
             if not v:
                 continue
+            t |= {key: x for key, x in v.more.items() if key != "steps"}
+            for i, shape in enumerate(v.more.get("steps", ()), 1):
+                t.setdefault(i, {}).update(shape)
             for i, x in enumerate(v.steps or (v.level,), 1):
                 step = t.setdefault(i, {})
                 step[level] = 6600.0 if v.release else float(x)

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "ma3-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Python client for controlling grandMA3 via MCP shared file system"
 authors = ["Paul Hermann"]
 readme = "README.md"

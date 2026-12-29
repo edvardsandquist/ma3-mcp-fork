@@ -2,8 +2,9 @@
 
 import functools
 import math
+import re
 from inspect import cleandoc, signature
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional, Union
 
 import anyio
 from mcp.server.fastmcp import FastMCP, Image
@@ -54,25 +55,24 @@ mcp = StrictMCP(
     # Some clients cut everything after 2,048 characters.
     instructions=cleandoc("""
     Control a grandMA3 lighting console in a show that a person, "the operator", is programming
-    at the same time from another station. You have your own programmer. Stage output, cues,
-    presets and playback are shared.
+    at the same time from another station. You have your own programmer. Everything else (stage,
+    cues, presets, groups, patch) is shared.
 
     RULES
-    1. Change cues with ma3_apply_preset_to_cue, ma3_set_cue_values or ma3_program_cues. They
-       work in Preview: the stage does not change, the stored cue is read back and checked, and
-       nothing stays in the programmer. Prefer presets to raw values: then the cue follows when
-       the operator updates the preset.
+    1. Change cues with ma3_apply_preset_to_cue, ma3_set_cue_values, ma3_program_cues or
+       ma3_set_recipe (effects). They work in Preview: the stage does not change, and the stored
+       cue is checked. Prefer presets to raw values: then the cue follows its preset.
     2. Leave the live programmer alone (ma3_select, ma3_set_attribute, ma3_set_color,
        ma3_set_position, ma3_store_cue) unless the operator wants to see something on stage.
        Then always end with ma3_clear_programmer, also after an error.
     3. Read a cue before you change it (ma3_get_cue_values). If a tool says that it changed
-       since then, the operator is probably working on it: read it again and check that your
-       edit makes sense. Pass override=True or allow_live=True only when the operator
-       agrees.
-    4. Playback, faders and most raw commands are locked until the operator unlocks them at the
-       console. When something is locked, say what you need. Look for no other way.
-    5. Errors say whether something was changed ("ran"). After "ran: unknown" it may still run:
-       call ma3_check_command with the request_id first. Never blindly repeat a command.
+       since then, the operator is probably working on it: read it again. Pass override=True or
+       allow_live=True only when the operator agrees.
+    4. Cues follow changed presets and groups. Patch, clone, add or delete only what was asked
+       for, with dry_run=True first, and show the operator the result.
+    5. When something is locked, say what you need. Look for no other way.
+    6. Errors say whether something was changed ("ran"). After "ran: unknown" call
+       ma3_check_command first. Never blindly repeat a command.
 
     USUAL STEPS
     ma3_status -> ma3_get_sequence_overview -> ma3_get_cue_values -> a tool from rule 1 (large
@@ -82,7 +82,7 @@ mcp = StrictMCP(
     NOTATION
     - Fixtures: "1", "1 Thru 10 + 15", "Group 5 + Group 7". Use +, not a comma.
     - Presets: "4.1" is preset 1 in pool 4. Values are percent, times are seconds.
-    - sequence=0 is the one selected on this station. Results name the sequence they used.
+    - sequence=0 is the one selected on this station.
     - Cues track: a value stays until a later cue changes it. "tracks_into" lists the cues that
       also look different after an edit. cue_only=True keeps them as they are.
     """),
@@ -868,19 +868,22 @@ def ma3_undo_change(
     change_id: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True
 ) -> str:
     """
-    Put a cue back to how it was before one of your changes.
+    Take back one of your changes: to cues, sequences, recipes, groups, presets, positions, the patch.
 
-    Only what that change touched goes back: after a change of a time, the values stay as they
-    are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
+    Not possible for deleted fixtures. A clone can only be taken back while it is the last thing
+    done at this station. Changes to addresses and fixtures need MCP_SETUP again.
+
+    Only what that change touched goes back: after a change of a time, the values of a cue stay as
+    they are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
     again, see "taken_back". Stops when somebody changed the same things since then. "does"
     lists what it did. An undo is a change too, so it can be undone with its own change_id.
 
     Args:
         change_id: From the result of the change, or from ma3_get_change_log
         dry_run: Only tell what would be done
-        override: Go on although newer work on the cue is lost. Ask the operator first.
-        allow_live: Go on although a running sequence would change the stage now
-        backup: Copy the cue as it is now to the sequence "MCP Backup" first
+        override: Go on although newer work on the same thing is lost. Ask the operator first.
+        allow_live: Go on although the stage would change now
+        backup: For cues: copy the cue as it is now to the sequence "MCP Backup" first
     """
     return _show(_call("change.undo", changes=not dry_run, id=change_id, dry_run=dry_run, override=override,
                        allow_live=allow_live, backup=backup))
@@ -1222,6 +1225,837 @@ def ma3_record(
     text = _show(answer, video=str(video), seconds=total, pictures_per_second=round(len(times) / total, 1),
                  overview=f"3 pictures per line, taken at these seconds: {', '.join(map(str, shown))}")
     return [text, Image(data=sheet, format="png")]
+
+
+# =============================================================================
+# Groups and presets
+# =============================================================================
+
+# begin groups
+
+
+@tool(changes=True, destructive=True)
+def ma3_store_group(
+    group: str,
+    fixtures: str,
+    name: str = "",
+    mode: Literal["merge", "overwrite", "remove"] = "merge",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create a group, or change which fixtures are in it. Selects in Preview, so nothing changes on stage.
+
+    The order of the fixtures counts in MA3, for example for effects and fans. "in_order" in the
+    answer is the order in the group. A changed group also changes the recipes that use it.
+    The old group is copied to a slot from 9001 on ("backup"), and ma3_undo_change brings it back.
+
+    Args:
+        group: Number, or the name of a group that exists
+        fixtures: In the order that you want: "5 + 3 + 1", "10 Thru 1", "Group 5 + Group 7"
+        name: Name for the group
+        mode: For a group that exists: "merge" adds these at the end, "overwrite" replaces all,
+            "remove" takes these out
+        override: Change a group that exists. Without it this only creates new ones.
+        allow_live: Go on although a running cue uses the group, or it is a group master
+        dry_run: Only tell what would be stored
+    """
+    return _show(_call("group.store", changes=not dry_run, group=group, fixtures=fixtures, name=name or None, mode=mode,
+                       override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_store_preset(
+    preset: str,
+    looks: list[Look],
+    name: str = "",
+    mode: Literal["merge", "overwrite", "remove"] = "merge",
+    scope: Literal["", "Selective", "Global", "Universal"] = "",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create a preset, or change its values. Builds the values in Preview, not in the live programmer.
+
+    Every cue that uses the preset follows. "used_in" lists them; look at a dry_run and tell the
+    operator before you change one. It stops when such values are on stage now. The old preset is
+    copied to a slot from 9001 on ("backup"), and ma3_undo_change brings it back.
+
+    Args:
+        preset: "4.12" (pool 4, number 12), or the name of a preset that exists. Pools: 1 Dimmer,
+            2 Position, 3 Gobo, 4 Color, 5 Beam, 6 Focus, 7 Control, 8 Shapers, 9 Video. They only
+            take their own attributes; pools 21 to 25 take everything.
+        looks: What it holds, for example
+            [{"fixtures": "Group 1", "values": {"ColorRGB_R": 100, "ColorRGB_G": 40, "ColorRGB_B": 0}}].
+            A look can also start from other presets: {"fixtures": "1", "presets": ["4.1"]}
+        name: Name for the preset
+        mode: For a preset that exists: "merge" adds or changes these values, "overwrite" replaces
+            all, "remove" takes these attributes of these fixtures out (the numbers do not matter)
+        scope: "Selective" is for exactly these fixtures, "Global" also for others of the same type,
+            "Universal" for every fixture. Left out: as the preset or its pool is set, but Selective
+            when the fixtures have different values. A Selective preset that cues use stays Selective
+        override: Change a preset that exists. Without it this only creates new ones.
+        allow_live: Go on although values of the preset are on stage or in a programmer now
+        dry_run: Only tell what would be stored
+    """
+    items = [{"fixtures": look.fixtures, "presets": look.presets, "values": list(look.values.items())}
+             for look in (Look.model_validate(look) for look in looks)]
+    return _show(_call("preset.store", changes=not dry_run, preset=preset, looks=items, name=name or None, mode=mode,
+                       scope=scope or None, override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True)
+def ma3_label_object(kind: Literal["group", "preset"], ref: str, name: str = "", color: str = "", dry_run: bool = False) -> str:
+    """
+    Give a group or a preset a name, a color, or both. What is in it stays the same.
+
+    Args:
+        kind: "group" or "preset"
+        ref: Number or name: "5", "4.12"
+        name: The new name. Left out = no change
+        color: "#FF8000", or the number or name of an appearance of the show, or "none". MA3 colors
+            its pools with appearances, so for a new color one is made (from number 9001 on).
+        dry_run: Only tell what would be changed
+    """
+    return _show(_call("pool.label", changes=not dry_run, kind=kind, ref=ref, name=name or None, color=color or None, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_copy_object(
+    kind: Literal["group", "preset"],
+    source: str,
+    target: str,
+    name: str = "",
+    override: bool = False,
+    allow_live: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """
+    Copy a group or a preset, with its color.
+
+    Args:
+        kind: "group" or "preset"
+        source: Number or name of the original: "5", "4.12"
+        target: Number for the copy: "6", "4.13"
+        name: Name for the copy
+        override: Replace what is in the target. A backup is made, and ma3_undo_change brings it back.
+        allow_live: Replace it although something on stage uses it now
+        dry_run: Only tell what would be done
+    """
+    return _show(_call("pool.copy", changes=not dry_run, kind=kind, source=source, target=target, name=name or None,
+                       override=override, allow_live=allow_live, dry_run=dry_run))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_object(kind: Literal["group", "preset"], ref: str, override: bool = False, dry_run: bool = False) -> str:
+    """
+    Take a group or a preset out of its place. Tells what uses it and stops then.
+
+    It is not lost: it is moved to a slot from 9001 on in the same pool ("moved_to") and called
+    "MCP Backup ...". Cues and recipes that use it follow it there, so the stage never changes, and
+    ma3_undo_change puts it back with all of its links. Only the operator deletes it for good.
+
+    Args:
+        kind: "group" or "preset"
+        ref: Number or name: "5", "4.12"
+        override: Go on although cues, recipes or others use it. Ask the operator first.
+        dry_run: Only tell what uses it
+    """
+    return _show(_call("pool.delete", changes=not dry_run, kind=kind, ref=ref, override=override, dry_run=dry_run))
+
+
+# end groups
+
+
+# =============================================================================
+# Recipes, phasers and MAtricks
+# =============================================================================
+
+# begin recipes
+Spread = Union[float, list[float], Literal["none"], None]
+
+
+def _spread(name: str, value: Spread) -> dict[str, Any]:
+    """The fields of MA3 for one value, or for a range from the first to the last fixture."""
+    if value is None:
+        return {}
+    if value == "none":
+        return {f"{name}FromX": False, f"{name}ToX": False}
+    if isinstance(value, list):
+        if len(value) != 2:
+            raise MA3Error(f"{name.lower()} needs one number or two, [from, to]. Nothing was changed.", code="bad_argument")
+        return {f"{name}FromX": value[0], f"{name}ToX": value[1]}
+    return {f"{name}FromX": value, f"{name}ToX": False}
+
+
+@tool()
+def ma3_get_recipes(cue: Optional[float] = None, sequence: int = 0, part: Optional[int] = None, preset: str = "") -> str:
+    """
+    Show the recipe lines of a cue or of a preset: what makes its values, and what the operator can edit.
+
+    A line is a group, a preset, and how the preset is spread over the group (MAtricks: wings, phase,
+    delay ...). "settings" has the fields that are set on the line, with the names of the console;
+    X, Y and Z are the axes of the selection grid. "makes_nothing" marks a line without a result.
+    "other_values" are values of the cue that were stored without a recipe.
+
+    Args:
+        cue: Cue number. Or use preset.
+        sequence: 0 = selected sequence
+        part: Only this part of the cue
+        preset: Show the lines inside this preset instead, for example "21.2"
+    """
+    if (cue is None) == (not preset):
+        raise MA3Error("Give either a cue or a preset.", code="bad_argument")
+    if cue is None:
+        return _show(_call("recipe.get", preset=preset))
+    return _show(_call("recipe.get", cue=_thousandths(cue), sequence=sequence, part=part))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_recipe(
+    cue: float, group: str = "", preset: str = "", line: int = 0, part: int = 0, sequence: int = 0,
+    speed: Spread = None, phase: Spread = None, delay: Spread = None, fade: Spread = None,
+    wings: Optional[int] = None, groups: Optional[int] = None, blocks: Optional[int] = None, width: Optional[int] = None,
+    matricks: str = "", more: Optional[dict[str, Union[bool, float, str]]] = None, enabled: Optional[bool] = None,
+    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+) -> str:
+    """
+    Add a recipe line to a cue or change one: an effect that the operator can still edit by hand.
+    Creates the cue if needed. The values are made in a copy first, so nothing half done is on stage.
+
+    A wave: a phaser preset (ma3_store_phaser) on a group with phase=[0, 360]. A higher phase comes later, so it
+    runs from the first fixture to the last. From the center out: wings=2, phase=[360, 0]. The order is the
+    selection grid of the group, X in a row. A later line wins over an earlier one. A new line also replaces
+    values of the cue that were stored without a recipe.
+
+    Args:
+        cue, sequence, part: Where. sequence 0 = the selected one
+        line: The line to change (see ma3_get_recipes), 0 = add one, which needs group and preset
+        group: Number or name of a group
+        preset: "21.40" or its name
+        speed: Of a phaser, in BPM. This and the next three: one number, [first, last] fixture, or "none"
+        phase: Degrees
+        delay, fade: Seconds
+        wings, groups, blocks, width: MAtricks on the X axis, 0 = none
+        matricks: Number or name of a MAtricks from the pool, "none" = take it off. Fields of the line win.
+        more: Other fields by their name at the console: {"XShift": 1, "YWings": 2, "PhaseToY": 90}.
+            "none" clears one
+        enabled: Switch the line on or off
+        dry_run: Only check, and show the line as it is now
+        override: Change a cue that you did not read, or that changed since you read it
+        allow_live: Go on although a running sequence would change the stage now
+        backup: Copy the old cue to the sequence "MCP Backup" first
+    """
+    k = _thousandths(cue)
+    fields: dict[str, Any] = {**_spread("Speed", speed), **_spread("Phase", phase), **_spread("Delay", delay), **_spread("Fade", fade)}
+    fields |= {name: v for name, v in {"XWings": wings, "XGroup": groups, "XBlock": blocks, "XWidth": width}.items() if v is not None}
+    fields |= more or {}
+    return _show(_call("recipe.set", changes=not dry_run, cue=k, sequence=sequence, part=part, line=line or None, group=group or None,
+                       preset=preset or None, matricks=matricks or None, set=fields, enabled=enabled, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_recipe(
+    cue: float, line: int, part: int = 0, sequence: int = 0,
+    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+) -> str:
+    """
+    Delete a recipe line of a cue, and the values that it makes. The lines behind it get new numbers.
+    To keep the line without its values, use ma3_set_recipe with enabled=False.
+
+    Args:
+        cue: Cue number
+        line: Number of the line, see ma3_get_recipes
+        part: Cue part, 0 = the main part
+        sequence: 0 = selected sequence
+        dry_run: Only show which line it is
+        override, allow_live, backup: see ma3_set_recipe
+    """
+    k = _thousandths(cue)
+    return _show(_call("recipe.delete", changes=not dry_run, cue=k, sequence=sequence, part=part, line=line, dry_run=dry_run,
+                       seen=connection.seen(k), override=override, allow_live=allow_live, backup=backup))
+
+
+PerStep = Union[float, list[float], None]
+
+
+@tool(changes=True)
+def ma3_store_phaser(
+    preset: str, steps: dict[str, list[float]], speed: Optional[float] = None, name: str = "", relative: bool = False,
+    phase: Optional[dict[str, float]] = None, transition: PerStep = None, width: PerStep = None,
+    accel: PerStep = None, decel: PerStep = None, dry_run: bool = False,
+) -> str:
+    """
+    Store a phaser (an effect) as a new preset, for use in ma3_set_recipe.
+
+    The preset is universal: it works for every fixture with these attributes. Every fixture does the same
+    in it; the recipe spreads the phase over them. An existing preset is never overwritten. The stage does
+    not change. ma3_undo_change moves the preset to the backups; what uses it goes along.
+
+    Args:
+        preset: Where: pool and free number, for example "21.40". Pool 21 takes all attributes.
+        steps: The value of each step, in percent: {"Dimmer": [0, 100]} goes up and down,
+            {"Dimmer": [100, 20, 20]} pulses
+        speed: Beats per minute; the whole phaser takes one beat. The recipe can set another one.
+        name: Name for the preset
+        relative: Add the steps to the value that the fixture has (-100 to 100), for movement
+        phase: Offset per attribute in degrees: {"Tilt": 90} with the same steps for Pan and Tilt is a circle
+        transition: How much of a step is a fade, in percent: 100 = smooth, 0 = jumps. One number, or one per step
+        width: How much of its time a step uses, in percent
+        accel, decel: Soft start and end of a step, in percent
+        dry_run: Only check
+    """
+    unknown = [a for a in phase or {} if a not in steps]
+    if unknown:
+        raise MA3Error(f"phase has {', '.join(unknown)}, but steps does not. Nothing was stored.", code="bad_argument")
+    attributes = [{"attribute": a, "values": values, "phase": (phase or {}).get(a)} for a, values in steps.items()]
+    return _show(_call("phaser.store", changes=not dry_run, preset=preset, attributes=attributes, speed=speed, name=name or None,
+                       relative=relative or None, transition=transition, width=width, accel=accel, decel=decel, dry_run=dry_run))
+
+
+@tool()
+def ma3_list_matricks() -> str:
+    """
+    List the MAtricks in the pool: named ways to spread values over a selection, for ma3_set_recipe.
+    "settings" has the fields that are set, with their names at the console.
+    """
+    return _show(_call("matricks.list"))
+# end recipes
+
+
+# =============================================================================
+# Fixture positions in 3D
+# =============================================================================
+
+# begin positions
+
+
+class Place(BaseModel):
+    """Where some fixtures go. What is not given stays as it is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixtures: str = Field(description='For example "1 Thru 10 + 15" or "Group 5"')
+    x: Optional[float] = Field(default=None, description="Meters, to the right as the audience sees it")
+    y: Optional[float] = Field(default=None, description="Meters, to the back")
+    z: Optional[float] = Field(default=None, description="Meters, up")
+    rot_x: Optional[float] = Field(default=None, description="Degrees. Above 0 the beam goes to the back, below 0 to the audience")
+    rot_y: Optional[float] = Field(default=None, description="Degrees. Above 0 the beam goes to the left as the audience sees it")
+    rot_z: Optional[float] = Field(default=None, description="Degrees, counterclockwise as seen from above")
+
+
+@tool()
+def ma3_get_positions(fixtures: str = "") -> str:
+    """
+    Where fixtures are in the 3D space, and how they are turned.
+
+    "relative_to" names the grouping fixture or truss that fixtures are in, with its own
+    position: theirs are relative to it. "on_stage" is where they really are when it is moved or
+    turned itself. "no_position_yet" lists the fixtures at 0, 0, 0. ma3_look shows it all.
+
+    Args:
+        fixtures: For example "1 Thru 10 + 15" or "Group 5". Empty: all fixtures with an ID
+    """
+    return _show(_call("pos.get", fixtures=fixtures))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_positions(items: list[Place], relative: bool = False, dry_run: bool = False, allow_live: bool = False) -> str:
+    """
+    Move or turn fixtures in the 3D space of the patch.
+
+    This changes the 3D view, not the light, with one exception: fixtures that are aimed by XYZ
+    values or a MArker turn when they are moved. It stops then. Pan and tilt values and presets stay
+    as they are, so in 3D they point somewhere else afterwards. Fixtures in a grouping fixture move
+    along with it. ma3_undo_change takes it back, and so does one Oops.
+
+    A fixture without rotation hangs and points straight down. rot_x=180 stands on the floor and
+    points up. MA3 turns around x first, then around y, then around z.
+
+    Args:
+        items: Fixtures with x, y, z in meters and rot_x, rot_y, rot_z in degrees, for example
+            [{"fixtures": "1 Thru 4", "z": 6}, {"fixtures": "5", "x": -2, "rot_x": -30}]. What is not given stays
+        relative: Move by these amounts instead of to these values
+        dry_run: Only tell what would change
+        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+    """
+    places = [Place.model_validate(item).model_dump(exclude_none=True) for item in items]
+    return _show(_call("pos.set", changes=not dry_run, items=places, relative=relative, dry_run=dry_run, allow_live=allow_live))
+
+
+@tool(changes=True, destructive=True)
+def ma3_arrange_fixtures(
+    fixtures: str,
+    shape: Literal["line", "grid", "circle"],
+    start: Optional[list[float]] = None,
+    end: Optional[list[float]] = None,
+    center: Optional[list[float]] = None,
+    columns: Optional[int] = None,
+    spacing: Optional[list[float]] = None,
+    radius: Optional[float] = None,
+    from_angle: Optional[float] = None,
+    to_angle: Optional[float] = None,
+    upright: bool = False,
+    turn_to_center: bool = False,
+    rot_x: Optional[float] = None,
+    rot_y: Optional[float] = None,
+    rot_z: Optional[float] = None,
+    dry_run: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Place fixtures in a line, a grid or a circle, in the order of the selection.
+
+    Points are [x, y, z] in meters: x to the right as the audience sees it, y to the back, z up. For
+    what it does to the light, see ma3_set_positions. Look at the result with ma3_look.
+
+    Args:
+        fixtures: For example "1 Thru 10" or "Group 5". "10 Thru 1" goes the other way
+        shape: line (start, end), grid (center, columns, spacing) or circle (center, radius)
+        start: Line: where the first fixture is
+        end: Line: where the last fixture is
+        center: Grid and circle: the point in the middle
+        columns: Grid: fixtures per row. A row goes from left to right, the first one is in front (upright: on top)
+        spacing: Grid: [between columns, between rows] in meters. Negative ones turn the order around
+        radius: Circle: in meters
+        from_angle: Circle: where the first fixture is, in degrees. 0 is right, 90 is at the back (upright: on top). Default 0
+        to_angle: Circle: where it ends, for an arc like 0 to 180. Default 360, a full circle
+        upright: Grid and circle: stand like a wall instead of lying flat
+        turn_to_center: Circle: sets rot_z so that a rot_x above 0 tilts the beam to the center. Upright: the beam points at it
+        rot_x: The same rotation for all of them. Without it, the rotation stays
+        rot_y: The same for rot_y
+        rot_z: The same for rot_z
+        dry_run: Only tell what would change
+        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+    """
+    return _show(_call(
+        "pos.arrange", changes=not dry_run, fixtures=fixtures, shape=shape, start=start, end=end, center=center, columns=columns, spacing=spacing,
+        radius=radius, from_angle=from_angle, to_angle=to_angle, upright=upright, turn_to_center=turn_to_center, rot_x=rot_x, rot_y=rot_y,
+        rot_z=rot_z, dry_run=dry_run, allow_live=allow_live))
+
+
+# end positions
+
+
+# =============================================================================
+# The patch: existing fixtures
+# =============================================================================
+
+# begin patch
+
+
+class PatchEdit(BaseModel):
+    """What to change about some fixtures. Everything that is left out stays as it is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixtures: str = Field(description='For example "1 Thru 10 + 15", "Group 5" or "Multipatch 1"')
+    name: Optional[str] = Field(default=None, description='For several fixtures it gets numbers: "Spot" or "Spot 11"')
+    address: Optional[str] = Field(default=None, description=(
+        'universe.address, for example "3.001". Several fixtures follow one after the other from there. "3.001,4.001" is for a fixture with two '
+        'addresses; an empty place keeps that one. "none" unpatches.'))
+    dmx_invert_pan: Optional[bool] = None
+    dmx_invert_tilt: Optional[bool] = None
+    offset_pan: Optional[float] = Field(default=None, description="Degrees, 0 for none")
+    offset_tilt: Optional[float] = Field(default=None, description="Degrees, 0 for none")
+    encoder_invert_pan: Optional[bool] = Field(default=None, description="Only how the encoder turns, not the output")
+    encoder_invert_tilt: Optional[bool] = Field(default=None, description="Only how the encoder turns, not the output")
+    invert_3d_pan: Optional[bool] = Field(default=None, description="Only the 3D view")
+    invert_3d_tilt: Optional[bool] = Field(default=None, description="Only the 3D view")
+    note: Optional[str] = Field(default=None, description='"" removes it')
+
+
+@tool()
+def ma3_get_patch(fixtures: str = "", universe: Optional[int] = None) -> str:
+    """
+    Read the patch: names, types, DMX addresses, inverts, offsets, layers, classes and notes.
+
+    Without arguments you get an overview: how full each universe is, which fixtures have no
+    address, and which use the same addresses ("conflicts").
+
+    Args:
+        fixtures: "1 Thru 10 + 15", "Group 5" or "Multipatch 1 Thru 4": all patch data of
+            these. "channels" is how many DMX channels one needs. A list there, and an address
+            like "3.001,4.001", is a fixture with several DMX addresses.
+        universe: What is used and what is free in this universe
+    """
+    return _show(_call("patch.read", fixtures=fixtures, universe=universe))
+
+
+@tool()
+def ma3_find_addresses(fixtures: str = "", channels: Optional[int] = None, amount: int = 1, universe: int = 1) -> str:
+    """
+    Find the next free DMX addresses where fixtures fit one after the other.
+
+    "address" is what ma3_set_patch needs for them. No fixture is split over two universes.
+
+    Args:
+        fixtures: Fixtures of the show that need a new place, for example "1 Thru 10". Their
+            own addresses count as free.
+        channels: Instead of fixtures: how many DMX channels one fixture needs
+        amount: With channels: how many fixtures
+        universe: Start looking in this universe
+    """
+    if bool(fixtures.strip()) == (channels is not None):
+        raise MA3Error("Give either fixtures or channels.", code="bad_argument")
+    return _show(_call("patch.find", fixtures=fixtures, channels=channels, amount=amount, universe=universe))
+
+
+@tool(changes=True, destructive=True)
+def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+    """
+    Change the patch of fixtures that exist: name, note, DMX address, inverts and offsets.
+
+    Addresses, dmx_invert_... and offset_... change the DMX output at once, so the operator has
+    to unlock them at the console first (MCP_SETUP). Use dry_run=True before that: it shows
+    what would change, which addresses are taken, and which fixtures are in use on stage now.
+    All items are done at the same moment, so two fixtures can swap their addresses in one
+    call. ma3_undo_change takes the call back.
+
+    Args:
+        items: One entry for each group of fixtures, for example
+            [{"fixtures": "1 Thru 4", "address": "3.001"}, {"fixtures": "7", "name": "Front",
+            "dmx_invert_pan": true}]. Only what is given changes. Several fixtures get addresses
+            one after the other, each with the room it needs. One that does not fit into the
+            rest of a universe starts the next one. address="none" unpatches.
+        dry_run: Only tell what would happen
+        override: Also use addresses that another fixture has. Both then follow the same DMX
+            channels. Ask the operator first.
+        allow_live: Also change fixtures that a cue or a programmer is controlling now. They can
+            jump or go dark. Ask the operator first.
+    """
+    return _show(_call("patch.set", changes=not dry_run, items=[item.model_dump(exclude_none=True) for item in items],
+                       dry_run=dry_run, override=override, allow_live=allow_live))
+
+
+# end patch
+
+
+# =============================================================================
+# The patch: adding and deleting fixtures
+# =============================================================================
+
+# begin fixtures
+
+
+@tool()
+def ma3_list_fixture_types(search: str = "") -> str:
+    """
+    List the fixture types of the show: number, name, manufacturer, modes with the number of DMX
+    addresses, and how many fixtures use each. ma3_add_fixtures can add these.
+
+    Args:
+        search: Also look for files in the fixture library whose name contains this, for example
+            "aura". They are in "library" and can be imported with ma3_import_fixture_type
+    """
+    return _show(_call("fixtures.types", search=search or None))
+
+
+@tool(changes=True)
+def ma3_import_fixture_type(
+    file: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, save_show: bool = True
+) -> str:
+    """
+    Get a fixture type from the library of the console into the show, to add fixtures of it.
+
+    Needs the setup permission of the operator, like every change of the patch. For a moment the
+    patch is locked for everybody else. ma3_undo_change takes the type out again if no fixture
+    uses it.
+
+    Args:
+        file: Name of the file, from ma3_list_fixture_types(search="...")
+        dry_run: Only tell whether it would work. Needs no permission
+        override: Import it although the show has this fixture type already
+        allow_live: Go on although there are values in a programmer, see ma3_add_fixtures
+        save_show: Save the show under its name first (the default). MA3 keeps the file from
+            before that in its backups
+    """
+    return _show(_call("fixtures.import", changes=not dry_run, file=file, dry_run=dry_run, override=override,
+                       allow_live=allow_live, save_show=save_show))
+
+
+@tool(changes=True)
+def ma3_add_fixtures(
+    type: str,
+    amount: int,
+    first_id: int,
+    address: str = "",
+    mode: str = "",
+    name: str = "",
+    layer: str = "",
+    class_name: str = "",
+    dry_run: bool = False,
+    allow_live: bool = False,
+    save_show: bool = True,
+) -> str:
+    """
+    Add new fixtures to the patch, for example 12 spots from ID 101 on, starting at universe 3.
+
+    Checks first that the fixture IDs and the DMX addresses are free, and never replaces
+    anything. All fixtures are read back. They are at the origin in 3D and in no group. Needs the
+    setup permission of the operator. Nobody may have the patch menu open. Use dry_run=True first
+    and show the operator the list. ma3_undo_change deletes these fixtures again, as long as
+    nobody has used or changed them.
+
+    Args:
+        type: Fixture type of the show, by its name or number, see ma3_list_fixture_types
+        amount: How many, 1 to 200
+        first_id: Fixture ID of the first one. The others follow
+        address: "3.001" = exactly from there on, one after the other. "3" = the first place from
+            universe 3 on where all of them fit. Empty = without an address
+        mode: Name or number of the mode. Only needed when the type has several
+        name: Name of the first one. A number at its end counts up: "Spot 1". Empty = type and ID
+        layer: Layer for them. It has to exist
+        class_name: Class for them. It has to exist
+        dry_run: Only tell what would be added. Needs no permission
+        allow_live: Go on although there are values in the programmer of somebody. When the patch
+            changes, MA3 can activate more of these values, and the next store takes that along
+        save_show: Save the show under its name first (the default). MA3 keeps the file from
+            before that in its backups
+    """
+    return _show(_call("fixtures.add", changes=not dry_run, type=type, amount=amount, first_id=first_id, address=address or None,
+                       mode=mode or None, name=name or None, layer=layer or None, dry_run=dry_run, allow_live=allow_live,
+                       save_show=save_show, **{"class": class_name or None}))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_fixtures(
+    fixtures: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, save_show: bool = True
+) -> str:
+    """
+    Delete fixtures from the patch, with everything that was programmed for them.
+
+    There is NO UNDO: MA3 cannot bring a deleted fixture back, not even with Oops, and adding it
+    again does not bring its values back. The only way back is to load the show file that is
+    saved right before. Always use dry_run=True first and show the operator "used_by": the
+    groups, presets, sequences, worlds and layouts that lose these fixtures. Needs the setup
+    permission of the operator. Nobody may have the patch menu open.
+
+    Args:
+        fixtures: Whole fixtures, for example "101 Thru 112 + 115" or "Group 5". At most 200
+        dry_run: Only tell what would be deleted and what uses it. Needs no permission
+        override: Delete them although something uses them, or although there are other fixtures
+            inside them. Ask the operator first
+        allow_live: Delete them although something is on stage from them now, or although there
+            are values in the programmer of somebody, see ma3_add_fixtures
+        save_show: Save the show under its name first (the default). Without that there is no way back
+    """
+    try:
+        return _show(_call("fixtures.delete", changes=not dry_run, fixtures=fixtures, dry_run=dry_run, override=override,
+                           allow_live=allow_live, save_show=save_show))
+    finally:
+        if not dry_run:
+            connection.forget_all()  # the channels have other numbers now, also when only some fixtures are gone
+
+
+# end fixtures
+
+
+# =============================================================================
+# Sequences and the order of cues
+# =============================================================================
+
+# begin sequences
+def _cue_ranges(cues: float | str) -> list[list[int]]:
+    """"1 + 3 Thru 5 + 8 Thru" -> [[1000, 1000], [3000, 5000], [8000]]"""
+    ranges = []
+    for piece in str(cues).split("+"):
+        m = re.fullmatch(r"\s*(?:cue\s+)?(\d+(?:\.\d+)?)(?:\s*(thru)\s*(\d+(?:\.\d+)?)?)?\s*", piece, re.I)
+        if not m:
+            raise MA3Error(f'"{cues}" does not name any cues. Examples: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on).', code="bad_argument")
+        first = _thousandths(float(m[1]))
+        ranges.append([first] if m[2] and not m[3] else [first, _thousandths(float(m[3] or m[1]))])
+    return ranges
+
+
+@tool(changes=True, destructive=True)
+def ma3_move_cues(
+    cues: float | str,
+    to: float,
+    step: Optional[float] = None,
+    sequence: int = 0,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Move cues to other places in their sequence, or give them other numbers.
+
+    Everything in the cues stays as it is. In a new order other values track into the cues
+    behind the old and the new place: "tracks_into" lists the cues that look different then, by
+    their new numbers. Renumbering in the same order changes no look. Stops when a cue that is
+    not moved has one of the new numbers, also with override. Commands in macros and cues that
+    name the old numbers are listed in "named_in_commands", but not changed.
+
+    Args:
+        cues: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on)
+        to: New number of the first of these cues
+        step: Distance between the new numbers: cues "1 Thru", to 5, step 5 makes 5, 10, 15 ...
+            Left out: the cues keep their distances
+        sequence: 0 = selected sequence
+        dry_run: Only show the new numbers and which cues would look different
+        override: Move cues that changed since you read them, or that you did not read
+        allow_live: Go on although a running sequence would change the stage now, or would go on
+            to another cue next
+    """
+    ranges = _cue_ranges(cues)
+    return _show(_call("cues.move", changes=not dry_run, cues=ranges, to=_thousandths(to), step=None if step is None else _thousandths(step),
+                       sequence=sequence, dry_run=dry_run, override=override, allow_live=allow_live, seen=connection.seen_within(ranges)))
+
+
+@tool(changes=True, destructive=True)
+def ma3_copy_cues(
+    cues: float | str,
+    to: float,
+    step: Optional[float] = None,
+    from_sequence: int = 0,
+    to_sequence: Optional[int] = None,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Copy cues with their parts, presets, times and triggers, also into another sequence.
+
+    Copies what is stored in the cues, not what tracks into them. So a copy can look different
+    at its new place. "tracks_into" lists the cues there that look different afterwards.
+
+    Args:
+        cues: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on)
+        to: Number of the first copy
+        step: Distance between the numbers of the copies. Left out: the distances of the cues
+        from_sequence: 0 = selected sequence
+        to_sequence: Left out = the same sequence. It has to exist, see ma3_create_sequence
+        dry_run: Only show the numbers and which cues would look different
+        override: Replace cues that have these numbers already. They go to the sequence
+            "MCP Backup", and ma3_undo_change brings them back
+        allow_live: Go on although a running sequence would change the stage now, or would go on
+            to another cue next
+    """
+    return _show(_call("cues.copy", changes=not dry_run, cues=_cue_ranges(cues), to=_thousandths(to), step=None if step is None else _thousandths(step),
+                       sequence=from_sequence, to_sequence=to_sequence, dry_run=dry_run, override=override, allow_live=allow_live))
+
+
+@tool(changes=True)
+def ma3_create_sequence(
+    sequence: int = 0,
+    name: str = "",
+    copy_from: Optional[int] = None,
+    settings: Optional[dict[str, str | bool | int]] = None,
+    dry_run: bool = False,
+) -> str:
+    """
+    Create an empty sequence, or a copy of another one with all cues and settings.
+
+    Never touches a sequence that exists. It is on no executor, see ma3_assign_to_executor.
+
+    Args:
+        sequence: Number, 0 = the next one behind the last sequence
+        name: Has to be a new one, because MA3 changes a name that exists already
+        copy_from: Number of the sequence to copy. Left out = an empty one
+        settings: Like in ma3_set_sequence, for example {"tracking": false}
+        dry_run: Only tell the number and what would be created
+    """
+    return _show(_call("seq.create", changes=not dry_run, sequence=sequence, name=name or None, copy_from=copy_from, settings=settings or None, dry_run=dry_run))
+
+
+@tool(changes=True)
+def ma3_set_sequence(
+    sequence: int = 0,
+    name: str = "",
+    settings: Optional[dict[str, str | bool | int]] = None,
+    dry_run: bool = False,
+    allow_live: bool = False,
+) -> str:
+    """
+    Change the name and the settings of a sequence. Shows them all with dry_run=True alone.
+
+    Settings, most of them true or false: tracking, wrap_around, release_first_cue,
+    restart_mode ("First Cue", "Current Cue", "Next Cue"), off_when_overridden, auto_start,
+    auto_stop, auto_fix, auto_stomp, master_go ("None", "Go", "On", "Top"), priority ("Super",
+    "Swap", "HTP", "Highest", "High", "LTP", "Low", "Lowest"), soft_ltp, swap_protect,
+    kill_protect, speed_master and rate_master ("Speed1", "None"), playback_master
+    ("Playback1", "None"), speed_scale, rate_scale ("One", "Mul2", "Div2"), speed_from_rate,
+    use_executor_time, include_link_last_go, xfade_mode ("AB", "Split"), xfade_reload,
+    cue_command, mib, mib_mode, auto_prepos, prefer_cue_appearance, note.
+
+    Args:
+        sequence: 0 = selected sequence
+        name: New name. Empty = no change
+        settings: For example {"wrap_around": false, "priority": "High"}
+        dry_run: Only show what would change. Without name and settings: all settings as they are
+            now, with their possible values
+        allow_live: Go on although the sequence is running and the setting counts at once
+    """
+    return _show(_call("seq.set", changes=not dry_run, sequence=sequence, name=name or None, settings=settings or None, dry_run=dry_run, allow_live=allow_live))
+
+
+@tool(changes=True, destructive=True)
+def ma3_delete_sequence(sequence: int, dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+    """
+    Delete a sequence with all its cues.
+
+    A complete copy stays at a number from 9900 on. ma3_undo_change brings the sequence back from
+    it and puts it on its executors again, but in default size, with default buttons and faders,
+    and does not start it.
+
+    Args:
+        sequence: Its number. Here 0 does not work
+        dry_run: Only show what is in it and what uses it
+        override: Delete it although it is on an executor or used elsewhere, or although you did
+            not read its cues or they changed since then
+        allow_live: Delete it although it is running. That switches it off
+    """
+    return _show(_call("seq.delete", changes=not dry_run, sequence=sequence, dry_run=dry_run, override=override, allow_live=allow_live,
+                       seen=connection.seen_within([[1]], sequence)))
+# end sequences
+
+
+# =============================================================================
+# Cloning
+# =============================================================================
+
+# begin clone
+@tool(changes=True, destructive=True)
+def ma3_clone(
+    source: str,
+    target: str,
+    scope: str = "",
+    mode: Literal["MergeLowPriority", "MergeHighPriority", "Overwrite"] = "MergeLowPriority",
+    no_dependencies: bool = False,
+    dry_run: bool = False,
+    override: bool = False,
+    allow_live: bool = False,
+    save_show: bool = True,
+) -> str:
+    """
+    Clone: give fixtures the same programming as others, in groups, worlds, presets and cues.
+
+    Needs the setup permission, except for dry_run. Always do a dry_run first and show the
+    operator its "pairs" and counts: add, replace, remove, and keep (what the target has and keeps).
+
+    Args:
+        source: The fixtures to copy from, as "101 Thru 108" or "Group 5". IDs of whole fixtures or groups
+        target: The fixtures that get it, none of them in source. Paired in the order written. When there
+            are more targets than sources, it starts again with the first source
+        scope: "" = everything in the data pool. Or only "Sequence 1 Thru 5 + 8", "Sequence 9 Cue 2",
+            "Preset 4 + Preset 2.1", "Group 3", "World 2"
+        mode: MergeLowPriority keeps what the target has, MergeHighPriority replaces it where the source
+            has something, Overwrite makes the target exactly like the source: it also leaves
+            cues, presets and groups that the source is not in
+        no_dependencies: With a scope, MA3 also clones in the presets and groups that its cues use.
+            True leaves them alone
+        dry_run: Only tell what would happen
+        override: Allow replacing and removing what the target has
+        allow_live: Allow changing what is on stage now. Only if the operator agrees
+        save_show: Save the show file first, the safest way back
+    """
+    return _show(_call("clone.run", changes=not dry_run, source=source, target=target, scope=scope, mode=mode, no_dependencies=no_dependencies,
+                       dry_run=dry_run, override=override, allow_live=allow_live, save_show=save_show))
+# end clone
 
 
 # =============================================================================

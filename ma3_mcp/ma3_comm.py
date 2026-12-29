@@ -302,9 +302,18 @@ class Connection:
             if first <= cue <= last and cue not in cues:
                 by_sequence.pop(str(sequence), None)
 
+    def forget_all(self) -> None:
+        """The patch was changed: the fingerprints name channels by numbers that can belong to others now."""
+        self._seen.clear()
+
     def seen(self, cue: int) -> dict[str, dict[str, str]]:
         """Fingerprints of this cue number, by sequence. The plugin knows which sequence it is."""
         return self._seen.get(cue, {})
+
+    def seen_within(self, ranges: list[list[int]], sequence: Optional[int] = None) -> dict[str, dict[str, dict[str, str]]]:
+        """The same for all cues in these ranges, [first, last] or [first] for all behind it: {cue: fingerprints by sequence}"""
+        return {str(cue): seen for cue, seen in self._seen.items()
+                if (str(sequence) in seen if sequence else seen) and any(r[0] <= cue <= (r[1:] or [cue])[0] for r in ranges)}
 
     # -- requests --
 

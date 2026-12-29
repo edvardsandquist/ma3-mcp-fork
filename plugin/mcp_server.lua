@@ -35,13 +35,18 @@ when other users have the profile of theirs. When nobody works as one of those u
 
   SetGlobalVariable "MCP_SHARED_PROFILE" "yes"
 
+Changes that reach the whole rig or the whole show (addresses, adding and deleting fixtures,
+cloning) need a second permission next to the mode. It ends when the plugin is started:
+
+  SetGlobalVariable "MCP_SETUP" "yes"
+
 Runs with Lua 5.4 and 5.5, written for grandMA3 2.5.
 Original plugin: https://github.com/Pahegi/ma3-mcp
 SPDX-License-Identifier: AGPL-3.0-or-later
 ================================================================================
 --]]
 
-local VERSION = "3.1.0"
+local VERSION = "3.2.0"
 local PROTOCOL = 2
 
 local POLL_SECONDS = 0.1        -- how often the command file is read
@@ -410,6 +415,33 @@ do
     end
 end
 
+-- A second permission, for what reaches the whole rig or the whole show: addresses, the patch, cloning.
+-- The mode counts as well. The operator gives it for the time of the setup, and never the agent.
+local Setup = {}
+do
+    local VARIABLE = "MCP_SETUP"
+
+    function Setup.allowed()
+        local ok, v = pcall(function() return GetVar(GlobalVars(), VARIABLE) end)
+        return ok and lower(trim(v or "")) == "yes"
+    end
+
+    -- From here on this request needs the permission. Ctx:check looks again before every command.
+    function Setup.require(ctx, what)
+        ctx.setup = what or ctx.setup
+        if Setup.allowed() then return end
+        fail("locked", "The operator has not unlocked changes to the whole rig, so " .. tostring(ctx.setup)
+            .. " was not run. Only the person at the console can change this: SetGlobalVariable \"" .. VARIABLE .. "\" \"yes\".",
+            { mode = Mode.get(), needs = "setup" })
+    end
+
+    -- It never outlasts the start of the plugin: it is saved with the show file.
+    function Setup.reset()
+        if Setup.allowed() then pcall(function() SetVar(GlobalVars(), VARIABLE, "no") end) end
+        if Setup.allowed() then pcall(function() Cmd('SetGlobalVariable "' .. VARIABLE .. '" "no"') end) end
+    end
+end
+
 
 -- =============================================================================
 -- ONE STATION, ONE USER
@@ -730,6 +762,7 @@ do
                 .. "\", so I stopped. Read what you want to change again before you go on.")
         end
         Mode.require(self.level, "the rest of this")
+        if self.setup then Setup.require(self) end
     end
 
     -- Waits until test() is true. Returns whether it became true.
@@ -1520,6 +1553,24 @@ do
         return terms
     end
 
+    -- The fixtures and cells of a group in the order in which it selects them, as { { sf = 12 } }, or nil when it cannot
+    -- be read. MA3 lists them by their patch index, and only the grid tells the order.
+    function Selection.members(h)
+        local list, data = {}, Obj.get(h, "SelectionData")
+        if type(data) ~= "table" then return nil end
+        for i, f in ipairs(data) do
+            local g = type(f.grid) == "table" and f.grid or {}
+            if tonumber(f.sf_index) then
+                list[#list + 1] = { sf = math.floor(tonumber(f.sf_index)), tonumber(g.z) or 0, tonumber(g.y) or 0, tonumber(g.x) or 0, i }
+            end
+        end
+        table.sort(list, function(a, b)
+            for n = 1, 4 do if a[n] ~= b[n] then return a[n] < b[n] end end
+            return false
+        end)
+        return list
+    end
+
     -- Fixtures and groups that are named one by one have to exist. Fixture numbers are looked up
     -- in another way, because asking for a cell that does not exist freezes the console, see Obj.at.
     function Selection.verify(terms)
@@ -2066,12 +2117,20 @@ do
         return Hash.text(hash)
     end
 
+    -- MA3 works out Color1 and the like for values that come from a preset, and does so again for every cue that is linked to
+    -- one that was touched. That is no change of the cue.
+    function Cue.workedOut(ctx, ui, v)
+        return v.link ~= nil and (Channel.info(ctx, math.floor(ui)).attribute or ""):find("^Color%d+$") ~= nil
+    end
+
     function Cue.valuesPrint(ctx, parts)
         local hash = Hash.new()
         for _, p in ipairs(parts) do
-            Hash.add(hash, "part " .. p.no .. (p.own and " own" or "") .. (p.readable and "" or " unreadable") .. "\n")
+            if p.recipes == nil and p.h then p.recipes = Cue.recipes(ctx, p.h) or false end
+            Hash.add(hash, "part " .. p.no .. (p.own and " own" or "") .. (p.readable and "" or " unreadable")
+                .. (p.recipes and " " .. p.recipes or "") .. "\n")
             for _, ui in ipairs(sortedKeys(p.rows)) do
-                Hash.add(hash, ui .. " " .. Value.canon(p.rows[ui]) .. "\n")
+                if not Cue.workedOut(ctx, ui, p.rows[ui]) then Hash.add(hash, ui .. " " .. Value.canon(p.rows[ui]) .. "\n") end
                 ctx:work(1)
             end
         end
@@ -3152,8 +3211,8 @@ do
         for i = #order, 1, -1 do
             local list, e = versions[order[i]], nil
             local wanted = not id or order[i] == id
-            for _, v in ipairs(list) do -- on the way back to a change only the undos matter
-                wanted = wanted or type(v) == "table" or v:find('"undo_of"', 1, true) ~= nil
+            for _, v in ipairs(list) do -- on the way back to a change only the undos matter, and what gives cues other numbers
+                wanted = wanted or type(v) == "table" or v:find('"undo_of"', 1, true) ~= nil or v:find('"kind":"order"', 1, true) ~= nil or v:find('"kind":"sequence"', 1, true) ~= nil
             end
             if wanted then
                 for j = #list, 1, -1 do -- a line can be damaged
@@ -3817,8 +3876,19 @@ end
 
 -- Before a cue is overwritten, merged into or deleted, it is copied to the sequence
 -- "MCP Backup". Nothing is changed when the copy is not the same as the original.
-local Backup = {}
+local Backup = { OBJECT = "MCP Backup", FIRST = 9001, LAST = 9999, COPY = BACKUP_SEQUENCE_NAME .. " of " }
 do
+    -- Whether a sequence with this name holds backups: of cues, or of a whole sequence.
+    function Backup.named(name)
+        return name == BACKUP_SEQUENCE_NAME or (name or ""):sub(1, #Backup.COPY) == Backup.COPY
+    end
+
+    -- Whether a group or a preset is a backup.
+    function Backup.object(h)
+        local no = Obj.no(h)
+        return no ~= nil and no >= Backup.FIRST and no <= Backup.LAST and (Obj.name(h) or ""):sub(1, #Backup.OBJECT) == Backup.OBJECT
+    end
+
     function Backup.sequence(ctx)
         for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
             if Obj.name(h) == BACKUP_SEQUENCE_NAME then return { no = Obj.no(h), h = h, name = BACKUP_SEQUENCE_NAME } end
@@ -3844,6 +3914,7 @@ do
         if not b then fail("backup_failed", "The backup sequence could not be created. Your cues were not changed.") end
         return b
     end
+    Backup.ready = ready
 
     -- Copies the cue and checks the copy. Returns { sequence, cue, of, print }, or nil when there
     -- was nothing to copy. Not from inside Preview.
@@ -4112,6 +4183,167 @@ end
 
 
 -- =============================================================================
+-- OTHER OBJECTS THAN CUES
+-- =============================================================================
+
+-- Changes to properties of fixtures, groups, presets, sequences and so on, with a line in the change
+-- log and an undo. Cues have their own way, see Edit.
+--
+-- On onPC 2.5.1 the command Set X Property "P" "v" is one step for Oops. Handle:Set changes the same
+-- property, but Oops does not know about it.
+local Thing = {}
+do
+    -- Properties as the console shows them where they can be edited: { PosX = "-2.800" }
+    function Thing.read(h, names)
+        local out = {}
+        for _, name in ipairs(names) do out[name] = Obj.text(h, name) or "" end
+        return out
+    end
+
+    -- "2.5" and "2.500" and "   2.50" are the same, but not as names.
+    function Thing.same(a, b, property)
+        a, b = trim(a or ""), trim(b or "")
+        local x, y = tonumber(a), tonumber(b)
+        if x and y and property ~= "Name" then return math.abs(x - y) <= 0.0051 end
+        return a == b
+    end
+
+    -- Sets one property with a command and reads it back.
+    --   address: "Fixture 41";  value: what a person would type
+    function Thing.set(ctx, address, h, name, value)
+        value = tostring(value)
+        if value:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in \"" .. name .. "\".") end
+        ctx:cmd("Set " .. address .. ' Property "' .. name .. '" "' .. value .. '"', true)
+        local now = Obj.text(h, name) or ""
+        if not Thing.same(now, value, name) then
+            fail("not_applied", "MA3 said OK, but " .. name .. " of " .. address .. " is \"" .. now .. "\" and not \"" .. value .. "\".")
+        end
+        return now
+    end
+
+    -- Makes one change: one step for Oops, one entry in the change log, also when it fails in the middle.
+    --   entry: { kind =, summary =, items = }   run(entry) does the work and can add to the entry
+    function Thing.change(ctx, entry, run)
+        ctx:openUndo("MCP: " .. tostring(entry.summary):sub(1, 60))
+        Log.begin(ctx, entry)
+        local ok, result = pcall(run, entry)
+        ctx.cleaning = true -- only the log and the answer are missing
+        Log.close(ctx, entry, ok, result)
+        return result, entry.id
+    end
+
+    -- Changes with kind "props" can be undone as they are. Their items are
+    --   { address = "Fixture 41", before = { PosX = "-2.800" }, after = { PosX = "2.500" } }
+    -- An item without "after" was not reached any more. Set it as soon as the values are in.
+    --   items: { { address =, h =, values = { PosX = 2.5 } } };  more: other fields for the entry
+    function Thing.setAll(ctx, summary, items, more)
+        local entry = { kind = "props", summary = summary, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        for i, item in ipairs(items) do
+            local names = {}
+            for name in pairs(item.values) do names[#names + 1] = name end
+            table.sort(names)
+            item.names = names
+            entry.items[i] = { address = item.address, name = Obj.name(item.h), before = Thing.read(item.h, names) }
+        end
+        local _, id = Thing.change(ctx, entry, function()
+            for i, item in ipairs(items) do
+                for _, name in ipairs(item.names) do
+                    Thing.set(ctx, item.address, item.h, name, item.values[name])
+                    entry.items[i].after = entry.items[i].after or {}
+                    entry.items[i].after[name] = Obj.text(item.h, name) or ""
+                end
+                ctx:work(20)
+            end
+        end)
+        return entry, id
+    end
+
+    -- While somebody has the patch menu open, MA3 works on a copy of the patch. Changes from another
+    -- station are refused then, and those from the same station are lost when it is closed.
+    function Thing.patchOpen()
+        local ok, data = pcall(ShowData)
+        for _, c in ipairs(ok and data and Obj.children(data) or {}) do
+            if Obj.name(c) == "Patch" and #Obj.children(c) > 0 then
+                return "Somebody has the patch menu open, so changes to the patch would be refused or lost. Nothing was changed. Ask the operator to close it."
+            end
+        end
+        return nil
+    end
+
+    -- For an undo that has nothing to do: it would count as done, and the change could never be undone later.
+    function Thing.nothingLeft(problem)
+        fail("cannot_undo", problem and "There is nothing left to undo: " .. problem:match("^[^:]*: (.-)%. Nothing was undone") .. "." or
+            "Everything is as it was before this change already, so there is nothing to undo.")
+    end
+
+    -- How each kind of change is undone: Thing.undo[kind] = function(ctx, change, a) return result end
+    -- ma3_undo_change has made sure that it was not undone before. The function does everything else:
+    -- a.dry_run, stopping with fail("changed", ...) when somebody changed the same since then unless
+    -- a.override, and an entry of its own with undo_of = change.id, of a kind that can be undone too.
+    Thing.undo = {}
+
+    Thing.undo.props = function(ctx, change, a)
+        if change.setup then Setup.require(ctx, "the undo of a change to the rig") end
+        local items, does, newer = {}, Json.array({}), {}
+        for _, item in ipairs(change.items or {}) do
+            local after, unsure = item.after or {}, change.state == "started" -- it was interrupted, and nobody noted how far it came
+            local h = (item.after or unsure) and Obj.at(item.address)
+            if (item.after or unsure) and not h then
+                newer[#newer + 1] = item.address .. " does not exist any more"
+            elseif h then
+                local values, any = {}, false
+                for name, was in pairs(item.before) do
+                    if unsure and not after[name] then
+                        local now = Obj.text(h, name) or ""
+                        if not Thing.same(now, was, name) then
+                            newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now, and this change was interrupted, so I cannot tell who did that"
+                            values[name], any = was, true
+                        end
+                    elseif after[name] then
+                        local now = Obj.text(h, name) or ""
+                        if not Thing.same(now, item.after[name], name) and not Thing.same(now, was, name) then
+                            newer[#newer + 1] = name .. " of " .. item.address .. " is \"" .. now .. "\" now"
+                        end
+                        if not Thing.same(now, was, name) then values[name], any = was, true end
+                    end
+                end
+                if any then
+                    items[#items + 1] = { address = item.address, h = h, values = values }
+                    does[#does + 1] = "put back " .. table.concat((function() local t = {} for n, v in pairs(values) do t[#t + 1] = n .. " \"" .. v .. "\"" end table.sort(t) return t end)(), ", ") .. " of " .. item.address
+                end
+            end
+        end
+        local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
+            .. ". Nothing was undone. To lose the newer values, use override=True." or nil
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and problem or nil } end
+        if problem and not a.override then fail("changed", problem) end
+        if #items == 0 then Thing.nothingLeft(problem) end
+        local again = tostring(change.summary):match("^Undid: (.*)$")
+        local _, id = Thing.setAll(ctx, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""), items,
+            { undo_of = change.id, setup = change.setup, kind = change.kind })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    -- Saves the show under its own name, before something that Oops may not take back. MA3 keeps the
+    -- file from before that in its folder "backups". The trap: without the name in quotes MA3 takes the option
+    -- for one. It saves a new show "NoConfirmation" and goes on working in that.
+    function Thing.saveShow(ctx)
+        local show = Station.network("ShowFile")
+        if not show or trim(show) == "" or tostring(show):find('["$]') then
+            fail("not_saved", "The show has no name that I can save it under (" .. tostring(show) .. "). Save it at the console first. Nothing was changed.")
+        end
+        ctx:cmd('SaveShow "' .. show .. '" /NoConfirmation')
+        ctx:waitFor(10, function()
+            local ok, need = pcall(NeedShowSave)
+            return ok and need == false
+        end)
+        ctx:pause(0.5)
+    end
+end
+
+
+-- =============================================================================
 -- OPERATIONS
 -- =============================================================================
 
@@ -4233,7 +4465,7 @@ operation("status", "off", "the status", function(ctx)
         mode = mode, showfile = Station.network("ShowFile"), environment = Prog.environment(),
         user = Station.user(), station = Station.network("HostName"),
         ignored_at_start = G.ignoredAtStart, last_change = G.lastChange, live_programmer = lease,
-        requests = G.requests, folder = Files.dir,
+        requests = G.requests, folder = Files.dir, setup_unlocked = Setup.allowed(),
     }
     if Preview.journal() then
         out.needs_recovery = G.needsRecovery or "an edit was interrupted"
@@ -5427,7 +5659,7 @@ local function withoutOthers(ctx, now, was, mine, fields)
         for ui, v in pairs(old) do
             if not p.rows[ui] and not mine(p.no, ui) then rows[ui], others = v, true end
         end
-        parts[i] = { no = p.no, rows = rows, own = p.own, readable = p.readable, count = countKeys(rows) }
+        parts[i] = { no = p.no, rows = rows, own = p.own, readable = p.readable, recipes = p.recipes, count = countKeys(rows) }
         ctx:work(p.count)
     end
     for _, p in pairs(before) do parts[#parts + 1], others = p, true end
@@ -6485,7 +6717,8 @@ local function planUndo(ctx, seq, change, t, override)
                 step.does[#step.does + 1] = snap and "take all values out of " .. name .. ", which had none" or "create " .. name .. " again, without values"
             elseif t.backup then
                 problem("no_backup", "The backup of " .. name .. " (sequence " .. t.backup.sequence .. " cue " .. cueText(t.backup.cue)
-                    .. ") is gone or was changed, so the cue cannot be put back.")
+                    .. ") is gone or was changed, so the cue cannot be put back. It also changes together with a group or preset that it uses: "
+                    .. "when one of them was changed or deleted later, undo that first.")
             else
                 problem("no_backup", "There is no backup of " .. name .. " from before this change, so it cannot be put back.")
             end
@@ -6666,6 +6899,13 @@ local function doUndo(ctx, seq, step, touched, allowLive)
         if there and not change(function() ctx:cmd("Delete " .. Cue.address(seq, k, no) .. " /NoConfirmation", true) end) then
             fail("changed", "Cue " .. cueText(k) .. " was deleted by someone else while I was putting it back.")
         end
+    end
+    -- MA3 drops what a recipe makes from the copy of a part as long as another part of the cue makes the same.
+    if step.source == "backup" and #snap.parts > 0 and snap.print.values ~= t.before.print.values then
+        local from = { no = t.backup.sequence, h = Seq.find(ctx, t.backup.sequence) }
+        local source, recipes = Cue.find(from, t.backup.cue), false
+        for _, p in ipairs(source and Cue.parts(source) or {}) do recipes = recipes or Cue.recipes(ctx, p.h) ~= nil end
+        if recipes then change(function() copyCue(ctx, Cue.address(from, t.backup.cue), source, address, true, true) end, source) end
     end
     if next(fieldNames(step.wanted, fieldsOf(snap.props))) ~= nil then
         watched(function() putFields(ctx, seq, k, step.wanted) end)
@@ -6916,9 +7156,11 @@ operation("change.undo", "program", "the undo", function(ctx, a)
     -- An undo that could not take everything out of other cues goes on there when it is asked for again.
     local rest = change.undone_by and Log.find(ctx, change.undone_by)
     if rest and not rest.to_take_back then fail("already_undone", "Change " .. change.id .. " was undone already, by change " .. change.undone_by .. ".") end
+    if Thing.undo[change.kind] then return Thing.undo[change.kind](ctx, change, a) end
     local t = change.kind == "cue" and type(change.targets) == "table" and change.targets[1]
-    if not t then fail("cannot_undo", "Only changes to cues can be undone here. This one was: " .. tostring(change.summary) .. ".") end
+    if not t then fail("cannot_undo", "This kind of change cannot be undone here. It was: " .. tostring(change.summary) .. ".") end
     local seq = Seq.resolve(ctx, change.sequence)
+    Thing.moved(ctx, change, seq)
     checkEditable(seq, t.k)
     local step
     if rest then
@@ -7380,7 +7622,7 @@ operation("cmd", "program", "the command", function(ctx, a)
     end
     Mode.require("full", "\"" .. text .. "\"")
     -- Errors tell which command the person at the console can use. An agent must not run it itself.
-    if lower(text):find("mcp_mode", 1, true) or lower(text):find("mcp_shared_profile", 1, true) then
+    if lower(text):find("mcp_mode", 1, true) or lower(text):find("mcp_shared_profile", 1, true) or lower(text):find("mcp_setup", 1, true) then
         fail("locked", "What agents may do is up to the person at the console. Ask them. Nothing was run.")
     end
     local window = asks(text)
@@ -7483,6 +7725,5640 @@ operation("view", "program", "pictures of the 3D view", function(ctx, a)
     out.shows = seq and "the cues in Preview, alone and without anything else that is running" or "the stage as it is now"
     return out
 end)
+
+
+-- ---- groups and presets -------------------------------------------------------
+
+-- begin groups
+-- Groups and presets are kept in pools. A change is written to the log as the object before and after it:
+--   { kind = "pool", what = "group" or "preset", ref = "5" or "4.12", before = record, after = record,
+--     backup = ref, moved = ref }
+-- backup: a copy of the old content, in a high free slot of the same pool. moved: nothing is ever deleted
+-- for good. It goes to such a slot, because what follows an object (cues, recipes, executors) goes along
+-- when it is moved, and comes back with it. Measured on onPC 2.5.1: a cue loses its links when a preset is
+-- deleted, a recipe loses its values as well, and neither comes back with a copy in the same place.
+do (function() -- a function of its own, because Lua allows only 200 local variables in one
+    local BACKUP, FIRST, LAST = Backup.OBJECT, Backup.FIRST, Backup.LAST
+    local TITLE = { group = "Group", preset = "Preset" }
+
+    local function address(what, ref) return TITLE[what] .. " " .. ref end
+
+    -- The pools, looked up once: in Preview the console can work with another data pool.
+    local function poolsOf(ctx)
+        if not ctx.pools then
+            local ok, groups = pcall(function() return DataPool().Groups end)
+            if not ok or not groups then fail("unreadable", "The groups cannot be read.") end
+            ctx.pools = { group = groups }
+            for _, p in ipairs(Preset.pools()) do if Obj.no(p) then ctx.pools[math.floor(Obj.no(p))] = p end end
+        end
+        return ctx.pools
+    end
+
+    -- The pool of an object and its number in there: "4.12" is number 12 in pool 4.
+    local function placeOf(ctx, what, ref)
+        if what == "group" then return poolsOf(ctx).group, tonumber(ref) end
+        local pool, no = ref:match("^(%d+)%.(%d+)$")
+        return poolsOf(ctx)[tonumber(pool)], tonumber(no)
+    end
+
+    local function child(pool, no)
+        for _, h in ipairs(Obj.children(pool)) do if Obj.no(h) == no then return h end end
+        return nil
+    end
+
+    local function find(ctx, what, ref)
+        local pool, no = placeOf(ctx, what, ref)
+        return pool and child(pool, no) or nil
+    end
+
+    local function kindOf(v)
+        if TITLE[v] then return v end
+        fail("bad_argument", "The kind must be \"group\" or \"preset\".")
+    end
+
+    -- What an agent wrote for a group or a preset, as { what, ref, h, address }. A number may be free, a name has
+    -- to exist.
+    local function resolve(ctx, what, text, new)
+        local s = trim(text or ""):gsub("^" .. (what == "group" and "[Gg]roup" or "[Pp]reset") .. " +", "")
+        local ref
+        if what == "preset" then
+            local pool, no = s:match("^(%d+)%.(%d+)$")
+            if pool then
+                if not poolsOf(ctx)[tonumber(pool)] then fail("not_found", "There is no preset pool " .. pool .. ".") end
+                ref = tonumber(pool) .. "." .. integer(no, "The number of the preset", 1, LAST)
+            else
+                ref = Preset.resolve(s).ref
+            end
+        elseif s:match("^%d+$") then
+            ref = tostring(integer(s, "The number of the group", 1, LAST))
+        else
+            local found, name = {}, lower(s:match('^"(.*)"$') or s)
+            for _, h in ipairs(name ~= "" and Obj.children(poolsOf(ctx).group) or {}) do
+                if lower(Obj.name(h) or "") == name then found[#found + 1] = tostring(Obj.no(h)) end
+            end
+            if #found == 0 then fail("not_found", "There is no group \"" .. s .. "\". ma3_list_groups shows what exists. Give a new one a number.") end
+            if #found > 1 then fail("ambiguous", "Several groups are called \"" .. s .. "\": " .. table.concat(found, ", ") .. ". Use the number.") end
+            ref = found[1]
+        end
+        local item = { what = what, ref = ref, h = find(ctx, what, ref), address = address(what, ref) }
+        if not item.h and not new then fail("not_found", item.address .. " does not exist.") end
+        return item
+    end
+
+    -- Stops for what nobody may change through here.
+    local function changeable(item)
+        if not item.h then return end
+        if Backup.object(item.h) then
+            fail("backup", item.address .. " is a backup from this server, and an undo may need it. It can be copied, or deleted at the console.")
+        elseif Obj.locked(item.h) then
+            fail("locked_object", item.address .. " is locked in the show (its setting Lock), so MA3 does not let anybody change it. Nothing was changed.")
+        end
+    end
+
+    -- The name that somebody gave to it, "" for the one that MA3 makes: "Group 5", or "[Red]" for a preset with
+    -- links to others.
+    local function givenName(h)
+        local name = Obj.name(h) or ""
+        if name:match("^%[.*%]$") or name == tostring(Obj.class(h)) .. " " .. tostring(Obj.no(h)) then return "" end
+        return name
+    end
+
+    local function appearanceOf(h)
+        local a = Obj.field(h, "Appearance")
+        if not Obj.is(a) then a = Obj.get(h, "Appearance") end
+        return Obj.is(a) and Obj.no(a) and math.floor(Obj.no(a)) or nil
+    end
+
+    -- ---- what is in them ----
+
+    -- The fixtures of a group: { [patch index] = "x,y,z" }. The order is the place in the grid. The list
+    -- that the console hands out is sorted by the patch and says nothing about it.
+    local function gridOf(ctx, h)
+        local data, out = Obj.get(h, "SelectionData"), {}
+        if data ~= nil and type(data) ~= "table" then fail("unreadable", "The console does not tell which fixtures are in " .. tostring(Obj.name(h)) .. ".") end
+        for _, d in ipairs(data or {}) do
+            local g = type(d.grid) == "table" and d.grid or {}
+            out[math.floor(d.sf_index)] = string.format("%d,%d,%d", g.x or 0, g.y or 0, g.z or 0)
+            ctx:work(1)
+        end
+        return out
+    end
+
+    local function selectedGrid()
+        local out, ok, sf, x, y, z = {}, pcall(function() return SelectionFirst() end)
+        while ok and sf ~= nil and not out[sf] do
+            out[sf] = string.format("%d,%d,%d", x or 0, y or 0, z or 0)
+            ok, sf, x, y, z = pcall(function() return SelectionNext(sf) end)
+        end
+        return out
+    end
+
+    local function inOrder(grid)
+        local list = {}
+        for sf, at in pairs(grid) do
+            local x, y, z = at:match("^(%-?%d+),(%-?%d+),(%-?%d+)$")
+            list[#list + 1] = { sf = sf, x = tonumber(x), y = tonumber(y), z = tonumber(z) }
+        end
+        table.sort(list, function(a, b)
+            if a.z ~= b.z then return a.z < b.z elseif a.y ~= b.y then return a.y < b.y elseif a.x ~= b.x then return a.x < b.x end
+            return a.sf < b.sf
+        end)
+        return list
+    end
+
+    -- "44 + 41 Thru 43 + 10 Thru 1": the fixtures one after the other, as a selection that gives the same order.
+    local function orderText(ctx, grid)
+        local out, run = {}, {}
+        local function close()
+            if #run > 2 then out[#out + 1] = run[1] .. " Thru " .. run[#run]
+            else for _, n in ipairs(run) do out[#out + 1] = tostring(n) end end
+            run = {}
+        end
+        for _, f in ipairs(inOrder(grid)) do
+            local label = Fixture.label(Fixture.info(ctx, f.sf))
+            local step = #run > 0 and type(label) == "number" and label - run[#run]
+            if #run > 0 and not (step and math.abs(step) == 1 and (#run == 1 or step == run[2] - run[1])) then close() end
+            if type(label) == "number" then run[#run + 1] = math.floor(label) else out[#out + 1] = tostring(label) end
+            ctx:work(1)
+        end
+        close()
+        return table.concat(out, " + ")
+    end
+
+    -- The values of a preset, as a table of values, and for whom each of them is:
+    -- 1 for its own fixture, 2 for all of the same type, 3 for all.
+    local function valuesIn(ctx, h)
+        local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+        local rows, scope = {}, {}
+        for key, d in pairs(ok and type(data) == "table" and data or {}) do
+            if type(key) == "number" and type(d) == "table" then
+                local ui = tonumber(d.ui_channel_index) or key
+                Value.read(rows, ui, d)
+                scope[math.floor(ui)] = tonumber(d.pm) or 1
+                ctx:work(1)
+            end
+        end
+        if next(rows) == nil and (not ok or type(data) ~= "table" or (Obj.text(h, "StoredData") or "") ~= "") then
+            fail("unreadable", "The console does not hand out the values of preset " .. tostring(Preset.ref(h)) .. ".")
+        end
+        return rows, scope
+    end
+
+    -- A fingerprint of the content. The name and the appearance are not in it.
+    local function contentPrint(ctx, what, h)
+        local hash = Hash.new()
+        if what == "group" then
+            local grid = gridOf(ctx, h)
+            for _, sf in ipairs(sortedKeys(grid)) do Hash.add(hash, sf .. " " .. grid[sf] .. "\n") end
+        else
+            local rows, scope = valuesIn(ctx, h)
+            for _, ui in ipairs(sortedKeys(rows)) do
+                Hash.add(hash, ui .. " " .. scope[math.floor(ui)] .. " " .. Value.canon(rows[ui]) .. "\n")
+                ctx:work(1)
+            end
+            for _, line in ipairs(Obj.children(h)) do Hash.add(hash, "recipe " .. tostring(Obj.name(line)) .. "\n") end
+        end
+        return Hash.text(hash)
+    end
+
+    -- What the change log keeps of an object.
+    local function record(ctx, what, h)
+        if not h then return nil end
+        local n
+        if what == "group" then n = countKeys(gridOf(ctx, h)) else n = countKeys((valuesIn(ctx, h))) end
+        return { name = givenName(h), appearance = appearanceOf(h) or 0, note = Obj.text(h, "Note") or "", print = contentPrint(ctx, what, h), count = n }
+    end
+
+    local function sizeOf(what, rec) return rec.count .. (what == "group" and " fixture" or " value") .. (rec.count == 1 and "" or "s") end
+
+    -- For an answer: { group = 5 } or { preset = "4.12" }, with other fields.
+    local function named(item, out)
+        out[item.what] = item.what == "group" and math.floor(tonumber(item.ref)) or item.ref
+        return out
+    end
+
+    local function shownAs(ctx, item, h)
+        local out = named(item, { name = Obj.name(h) })
+        if item.what == "group" then
+            local grid = gridOf(ctx, h)
+            out.in_order, out.fixture_count = orderText(ctx, grid), countKeys(grid)
+        else
+            local rows, scope = valuesIn(ctx, h)
+            out.values, out.scope = countKeys(rows), Obj.text(h, "PresetMode")
+            out.rows = rowsOut(ctx, rows)
+            -- MA3 keeps a value that is for many in the channel of one fixture.
+            local n, texts = { 0, 0, 0 }, {}
+            for ui in pairs(rows) do n[scope[math.floor(ui)]] = (n[scope[math.floor(ui)]] or 0) + 1 end
+            for i, text in ipairs({ "only for the fixture itself", "for all fixtures of its type", "for all fixtures" }) do
+                if n[i] > 0 then texts[#texts + 1] = n[i] .. " " .. text end
+            end
+            if n[2] + n[3] > 0 then out.values_are = table.concat(texts, ", ") end
+        end
+        local a = Obj.field(h, "Appearance")
+        out.appearance = Obj.is(a) and Obj.name(a) or nil
+        return out
+    end
+
+    -- ---- who uses them ----
+
+    -- Everything that follows an object:
+    --   links:   addresses of the preset and of the presets with links to it, as a set
+    --   cues:    { { seq, k, part, recipe } }
+    --   others:  other places, as texts
+    local function usersOf(ctx, item)
+        local use, seen, seqs = { links = {}, cues = {}, others = Json.array({}) }, {}, {}
+        local function cueOf(part, recipe)
+            local cue = Obj.parent(part)
+            local seq = cue and Obj.parent(cue)
+            if not seq or not Obj.no(cue) then return end
+            local no = Obj.no(seq)
+            seqs[no] = seqs[no] or { no = no, h = seq, name = Obj.name(seq) }
+            use.cues[#use.cues + 1] = { seq = seqs[no], k = math.floor(Obj.no(cue) + 0.5), part = tonumber(Obj.get(part, "Part")) or 0,
+                recipe = recipe, h = part }
+        end
+        local function follow(h)
+            local at = Obj.addr(h)
+            if not at or seen[at] then return end
+            seen[at] = true
+            if Obj.class(h) == "Preset" then use.links[at] = true end
+            local ok, list = pcall(function() return h:GetReferences() end)
+            if not ok or type(list) ~= "table" then
+                fail("unreadable", "The console does not tell what uses " .. item.address .. ", so nothing was changed.")
+            end
+            for _, x in ipairs(list) do
+                local class, above = Obj.class(x) or "?", Obj.parent(x)
+                if class == "Part" then
+                    cueOf(x)
+                elseif class:find("Recipe$") then
+                    if above and Obj.class(above) == "Preset" then
+                        use.others[#use.others + 1] = "a recipe in preset " .. tostring(Preset.ref(above))
+                        follow(above)
+                    elseif above then
+                        cueOf(above, true)
+                    end
+                elseif class == "Preset" then
+                    use.others[#use.others + 1] = "preset " .. tostring(Preset.ref(x))
+                    follow(x)
+                elseif class == "Executor" then
+                    use.others[#use.others + 1] = "executor " .. tostring(above and Obj.no(above)) .. "." .. tostring(Obj.no(x))
+                else
+                    use.others[#use.others + 1] = class .. " " .. tostring(Obj.name(x) or Obj.addr(x))
+                end
+                ctx:work(5)
+            end
+        end
+        if item.h then follow(item.h) end
+        return use
+    end
+
+    -- For an answer: { { sequence, sequence_name, in_cues = "1, 2.5", by_recipe }, ... } and the other places. The
+    -- backups are not among them, see tellBackups.
+    local function usedIn(use)
+        local out, bySeq = Json.array({}), {}
+        for _, c in ipairs(use.cues) do
+            if not Backup.named(c.seq.name) then
+                local s = bySeq[c.seq.no]
+                if not s then
+                    s = { r = { sequence = c.seq.no, sequence_name = c.seq.name }, ks = {} }
+                    bySeq[c.seq.no], out[#out + 1] = s, s.r
+                end
+                s.ks[c.k] = true
+                s.r.by_recipe = s.r.by_recipe or c.recipe
+            end
+        end
+        for _, s in pairs(bySeq) do
+            local names = {}
+            for _, k in ipairs(sortedKeys(s.ks)) do names[#names + 1] = cueText(k) end
+            s.r.in_cues = table.concat(names, ", ")
+        end
+        table.sort(out, function(a, b) return a.sequence < b.sequence end)
+        for _, text in ipairs(use.others) do out[#out + 1] = { other = text } end
+        return #out > 0 and out or nil
+    end
+
+    local function usedText(list)
+        local out = {}
+        for i, u in ipairs(list or {}) do
+            if i > 6 then out[#out + 1] = "and " .. #list - 6 .. " more" break end
+            out[i] = u.other or ("cue " .. u.in_cues .. " of sequence " .. u.sequence .. (u.by_recipe and " (recipe)" or ""))
+        end
+        return table.concat(out, "; ")
+    end
+
+    -- A backup follows an object to another place like any other cue, and its recipes are cooked again when the content changes.
+    -- It is not the same as in the change log then, until this is undone.
+    --   moved: whether the object goes to another place
+    local function tellBackups(ctx, item, use, moved)
+        local seqs = {}
+        for _, c in ipairs(use.cues) do if (moved or c.recipe) and Backup.named(c.seq.name) then seqs[c.seq.no] = true end end
+        if next(seqs) == nil then return end
+        ctx:warn("Backups of older changes use " .. item.address .. " (sequence " .. table.concat(sortedKeys(seqs), ", ")
+            .. "). Those changes can only be undone after this one was undone.")
+    end
+
+    -- The sequences that these cues are in, with those that share them.
+    --   use.group: { [number of a sequence] = the same number for all that share their cues }
+    local function sequencesOf(ctx, use)
+        if not use.seqs then
+            use.seqs, use.group = {}, {}
+            for _, c in ipairs(use.cues) do
+                for _, s in ipairs(use.group[c.seq.no] and {} or Seq.sharing(ctx, c.seq)) do
+                    if not use.group[s.no] then use.seqs[#use.seqs + 1], use.group[s.no] = s, c.seq.no end
+                end
+            end
+        end
+        return use.seqs
+    end
+
+    local function position(ctx, use)
+        local out = {}
+        for i, s in ipairs(sequencesOf(ctx, use)) do out[i] = Seq.position(s) end
+        return table.concat(out, ",")
+    end
+
+    -- Whether something that is on stage now follows this object, as a sentence, or nil.
+    --   programmers: also look at the values in the programmers. Not from inside Preview
+    local function onStage(ctx, item, use, programmers)
+        if item.what == "group" and item.h then
+            local mode = Obj.text(item.h, "Mode") or ""
+            if mode ~= "" and lower(mode) ~= "none" then return item.address .. " is a group master (mode " .. mode .. ")" end
+        end
+        for _, s in ipairs(sequencesOf(ctx, use)) do
+            local playing, current = Seq.playing(ctx, s, true)
+            if playing then
+                local head = "Sequence " .. s.no .. " is running"
+                if not current then return head .. ", and its current cue cannot be read" end
+                head = head .. " in cue " .. cueText(current)
+                -- A recipe also counts when nothing of it is visible now: it is cooked again, and fixtures and attributes that
+                -- are new in it track into the current cue.
+                for _, c in ipairs(use.cues) do
+                    if c.recipe and use.group[c.seq.no] == use.group[s.no] and (c.k <= current or not Seq.releasesFirst(s)) then
+                        return head .. ", and a recipe in cue " .. cueText(c.k) .. " uses " .. item.address
+                    end
+                end
+                for _, e in pairs(Book.look(ctx, Book.open(ctx, s), current, nil, { round = true })) do
+                    for at in pairs(Value.presets(e.v)) do
+                        if use.links[at] then return head .. ", where values from " .. item.address .. " are on stage" end
+                    end
+                    ctx:work(1)
+                end
+            end
+        end
+        if programmers and next(use.links) ~= nil then
+            for ui, v in pairs(Prog.scan(ctx).rows) do
+                for at in pairs(Value.presets(v)) do
+                    if use.links[at] then
+                        local owner, user = Prog.owner(ctx, ui, v)
+                        return "The programmer of " .. (owner == "not ours" and user or "a user") .. " holds values from " .. item.address
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Sends a command that changes the content of an object. In the same frame it looks whether the object is still
+    -- what this request knows, and whether something went on stage that follows it.
+    --   before: record of what is there, nil for a free place
+    local function send(ctx, item, use, before, allowLive, command)
+        for _ = 1, 5 do
+            local at = position(ctx, use)
+            if not allowLive then Stage.stopIfLive(onStage(ctx, item, use)) end
+            local sent = ctx:hold(function()
+                local h = find(ctx, item.what, item.ref)
+                if (h ~= nil) ~= (before ~= nil) or (h and contentPrint(ctx, item.what, h) ~= before.print) then
+                    fail("changed", "Somebody changed " .. item.address .. " just now, while I was preparing this. It was not touched. Look at it first.",
+                        { retry_safe = true })
+                end
+                if not allowLive and position(ctx, use) ~= at then return false end
+                ctx:cmd(command, true)
+                return true
+            end)
+            if sent then return end
+        end
+        fail("changed", "The sequences that use " .. item.address .. " went on every time I looked, so nothing was changed. "
+            .. "Try again when they stay in a cue.", { retry_safe = true })
+    end
+
+    -- ---- names and appearances ----
+
+    -- MA3 adds #2 to a name that another object in the pool has.
+    local function sameName(now, wanted)
+        return now == wanted or (wanted ~= "" and now:sub(1, #wanted) == wanted and now:sub(#wanted + 1):match("^#%d+$") ~= nil)
+    end
+
+    -- Gives an object its name, appearance and note, and reads them back.   want: { name, appearance, note }, nil for as it is
+    local function decorate(ctx, item, want)
+        local h = find(ctx, item.what, item.ref)
+        if want.name and not sameName(givenName(h), want.name) then
+            if want.name:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in a name.") end
+            ctx:cmd("Set " .. item.address .. ' Property "Name" "' .. want.name .. '"', true)
+            if not ctx:waitFor(0.5, function() return sameName(givenName(h), want.name) end) then
+                fail("not_applied", "MA3 said OK, but " .. item.address .. " is called \"" .. tostring(Obj.name(h)) .. "\" and not \"" .. want.name .. "\".")
+            end
+            if givenName(h) ~= want.name and want.name:sub(1, #BACKUP) ~= BACKUP then
+                ctx:warn("Another one in this pool is called \"" .. want.name .. "\", so MA3 made it \"" .. givenName(h) .. "\".")
+            end
+        end
+        if want.appearance and (appearanceOf(h) or 0) ~= want.appearance then
+            ctx:cmd("Set " .. item.address .. ' Property "Appearance" "' .. (want.appearance > 0 and want.appearance or "") .. '"', true)
+            if not ctx:waitFor(0.5, function() return (appearanceOf(h) or 0) == want.appearance end) then
+                fail("not_applied", "MA3 said OK, but the appearance of " .. item.address .. " did not change.")
+            end
+        end
+        if want.note and (Obj.text(h, "Note") or "") ~= want.note then
+            if want.note:find('["$%c]') then
+                ctx:warn("The note of " .. item.address .. " could not be put back, because a command cannot hold it: " .. want.note)
+            else
+                Thing.set(ctx, item.address, h, "Note", want.note)
+            end
+        end
+    end
+
+    local function appearances()
+        local ok, pool = pcall(function() return ShowData().Appearances end)
+        if not ok or not pool then fail("unreadable", "The appearances cannot be read.") end
+        return pool
+    end
+
+    -- What an agent wrote for a color: { no, name } of the appearance, or { rgb = "FF8000" } when it has to be made.
+    -- MA3 has no color for a pool object, only appearances. "none" takes it away.
+    local function appearanceFor(text)
+        if text == nil then return nil end
+        local s = trim(text)
+        if lower(s) == "none" then return { no = 0, name = "none" } end
+        local rgb = s:match("^#(%x%x%x%x%x%x)$")
+        rgb = rgb and rgb:upper()
+        local name = rgb and "MCP #" .. rgb or s
+        for _, h in ipairs(Obj.children(appearances())) do
+            local same = lower(Obj.name(h) or "") == lower(name) and (not rgb or lower(Obj.text(h, "BackRGBA") or "") == lower(rgb) .. "ff")
+            if same or (not rgb and s == tostring(Obj.no(h))) then return { no = math.floor(Obj.no(h)), name = Obj.name(h) } end
+        end
+        if rgb then return { rgb = rgb, name = name } end
+        fail("not_found", "There is no appearance \"" .. s .. "\". Use a color like \"#FF8000\", the number or name of an appearance, or \"none\".")
+    end
+
+    local function makeAppearance(ctx, a)
+        if a.no then return a.no end
+        local pool, no = appearances(), nil
+        for n = FIRST, LAST do if not child(pool, n) then no = n break end end
+        if not no then fail("no_place", "There is no free appearance from " .. FIRST .. " to " .. LAST .. ".") end
+        ctx:cmd("Store Appearance " .. no .. " /NoConfirmation", true)
+        ctx:cmd("Set Appearance " .. no .. ' Property "Name" "' .. a.name .. '"', true)
+        ctx:cmd("Set Appearance " .. no .. ' Property "BackRGBA" "' .. a.rgb .. 'FF"', true)
+        local h
+        if not ctx:waitFor(0.5, function()
+            h = child(pool, no)
+            return h ~= nil and lower(Obj.text(h, "BackRGBA") or "") == lower(a.rgb) .. "ff" and Obj.name(h) == a.name
+        end) then
+            fail("not_applied", "MA3 said OK, but it did not make appearance " .. no .. " with the color #" .. a.rgb .. ".")
+        end
+        return no
+    end
+
+    -- ---- backups ----
+
+    -- A free slot for backups in the pool of this object.
+    local function freeSlot(ctx, item)
+        local pool = placeOf(ctx, item.what, item.ref)
+        local taken = {}
+        for _, h in ipairs(Obj.children(pool)) do taken[Obj.no(h) or 0] = true end
+        for n = FIRST, LAST do
+            if not taken[n] then return (item.what == "preset" and item.ref:match("^%d+") .. "." or "") .. n end
+        end
+        fail("backup_failed", "There is no free place for a backup of " .. item.address .. " (" .. FIRST .. " to " .. LAST .. " in the same pool). "
+            .. "Nothing was changed. The operator can delete old ones that are called \"" .. BACKUP .. "\".")
+    end
+
+    local function backupName(item, before)
+        return trim(BACKUP .. " " .. item.ref:gsub("%.", "-") .. " " .. (before.name:gsub('["$]', "")))
+    end
+
+    -- Copies an object to its backup slot and compares the copy.
+    local function copyAway(ctx, item, before, slot)
+        local copy = { what = item.what, ref = slot, address = address(item.what, slot) }
+        ctx:cmd("Copy " .. item.address .. " At " .. copy.address .. " /NoConfirmation")
+        local h
+        if not ctx:waitFor(0.5, function()
+            h = find(ctx, item.what, slot)
+            return h ~= nil and contentPrint(ctx, item.what, h) == before.print
+        end) then
+            fail("backup_failed", "The backup of " .. item.address .. " is not the same as the original. " .. item.address .. " itself was not changed.")
+        end
+        decorate(ctx, copy, { name = backupName(item, before) })
+    end
+
+    -- Moves an object to another place, and everything that uses it goes along.
+    local function move(ctx, item, slot, before)
+        local to = address(item.what, slot)
+        ctx:hold(function()
+            local h = find(ctx, item.what, item.ref)
+            if not h or contentPrint(ctx, item.what, h) ~= before.print then
+                fail("changed", "Somebody changed " .. item.address .. " just now, while I was preparing this. It was not touched.", { retry_safe = true })
+            elseif find(ctx, item.what, slot) then
+                -- MA3 would push what is there to the next place.
+                fail("changed", to .. " is not free any more. Nothing was changed.", { retry_safe = true })
+            end
+            ctx:cmd("Move " .. item.address .. " At " .. to .. " /NoConfirmation", true)
+        end)
+        if not ctx:waitFor(0.5, function()
+            local h = find(ctx, item.what, slot)
+            return h ~= nil and not find(ctx, item.what, item.ref) and contentPrint(ctx, item.what, h) == before.print
+        end) then
+            fail("not_applied", "MA3 said OK, but it did not move " .. item.address .. " to " .. to .. ". Look at both of them.")
+        end
+    end
+
+    -- ---- changes ----
+
+    -- The fixture type of a channel, together with the cell.
+    local function typeOf(ctx, ui)
+        local sf = Channel.info(ctx, ui).sf
+        local f = Fixture.info(ctx, sf)
+        local main = sf
+        for _, above in ipairs(f.fid and {} or f.above) do main = above if Fixture.info(ctx, above).fid then break end end
+        local ok, t = pcall(function() return Obj.get(GetSubfixture(main), "FixtureType") end)
+        return (ok and Obj.is(t) and Obj.addr(t) or tostring(ok and t or "?")) .. " " .. tostring(f.cell)
+    end
+
+    -- What a preset gives to a channel: its own value, that for its fixture type, or that for all.
+    local function giver(ctx, rows, scope)
+        local byType, forAll = {}, {}
+        for ui, v in pairs(rows) do
+            local key, s = Channel.info(ctx, ui).attribute .. " " .. ui % 1, scope[math.floor(ui)]
+            if s == 2 then byType[key .. " " .. typeOf(ctx, ui)] = v elseif s == 3 then forAll[key] = v end
+        end
+        return function(ui)
+            local key = Channel.info(ctx, ui).attribute .. " " .. ui % 1
+            return rows[ui] or byType[key .. " " .. typeOf(ctx, ui)] or forAll[key]
+        end
+    end
+
+    -- MA3 brings new values into the cues up to 0.2 seconds after the preset has them. Who reads a cue before that gets
+    -- the old ones. So this waits for the first and the last cue, and a moment when recipes are worked out again.
+    local function letFollow(ctx, item, use)
+        local cues, recipes = {}, false
+        for _, c in ipairs(use.cues) do
+            if c.recipe then recipes = true elseif item.what == "preset" then cues[#cues + 1] = c end
+        end
+        if recipes then ctx:pause(0.3) end
+        if #cues == 0 then return end
+        local h = find(ctx, item.what, item.ref)
+        local gives, link = giver(ctx, valuesIn(ctx, h)), Obj.addr(h)
+        for _, c in ipairs({ cues[1], cues[#cues] }) do
+            if not ctx:waitFor(1, function()
+                for ui, v in pairs((valuesIn(ctx, c.h))) do
+                    -- What the preset does not hold any more stays in the cue as it was.
+                    local new = v.link == link and gives(ui)
+                    if new and not Value.looksSame(new, v) then return false end
+                end
+                return true
+            end) then
+                ctx:warn("Cue " .. cueText(c.k) .. " of sequence " .. c.seq.no .. " does not show all of the values of " .. item.address
+                    .. ". A cue that was linked to a Selective preset does not follow when that is Global or Universal. Read the cues that use it.")
+                return
+            end
+        end
+    end
+
+    -- Why the cues would not follow a preset any more, or nil. A cue that was linked to a selective value waits for a value
+    -- of just that fixture. It keeps the old one when the preset then has one for all fixtures or for all of a type.
+    --   shared: whether a channel would get such a value
+    local function scopeProblem(item, use, was, scope, shared)
+        local linked
+        for _, c in ipairs(use.cues) do linked = linked or not c.recipe end
+        for ui in pairs(linked and was or {}) do
+            if scope[math.floor(ui)] == 1 and shared(ui) then
+                return item.address .. " has values for single fixtures, and cues that are linked to such values do not follow in MA3 when they "
+                    .. "become Global or Universal. Nothing was changed. "
+            end
+        end
+        return nil
+    end
+
+    -- Makes a change of an object, with a line in the log that can be undone.
+    --   entry: summary, backup and moved. What the object is before and after it is added here
+    --   use: what follows it, when its content changes
+    local function change(ctx, item, before, entry, run, use)
+        entry.kind, entry.what, entry.ref, entry.before = "pool", item.what, item.ref, before
+        local _, id = Thing.change(ctx, entry, function()
+            local ok, err = pcall(function()
+                run()
+                if before and use then letFollow(ctx, item, use) end
+            end)
+            ctx.cleaning = not ok or nil -- after an error only the log is missing
+            local okAfter, after = pcall(function() return record(ctx, item.what, find(ctx, item.what, item.ref)) end)
+            if okAfter then entry.after, entry.gone = after, after == nil or nil else entry.unknown = true end
+            if not ok then error(err, 0) end
+        end)
+        return id
+    end
+
+    -- Why something that exists is not overwritten, or nil.
+    local function occupied(item, before, a)
+        if not before or a.override then return nil end
+        return item.address .. " exists already: \"" .. tostring(Obj.name(item.h)) .. "\" with " .. sizeOf(item.what, before)
+            .. ". Nothing was changed. Choose a free number, or pass override=True to change it."
+    end
+
+    -- What every tool that changes the content of a place checks first. In a dry run it only tells.
+    local function openPlace(ctx, item, a)
+        changeable(item)
+        local before, use = record(ctx, item.what, item.h), usersOf(ctx, item)
+        local problem = occupied(item, before, a)
+        if problem and not a.dry_run then fail("occupied", problem) end
+        if before then tellBackups(ctx, item, use) end
+        local effect = before and onStage(ctx, item, use, true) or nil
+        if not a.dry_run and not a.allow_live then Stage.stopIfLive(effect) end
+        return before, use, problem, effect
+    end
+
+    local MODES = { merge = "/Merge", overwrite = "/Overwrite", remove = "/Remove" }
+
+    local function modeOf(item, mode)
+        mode = mode or "merge"
+        if not MODES[mode] then fail("bad_argument", "The mode must be merge, overwrite or remove.") end
+        if mode == "remove" and not item.h then fail("not_found", item.address .. " does not exist, so nothing can be removed from it.") end
+        return mode
+    end
+
+    local function actionOf(before, mode) return before and mode or "create" end
+
+    -- What a group should hold after a store: a function that compares the grid that it has then.
+    -- With merge MA3 puts new ones at the end, and also those that were in it already.
+    local function groupCheck(was, chosen, mode)
+        local want = {}
+        for sf, at in pairs(mode == "overwrite" and {} or was) do want[sf] = at end
+        for sf, at in pairs(chosen) do
+            if mode == "remove" then want[sf] = nil elseif mode == "merge" and next(was) ~= nil then want[sf] = true else want[sf] = at end
+        end
+        return want, function(grid)
+            for sf, at in pairs(want) do if grid[sf] == nil or (at ~= true and grid[sf] ~= at) then return false end end
+            return countKeys(grid) == countKeys(want)
+        end
+    end
+
+    operation("group.store", "program", "storing the group", function(ctx, a)
+        local item = resolve(ctx, "group", a.group, true)
+        local mode, name = modeOf(item, a.mode), cleanName(a.name)
+        local terms = Selection.parse(a.fixtures)
+        Selection.verify(terms)
+        Preview.needClean()
+        local before, use, problem, effect = openPlace(ctx, item, a)
+        local was = item.h and gridOf(ctx, item.h) or {}
+        ctx.summary = (before and "Changed " or "Stored ") .. item.address
+
+        local chosen, want, right
+        local function choose()
+            Selection.apply(ctx, terms)
+            chosen = selectedGrid()
+            if next(chosen) == nil then fail("not_found", "\"" .. tostring(a.fixtures) .. "\" selects no fixtures.") end
+            want, right = groupCheck(was, chosen, before and mode or "overwrite")
+            if next(want) == nil then fail("bad_argument", item.address .. " would be empty. To delete it use ma3_delete_object.") end
+            if mode == "remove" and countKeys(want) == countKeys(was) then fail("nothing_applied", "None of these fixtures are in " .. item.address .. ".") end
+        end
+        Preview.run(ctx, "testing a selection", choose) -- so that nothing is left behind when it cannot work
+        if a.dry_run then
+            return named(item, { action = "would " .. actionOf(before, mode), selected = orderText(ctx, chosen), fixture_count = countKeys(want),
+                holds_now = item.h and orderText(ctx, was) or nil, used_in = usedIn(use), would_stop = problem, live_effect = effect, dry_run = true })
+        end
+        local entry = { summary = ctx.summary .. (name and " \"" .. name .. "\"" or "") .. " (" .. actionOf(before, mode) .. " " .. tostring(a.fixtures) .. ")",
+            backup = before and freeSlot(ctx, item) or nil }
+        local id = change(ctx, item, before, entry, function()
+            if before then copyAway(ctx, item, before, entry.backup) end
+            Preview.run(ctx, "storing " .. item.address, function()
+                choose()
+                send(ctx, item, use, before, a.allow_live, "Store " .. item.address .. (before and " " .. MODES[mode] or "")
+                    .. (before and mode == "merge" and ' /GridMergeMode "Append X"' or "") .. " /NoConfirmation")
+                local h
+                if not ctx:waitFor(0.5, function()
+                    h = find(ctx, "group", item.ref)
+                    return h ~= nil and right(gridOf(ctx, h))
+                end) then
+                    fail("not_applied", "MA3 said OK, but " .. item.address .. (h and " holds " .. orderText(ctx, gridOf(ctx, h)) or " does not exist") .. ".")
+                end
+            end, function() return item.address .. " was stored." end)
+            if name then decorate(ctx, item, { name = name }) end
+        end, use)
+        local out = shownAs(ctx, item, find(ctx, "group", item.ref))
+        out.action, out.used_in, out.backup, out.change_id = actionOf(before, mode), usedIn(use), entry.backup, id
+        return out
+    end)
+
+    -- ---- presets ----
+
+    local SCOPES = { selective = 1, global = 2, universal = 3 }
+
+    -- The feature group of the attribute of a channel. Preset pools 1 to 9 only take their own one.
+    local function featureOf(ui)
+        local ok, no = pcall(function() return Obj.no(Obj.parent(Obj.field(GetAttributeByUIChannel(math.floor(ui)), "Feature"))) end)
+        return ok and no or nil
+    end
+
+    local function looksOf(a)
+        local out = {}
+        if type(a.looks) ~= "table" or #a.looks == 0 then fail("bad_argument", "No looks were given: which fixtures have which values?") end
+        for _, l in ipairs(a.looks) do
+            local look = { text = tostring(l.fixtures or ""), terms = Selection.parse(l.fixtures), presets = {}, values = {} }
+            Selection.verify(look.terms)
+            for _, p in ipairs(l.presets or {}) do look.presets[#look.presets + 1] = Preset.resolve(p) end
+            for _, pair in ipairs(l.values or {}) do
+                attributeIndex(pair[1])
+                look.values[#look.values + 1] = { name = pair[1], value = percent(pair[2], tostring(pair[1])) }
+            end
+            if #look.presets + #look.values == 0 then fail("bad_argument", "The look for " .. look.text .. " needs a preset or values.") end
+            out[#out + 1] = look
+        end
+        return out
+    end
+
+    -- Whether the preset is as it should be after a store, or what is wrong.
+    --   want: the values that were stored;  was: the rows before
+    local function presetProblem(ctx, h, want, was, mode, scope)
+        local rows, modes = valuesIn(ctx, h)
+        local wrong, example = 0, nil
+        local function bad(ui) wrong, example = wrong + 1, example or Channel.info(ctx, ui) end
+        local gives = giver(ctx, rows, modes)
+        for ui, v in pairs(want) do
+            local now = mode == "remove" and rows[ui] or mode ~= "remove" and gives(ui) or nil
+            if mode == "remove" then if now then bad(ui) end
+            elseif not now or not Value.looksSame(now, v) then bad(ui) end
+            ctx:work(1)
+        end
+        if mode == "overwrite" then
+            for ui in pairs(rows) do if not want[ui] then bad(ui) end end
+        elseif scope == "Selective" then -- the others take the values of single fixtures out
+            for ui, v in pairs(was) do if not want[ui] and not Value.stored(v, rows[ui]) then bad(ui) end end
+        end
+        if wrong == 0 then return nil end
+        return (wrong == 1 and "one value is" or wrong .. " values are") .. " not as intended, for example " .. example.attribute .. " of fixture "
+            .. tostring(example.fixture)
+    end
+
+    operation("preset.store", "program", "storing the preset", function(ctx, a)
+        local item = resolve(ctx, "preset", a.preset, true)
+        local mode, name, looks = modeOf(item, a.mode), cleanName(a.name), looksOf(a)
+        local asked = a.scope and lower(a.scope) or nil
+        if asked and not SCOPES[asked] then fail("bad_argument", "The scope must be Selective, Global or Universal.") end
+        Edit.checkStorePreferences()
+        Preview.needClean()
+        for _, look in ipairs(looks) do
+            for _, p in ipairs(look.presets) do
+                if p.ref == item.ref and mode ~= "remove" then fail("bad_argument", "A preset cannot be made from itself.") end
+            end
+        end
+        local before, use, problem, effect = openPlace(ctx, item, a)
+        if item.h and #Obj.children(item.h) > 0 then
+            fail("has_recipe", item.address .. " is made by a recipe, and MA3 would work out its values from that again. Nothing was changed. "
+                .. "Store another preset.")
+        end
+        local was, wasFor = {}, {}
+        if item.h then was, wasFor = valuesIn(ctx, item.h) end
+        local pool = placeOf(ctx, "preset", item.ref)
+        local poolNo = math.floor(Obj.no(pool))
+        ctx.summary = (before and "Changed " or "Stored ") .. item.address
+
+        local want, scope, dropped, build
+        local function put(pv)
+            build, want, dropped = { want = {}, untouched = {}, empty = Json.array({}) }, {}, {}
+            for _, look in ipairs(looks) do applyLook(ctx, pv, look, build) end
+            for ui, v in pairs(valuesOf(expectedRows(ctx, build))) do
+                local feature = poolNo < 10 and featureOf(ui) or nil
+                if feature and feature ~= poolNo then dropped[Channel.info(ctx, ui).attribute] = true else want[ui] = v end
+            end
+            if next(want) == nil then
+                fail("bad_argument", "Preset pool " .. poolNo .. " (" .. tostring(Obj.name(pool)) .. ") does not take "
+                    .. table.concat(sortedKeys(dropped), ", ") .. ". Use the pool for them, or one from 21 on, which take everything.")
+            end
+            -- A universal preset has one value for everybody. MA3 would keep any one of several without a word.
+            local first, differs = {}, nil
+            for ui, v in pairs(want) do
+                local key = Channel.info(ctx, ui).attribute .. " " .. ui % 1
+                first[key] = first[key] or v
+                if not Value.looksSame(first[key], v) then differs = Channel.info(ctx, ui).attribute end
+            end
+            local usual = lower(Obj.text(item.h or pool, "PresetMode") or "")
+            scope = asked or (SCOPES[usual] and usual) or "selective"
+            if scope == "universal" and differs and mode ~= "remove" then
+                if asked then
+                    fail("bad_argument", "A Universal preset has one value for all fixtures, but these have different ones for " .. differs
+                        .. ". Use scope=\"Selective\" or \"Global\".")
+                end
+                scope = "selective"
+            end
+            local broken = scope ~= "selective" and mode ~= "remove" and scopeProblem(item, use, was, wasFor, function(ui) return want[ui] end)
+            if broken then fail("scope", broken .. "Use scope=\"Selective\", or store another preset.") end
+            scope = scope:sub(1, 1):upper() .. scope:sub(2)
+        end
+        local function answer(out)
+            out.not_stored = next(dropped) ~= nil and Json.array(sortedKeys(dropped)) or nil
+            out.untouched = attributesOf(ctx, build.untouched, build.want)
+            if #build.empty > 0 then out.fixtures_without_values = build.empty end
+            out.used_in = usedIn(use)
+            return out
+        end
+        Preview.run(ctx, "testing a preset", put) -- so that nothing is left behind when it cannot work
+        if a.dry_run then
+            return answer({ preset = item.ref, action = "would " .. actionOf(before, mode), values = countKeys(want), rows = rowsOut(ctx, want), scope = scope,
+                holds_now = before and before.count or nil, would_stop = problem, live_effect = effect, dry_run = true })
+        end
+        local entry = { summary = ctx.summary .. (name and " \"" .. name .. "\"" or "") .. " (" .. actionOf(before, mode) .. ")",
+            backup = before and freeSlot(ctx, item) or nil }
+        local id = change(ctx, item, before, entry, function()
+            if before then copyAway(ctx, item, before, entry.backup) end
+            Preview.run(ctx, "storing " .. item.address, function(pv)
+                put(pv)
+                send(ctx, item, use, before, a.allow_live, "Store " .. item.address .. (before and " " .. MODES[mode] or "") .. " /" .. scope
+                    .. " /Programmer /Active /NoConfirmation")
+                local h, wrong
+                if not ctx:waitFor(0.5, function()
+                    h = find(ctx, "preset", item.ref)
+                    wrong = h and presetProblem(ctx, h, want, was, before and mode or "overwrite", scope)
+                    return h ~= nil and not wrong
+                end) then
+                    fail("not_applied", "MA3 said OK, but " .. (h and "in " .. item.address .. " " .. wrong or item.address .. " does not exist") .. ".")
+                end
+            end, function() return item.address .. " was stored." end)
+            if name then decorate(ctx, item, { name = name }) end
+        end, use)
+        local out = shownAs(ctx, item, find(ctx, "preset", item.ref))
+        out.action, out.backup, out.change_id = actionOf(before, mode), entry.backup, id
+        if out.values == 0 then ctx:warn(item.address .. " is empty now.") end
+        return answer(out)
+    end)
+
+    -- ---- name, color, copy, delete ----
+
+    operation("pool.label", "program", "the label", function(ctx, a)
+        local item = resolve(ctx, kindOf(a.kind), a.ref)
+        changeable(item)
+        local name, look = cleanName(a.name), appearanceFor(a.color)
+        if not name and not look then fail("bad_argument", "Give a name, a color, or both.") end
+        local before = record(ctx, item.what, item.h)
+        if a.dry_run then
+            return named(item, { name = Obj.name(item.h), would_be_called = name, appearance_now = before.appearance > 0 and before.appearance or nil,
+                would_look_like = look and look.name, dry_run = true })
+        end
+        local what = {}
+        if name then what[1] = "\"" .. name .. "\"" end
+        if look then what[#what + 1] = "appearance " .. tostring(look.name) end
+        local summary = "Labeled " .. item.address .. " " .. table.concat(what, ", ") .. ", which was called \"" .. tostring(Obj.name(item.h)) .. "\""
+        local id = change(ctx, item, before, { summary = summary },
+            function() decorate(ctx, item, { name = name, appearance = look and makeAppearance(ctx, look) }) end)
+        local shows = Obj.field(item.h, "Appearance")
+        return named(item, { name = Obj.name(item.h), was_called = before.name ~= "" and before.name or nil,
+            appearance = Obj.is(shows) and Obj.name(shows) or nil, change_id = id })
+    end)
+
+    operation("pool.copy", "program", "copying", function(ctx, a)
+        local what = kindOf(a.kind)
+        local from, item, name = resolve(ctx, what, a.source), resolve(ctx, what, a.target, true), cleanName(a.name)
+        if from.ref == item.ref then fail("bad_argument", "The copy needs another number than the original.") end
+        if what == "preset" and from.ref:match("^%d+") ~= item.ref:match("^%d+") and tonumber(item.ref:match("^%d+")) < 21 then
+            fail("bad_argument", "A preset can be copied inside its own pool, or into one from 21 on, which take everything.")
+        end
+        local source = record(ctx, what, from.h)
+        local before, use, problem, effect = openPlace(ctx, item, a)
+        if before and what == "preset" then
+            local own, ownFor = valuesIn(ctx, from.h)
+            local new, was, wasFor = giver(ctx, own, ownFor), valuesIn(ctx, item.h)
+            local broken = scopeProblem(item, use, was, wasFor, function(ui) return not own[ui] and new(ui) end)
+            if broken then fail("scope", broken .. "Copy it to a free number.") end
+        end
+        ctx.summary = "Copied " .. from.address .. " to " .. item.address
+        if a.dry_run then
+            return named(item, { action = before and "would overwrite" or "would create", copy_of = Obj.name(from.h), used_in = usedIn(use),
+                would_stop = problem, live_effect = effect, dry_run = true })
+        end
+        local entry = { summary = ctx.summary, backup = before and freeSlot(ctx, item) or nil }
+        local id = change(ctx, item, before, entry, function()
+            if before then copyAway(ctx, item, before, entry.backup) end
+            send(ctx, item, use, before, a.allow_live,
+                "Copy " .. from.address .. " At " .. item.address .. (before and " /Overwrite" or "") .. " /NoConfirmation")
+            if not ctx:waitFor(0.5, function()
+                local h = find(ctx, what, item.ref)
+                return h ~= nil and contentPrint(ctx, what, h) == source.print
+            end) then
+                fail("not_applied", "MA3 said OK, but " .. item.address .. " is not the same as " .. from.address .. ".")
+            end
+            if name then decorate(ctx, item, { name = name }) end
+        end, use)
+        local out = shownAs(ctx, item, find(ctx, what, item.ref))
+        out.action, out.used_in, out.backup, out.change_id = before and "overwrite" or "create", usedIn(use), entry.backup, id
+        return out
+    end)
+
+    local KEPT = " still exists with another number, and whatever uses it follows it there. The operator can delete it at the console for good; "
+        .. "cues then keep plain values and recipes lose theirs."
+
+    operation("pool.delete", "program", "deleting", function(ctx, a)
+        local item = resolve(ctx, kindOf(a.kind), a.ref)
+        changeable(item)
+        local before, use = record(ctx, item.what, item.h), usersOf(ctx, item)
+        local used = usedIn(use)
+        tellBackups(ctx, item, use, true)
+        local problem = used and not a.override and item.address .. " \"" .. tostring(Obj.name(item.h)) .. "\" is in use: " .. usedText(used)
+            .. ". Nothing was changed. Ask the operator; override=True goes on." or nil
+        local entry = { summary = "Deleted " .. item.address .. " \"" .. tostring(Obj.name(item.h)) .. "\"", moved = freeSlot(ctx, item) }
+        ctx.summary = entry.summary
+        local out = named(item, { name = Obj.name(item.h), used_in = used, held = sizeOf(item.what, before) })
+        if a.dry_run then
+            out.action, out.would_stop, out.dry_run = "would delete", problem, true
+            return out
+        end
+        if problem then fail("in_use", problem) end
+        out.change_id = change(ctx, item, before, entry, function()
+            move(ctx, item, entry.moved, before)
+            decorate(ctx, { what = item.what, ref = entry.moved, address = address(item.what, entry.moved) }, { name = backupName(item, before) })
+        end)
+        out.action, out.moved_to = "deleted", entry.moved
+        if used then ctx:warn(address(item.what, entry.moved) .. KEPT) end
+        return out
+    end)
+
+    -- ---- undo ----
+
+    -- For other tools that make a new preset: the undo moves it to the backups, and everything that uses it goes along.
+    --   entry: at least a summary;  run() makes the preset
+    function Thing.newPreset(ctx, ref, entry, run)
+        return change(ctx, resolve(ctx, "preset", ref, true), nil, entry, run)
+    end
+
+    Thing.undo.pool = function(ctx, c, a)
+        local what, ref = kindOf(c.what), tostring(c.ref)
+        local item = { what = what, ref = ref, h = find(ctx, what, ref), address = address(what, ref) }
+        local now, before, after = record(ctx, what, item.h), c.before, c.after
+        local interrupted = not after and not c.gone and (c.unknown or c.state == "started") -- nobody noted what came out of it
+        if interrupted then after = now end
+        local entry = { undo_of = c.id, summary = undoneText(c.summary) }
+        local does, newer, blocked, use, run = nil, {}, nil, usersOf(ctx, item), nil
+        local effect
+        changeable(item)
+
+        if not before and not after then
+            blocked = "Nothing came out of this change, so there is nothing to undo."
+        elseif not before then
+            -- It was new. It goes where deleted ones go.
+            does = "take " .. item.address .. " out of the pool"
+            if not now then
+                blocked = item.address .. " does not exist any more."
+            else
+                if now.print ~= after.print then newer[1] = "it holds something else now" end
+                local used = usedIn(use)
+                if used then newer[#newer + 1] = "it is in use: " .. usedText(used) end
+                tellBackups(ctx, item, use, true)
+                entry.moved = freeSlot(ctx, item)
+                run = function()
+                    if used then ctx:warn(address(what, entry.moved) .. KEPT) end
+                    move(ctx, item, entry.moved, now)
+                    decorate(ctx, { what = what, ref = entry.moved, address = address(what, entry.moved) }, { name = backupName(item, now) })
+                end
+            end
+        elseif not after then
+            local from = c.moved and { what = what, ref = c.moved, h = find(ctx, what, c.moved), address = address(what, c.moved) }
+            does = "put " .. item.address .. " back, with everything that uses it"
+            if now then
+                blocked = "There is something else in " .. item.address .. " now: \"" .. tostring(Obj.name(item.h)) .. "\". Move or delete it first."
+            elseif not from or not from.h then
+                blocked = "The backup " .. (from and from.address .. " " or "") .. "does not exist any more, so " .. item.address .. " cannot come back."
+            else
+                local kept = record(ctx, what, from.h)
+                if kept.print ~= before.print then newer[1] = "the backup " .. from.address .. " holds something else now" end
+                run = function()
+                    move(ctx, from, ref, kept)
+                    decorate(ctx, item, { name = before.name })
+                end
+            end
+        elseif not now then
+            blocked = item.address .. " does not exist any more."
+        else
+            local want, content = {}, before.print ~= after.print
+            local parts = {}
+            for _, field in ipairs({ "name", "appearance", "note" }) do
+                if before[field] ~= after[field] then
+                    want[field], parts[#parts + 1] = before[field], field
+                    if now[field] ~= after[field] and now[field] ~= before[field] then newer[#newer + 1] = "its " .. field .. " was changed" end
+                else
+                    want[field] = now[field] -- a copy brings its own along
+                end
+            end
+            if content then
+                table.insert(parts, 1, "content")
+                if now.print ~= after.print and now.print ~= before.print then newer[#newer + 1] = "it holds something else" end
+                local old = c.backup and find(ctx, what, c.backup)
+                if now.print == before.print then
+                    content = false
+                elseif not old or contentPrint(ctx, what, old) ~= before.print then
+                    blocked = "The backup " .. (c.backup and address(what, c.backup) .. " " or "") .. "is gone or was changed, so the old content of "
+                        .. item.address .. " cannot come back."
+                else
+                    effect = onStage(ctx, item, use, true)
+                    entry.backup = freeSlot(ctx, item)
+                end
+            end
+            if #parts == 0 then blocked = "Nothing came out of this change, so there is nothing to undo." end
+            does = "put back the " .. table.concat(parts, " and the ") .. " of " .. item.address
+            run = function()
+                if content then
+                    copyAway(ctx, item, now, entry.backup)
+                    send(ctx, item, use, now, a.allow_live, "Copy " .. address(what, c.backup) .. " At " .. item.address .. " /Overwrite /NoConfirmation")
+                    if not ctx:waitFor(0.5, function() return contentPrint(ctx, what, find(ctx, what, ref)) == before.print end) then
+                        fail("not_applied", "MA3 said OK, but the old content of " .. item.address .. " did not come back.")
+                    end
+                end
+                decorate(ctx, item, want)
+            end
+        end
+
+        local problem = blocked
+        if not blocked and not a.override then
+            if interrupted then
+                problem = "This change was interrupted, so it is not known what it did to " .. item.address .. ", or whether somebody changed it since then. "
+                    .. "Nothing was undone. Look at it; override=True undoes the change anyway."
+            elseif #newer > 0 then
+                problem = "Somebody changed " .. item.address .. " since then: " .. table.concat(newer, "; ")
+                    .. ". Nothing was undone. To go on anyway, use override=True."
+            end
+        end
+        if a.dry_run then
+            return { dry_run = true, summary = c.summary, does = Json.array({ does }), would_stop = problem or nil, live_effect = effect,
+                used_in = effect and usedIn(use) or nil }
+        end
+        if problem then fail(blocked and "cannot_undo" or interrupted and "interrupted" or "changed", problem) end
+        if not a.allow_live then Stage.stopIfLive(effect) end
+        ctx.summary = entry.summary
+        local id = change(ctx, item, now, entry, run, entry.backup and use)
+        return { undone = c.id, summary = c.summary, does = Json.array({ does }), change_id = id }
+    end
+end)() end
+-- end groups
+
+
+-- ---- recipes, phasers and MAtricks --------------------------------------------
+
+-- begin recipes
+do
+    -- A recipe line belongs to a part of a cue or to a preset: a group, a preset, and how the values are spread
+    -- over the fixtures (MAtricks). MA3 makes ("cooks") the values of the part from its lines by itself, after
+    -- every single change of a line. So a line is never changed in the cue itself: that would put each step in
+    -- between on stage. It is changed in a copy of the cue in the backup sequence, the draft. What comes out
+    -- there is known before the cue is touched, and one copy of the part brings it in.
+
+    -- What can be set, by the name that MA3 has for it. "range" has a From and a To.
+    local FIELDS, KINDS = {}, {}
+    local function field(name, kind, min, max)
+        FIELDS[#FIELDS + 1] = name
+        KINDS[lower(name)] = { name = name, kind = kind, min = min, max = max }
+    end
+    for _, axis in ipairs({ "X", "Y", "Z" }) do
+        field(axis, "whole", 0, 10000)
+        for _, name in ipairs({ "Wings", "Group", "Block", "Width" }) do field(axis .. name, "whole", 0, 10000) end
+        for _, name in ipairs({ "Shift", "Shuffle" }) do field(axis .. name, "whole", -10000, 10000) end
+        for _, side in ipairs({ "From", "To" }) do
+            field("Phase" .. side .. axis, "number", -36000, 36000)
+            field("Speed" .. side .. axis, "number", 0, 10000)
+            field("Fade" .. side .. axis, "number", 0, 86400)
+            field("Delay" .. side .. axis, "number", 0, 86400)
+        end
+        for _, name in ipairs({ "Inv", "InvB", "InvG", "InvW" }) do field(axis .. name, "yes") end
+        field("Invert" .. axis, "yes")
+    end
+    for _, name in ipairs({ "PhaserTransform", "SpeedMasterOverride" }) do field(name, "word") end
+
+    -- A field as it is set on this object itself, or nil. What it only has from its MAtricks is shown in <>.
+    local function own(h, f)
+        local text = Obj.text(h, f.name)
+        if text == nil or text == "" or text == "None" or text == "nil" or Obj.shown(h, f.name):match("^<.*>$") then return nil end
+        if f.kind == "yes" then if lower(text) == "yes" then return true end return nil end
+        if f.kind == "word" then return text end
+        -- The text of a speed is in Hz, and the raw value of a negative shift is a huge number.
+        return tonumber(f.kind == "whole" and text or Obj.get(h, f.name))
+    end
+
+    local function fieldsOn(h)
+        local out = {}
+        for _, name in ipairs(FIELDS) do out[name] = own(h, KINDS[lower(name)]) end
+        return next(out) and out or nil
+    end
+
+    -- What a line refers to, as an object or nil.
+    local function refersTo(h, name)
+        local v = Obj.get(h, name)
+        return Obj.is(v) and Obj.alive(v) and v or nil
+    end
+
+    -- The lines of a part as a text, for its fingerprint, or nil when it has none.
+    function Cue.recipes(ctx, part)
+        local out = {}
+        for i, h in ipairs(Obj.children(part)) do
+            out[#out + 1] = "line " .. i
+            for _, name in ipairs({ "Selection", "Values", "MAtricks", "Filter" }) do
+                local v = refersTo(h, name)
+                out[#out + 1] = v and Obj.addr(v) or "-"
+            end
+            if not refersTo(h, "Selection") or not refersTo(h, "Values") then out[#out + 1] = Obj.name(h) or "-" end
+            out[#out + 1] = Obj.text(h, "Enabled") or "-"
+            local fields = fieldsOn(h) or {}
+            for _, name in ipairs(sortedKeys(fields)) do out[#out + 1] = name .. "=" .. tostring(fields[name]) end
+            ctx:work(20)
+        end
+        return #out > 0 and table.concat(out, " ") or nil
+    end
+
+    local function numbered(h) return h and trim((Obj.no(h) or "") .. " " .. (Obj.name(h) or "")) or nil end
+
+    local function lineOut(i, h)
+        local values = refersTo(h, "Values")
+        return {
+            line = i, name = Obj.name(h), group = numbered(refersTo(h, "Selection")),
+            -- A phaser of the console has a generator there, for example "Sine", and that is no preset.
+            preset = values and (Obj.class(values) == "Preset" and trim((Preset.ref(values) or "") .. " " .. (Obj.name(values) or ""))
+                or Obj.name(values)) or nil,
+            matricks = numbered(refersTo(h, "MAtricks")), filter = numbered(refersTo(h, "Filter")),
+            enabled = lower(Obj.text(h, "Enabled") or "yes") == "yes", settings = fieldsOn(h),
+            makes_nothing = lower(Obj.text(h, "EmptyLastCooking") or "") == "yes" or nil,
+        }
+    end
+
+    local function linesOut(ctx, h)
+        local out = Json.array({})
+        for i, line in ipairs(Obj.children(h)) do
+            out[i] = lineOut(i, line)
+            ctx:work(20)
+        end
+        return out
+    end
+
+    operation("recipe.get", "read", "the query", function(ctx, a)
+        if a.preset then
+            local p = Preset.resolve(a.preset)
+            return { preset = p.ref, name = p.name, lines = linesOut(ctx, p.h) }
+        end
+        local seq, k = Seq.resolve(ctx, a.sequence), cueNumber(a.cue)
+        local snap = Cue.snapshot(ctx, Cue.need(seq, k))
+        local out, byHand = sequenceHead(seq), 0
+        out.cue, out.k, out.name, out.parts = cueText(k), k, snap.props.name, Json.array({})
+        for _, p in ipairs(snap.parts) do
+            local cooked = 0
+            for _, v in pairs(p.rows) do if v.cooked then cooked = cooked + 1 end end
+            byHand = byHand + p.count - cooked
+            if a.part == nil or p.no == a.part then
+                table.insert(out.parts, { part = p.no, lines = linesOut(ctx, p.h), cooked_values = cooked, other_values = p.count - cooked })
+            end
+        end
+        if #out.parts == 0 then fail("not_found", Cue.address(seq, k) .. " has no part " .. tostring(a.part) .. ".") end
+        -- The lines tell everything about a cue only when nothing else is in it.
+        out.print = printOf(snap, byHand == 0 and snap.readable and (a.part == nil or #snap.parts == 1))
+        return out
+    end)
+
+    local function poolOf(name)
+        local ok, pool = pcall(function() return DataPool()[name] end)
+        if not ok or not pool then fail("unreadable", "The pool \"" .. name .. "\" cannot be read.") end
+        return pool
+    end
+
+    -- An object of a pool by its number or name.   word: "Group" as the console and a person call it
+    local function pooled(pool, word, text)
+        local s = trim(text)
+        if lower(s:sub(1, #word + 1)) == lower(word) .. " " then s = trim(s:sub(#word + 2)) end
+        s = s:match('^"(.*)"$') or s
+        local found = {}
+        for _, h in ipairs(Obj.children(poolOf(pool))) do
+            if Obj.no(h) == tonumber(s) or (not tonumber(s) and lower(Obj.name(h) or "") == lower(s)) then found[#found + 1] = h end
+        end
+        if #found == 0 then fail("not_found", "There is no " .. word .. " \"" .. s .. "\".") end
+        if #found > 1 then fail("ambiguous", "Several of " .. pool .. " are called \"" .. s .. "\". Use the number.") end
+        return { h = found[1], addr = Obj.addr(found[1]), text = word .. " " .. Obj.no(found[1]) }
+    end
+
+    operation("matricks.list", "read", "the list", function(ctx)
+        local out = Json.array({})
+        for _, h in ipairs(Obj.children(poolOf("MAtricks"))) do
+            out[#out + 1] = { no = Obj.no(h), name = Obj.name(h), settings = fieldsOn(h) }
+            ctx:work(20)
+        end
+        return { matricks = out, total_count = #out }
+    end)
+
+    -- What was asked for as { { name, kind, value, text } }. A value of false takes the field away.
+    local function wantedFields(set)
+        local out = {}
+        for key, v in pairs(type(set) == "table" and set or {}) do
+            local f = KINDS[lower(tostring(key))]
+            if not f then
+                fail("bad_argument", "A recipe has no setting \"" .. tostring(key) .. "\". There are: " .. table.concat(FIELDS, ", ") .. ".")
+            end
+            local w = { name = f.name, kind = f.kind }
+            if v == false or lower(tostring(v)) == "none" or lower(tostring(v)) == "no" then
+                w.value, w.text = false, f.kind == "yes" and "No" or f.name == "SpeedMasterOverride" and "" or "None"
+            elseif f.kind == "yes" then
+                if v ~= true and lower(tostring(v)) ~= "yes" then fail("bad_argument", f.name .. " must be true or false.") end
+                w.value, w.text = true, "Yes"
+            elseif f.kind == "word" then
+                if type(v) ~= "string" or not v:match("^[A-Za-z0-9 ]+$") then fail("bad_argument", f.name .. " must be a word, as the console shows it.") end
+                w.value, w.text = v, v
+            else
+                if type(v) ~= "number" or v ~= v or v < f.min or v > f.max or (f.kind == "whole" and v ~= math.floor(v)) then
+                    fail("bad_argument", f.name .. " must be a "
+                        .. (f.kind == "whole" and "whole " or "") .. "number from " .. f.min .. " to " .. f.max .. ", or \"none\".")
+                end
+                w.value = v
+                w.text = f.kind == "whole" and string.format("%d", math.floor(v)) or (string.format("%.4f", v):gsub(",", "."))
+                if f.kind == "whole" and v == 0 and not f.name:match("^[XYZ]$") then w.value = false end -- the console has no 0 there
+            end
+            out[#out + 1] = w
+        end
+        table.sort(out, function(x, y) return x.name < y.name end)
+        return out
+    end
+
+    local function matches(h, w)
+        local now = own(h, w)
+        if w.value == false then return now == nil end
+        if type(w.value) == "number" then return type(now) == "number" and math.abs(now - w.value) <= 0.006 end
+        return lower(tostring(now)) == lower(tostring(w.value))
+    end
+
+    -- The lines of a part of a cue, nil when the part does not exist.
+    local function linesOf(seq, k, part)
+        local h = Cue.find(seq, k)
+        local p = h and Cue.part(h, part)
+        return p and Obj.children(p) or nil
+    end
+
+    -- Reads a cue until it does not change any more: MA3 cooks a moment after a command.
+    local function settled(ctx, seq, k)
+        local snap
+        for _ = 1, 20 do
+            ctx:pause(0.05)
+            local h = Cue.find(seq, k)
+            local now = h and Cue.snapshot(ctx, h) or nil
+            if now and snap and now.print.values == snap.print.values then return now end
+            snap = now
+        end
+        return snap
+    end
+
+    local WHERE = "The cue itself was not touched."
+
+    -- Changes the recipe lines of one part of a cue, see the start of this block.
+    --   what:  for the change log and the messages
+    --   run(draft, k, address): changes the draft, cue k of the sequence "draft". address: of its part. Returns what
+    --          goes into the answer
+    local function edit(ctx, a, seq, k, part, snap, known, what, run)
+        local steps = { { k = k, touches = true, trigger = not snap and Edit.triggerAfter(seq, k) or nil } }
+        if not a.allow_live then Stage.stopIfLive(Stage.effect(ctx, seq, steps)) end
+        ctx:openUndo("MCP: recipe in cue " .. cueText(k))
+        local backup = a.backup ~= false and Backup.copy(ctx, seq, k, snap, true) or nil
+        local draft = Backup.ready(ctx)
+        local cues = Seq.cues(draft)
+        local dk = ((#cues > 0 and cues[#cues].k // 1000 or 0) + 1) * 1000
+        local address = Cue.address(draft, dk)
+        local entry, was, before, final, new, out, target = nil, nil, nil, nil, nil, nil, nil
+        local ok, err = pcall(function()
+            ctx.step = "working on a copy of the cue"
+            if snap then
+                local source = Cue.find(seq, k)
+                if not source then Cue.unchanged(ctx, seq, k, snap) end
+                copyCue(ctx, Cue.address(seq, k), source, address, false)
+                local copy = settled(ctx, draft, dk)
+                if not copy or copy.print.values ~= snap.print.values then
+                    Cue.unchanged(ctx, seq, k, snap)
+                    fail("not_applied", "MA3 said OK, but the copy to work on is not the same as cue " .. cueText(k) .. ". " .. WHERE)
+                end
+            end
+            out = run(draft, dk, Cue.address(draft, dk, part))
+            new = settled(ctx, draft, dk)
+            if not new or not new.readable then fail("unreadable", "The console does not hand out what the recipe makes. " .. WHERE) end
+            local line = out.line and linesOf(draft, dk, part)[out.line]
+            out.recipe = line and lineOut(out.line, line) or nil
+            if out.recipe and out.recipe.enabled and out.recipe.makes_nothing then
+                fail("nothing_applied", "This recipe makes no values: the preset has nothing for these fixtures, or the settings leave no fixture over"
+                    .. " (the console names: " .. tostring(Obj.text(line, "FailedCookedPart")) .. "). " .. WHERE)
+            end
+
+            local page = pageWith(k, new.parts, fieldsOf((snap or new).props))
+            steps[1].silent = true -- after copying a part, MA3 writes nothing into other cues
+            steps[1].edit = function(book) return Book.with(book, k, page) end
+            before = Book.open(ctx, seq)
+            if snap then before = Book.with(before, k, pageOf(k, snap)) end
+            target = { k = k, part = part, action = snap and "recipe" or "create", before = Cue.record(snap), backup = backup, read = known or nil }
+            ctx.step = "changing the cue"
+            was = changeValues(ctx, seq, k, snap, nil, steps, {}, a.allow_live, function()
+                entry = Log.begin(ctx, { kind = "cue", sequence = seq.no, targets = Json.array({ target }), behind = reachedFrom(before, k),
+                    summary = what .. " in sequence " .. seq.no .. " cue " .. cueText(k) .. (part > 0 and " part " .. part or "") })
+                local old = {}
+                for _, p in ipairs(snap and snap.parts or {}) do old[p.no] = Cue.valuesPrint(ctx, { p }) end
+                -- This part comes first: as long as it cooks the same values, MA3 drops them from a copy of another one.
+                local order = { part }
+                for _, p in ipairs(new.parts) do if p.no ~= part then order[#order + 1] = p.no end end
+                local now = {}
+                for _, p in ipairs(new.parts) do now[p.no] = Cue.valuesPrint(ctx, { p }) end
+                for _, no in ipairs(order) do
+                    if old[no] ~= now[no] then copyPart(ctx, address, Cue.address(seq, k), no, true) end
+                end
+            end)
+            final = settled(ctx, seq, k)
+            if not final or final.print.values ~= new.print.values then
+                fail("stored_wrong", "MA3 said OK, but cue " .. cueText(k) .. " does not hold what the recipe makes.")
+            end
+        end)
+
+        -- From here on nothing is changed any more, only cleaned up and written down.
+        local wasCleaning = ctx.cleaning
+        ctx.cleaning, ctx.guard = true, nil
+        local gone, problem = pcall(function()
+            if not Cue.find(draft, dk) then return end
+            ctx:cmd("Delete " .. address .. " /NoConfirmation")
+            if not ctx:waitFor(0.5, function() return Cue.find(draft, dk) == nil end) then error("it is still there", 0) end
+        end)
+        if not gone then
+            ctx:warn("The copy that I worked on, cue " .. cueText(dk) .. " of sequence " .. draft.no
+                .. " (" .. BACKUP_SEQUENCE_NAME .. "), could not be deleted: "
+                .. (type(problem) == "table" and problem.message or tostring(problem)) .. ". It does no harm.")
+        end
+        if entry then
+            if not ok then
+                pcall(function()
+                    local h = Cue.find(seq, k)
+                    final = h and Cue.snapshot(ctx, h) or nil
+                end)
+                if type(err) ~= "table" then err = { code = "plugin_error", message = "The plugin ran into an error: " .. tostring(err) } end
+                err.message = err.message .. " Look at the cue, or put the old state back with ma3_undo_change(\"" .. entry.id .. "\")."
+            end
+            target.after, target.gone = Cue.record(final), not final or nil
+            Log.close(ctx, entry, ok, err)
+        end
+        if not ok then
+            -- Only the copy was changed so far.
+            ctx.touched = false
+            error(err, 0)
+        end
+
+        local function count(cue)
+            local n, rows = 0, {}
+            for _, p in ipairs(cue and cue.parts or {}) do for ui, v in pairs(p.rows) do rows[p.no .. " " .. ui], n = Value.canon(v), n + 1 end end
+            return rows, n
+        end
+        local old, now, changed = count(snap), count(final), 0
+        for key, v in pairs(now) do if old[key] ~= v then changed = changed + 1 end end
+        for key in pairs(old) do if now[key] == nil then changed = changed + 1 end end
+        out.part, out.values_changed, out.change_id, out.backup = part > 0 and part or nil, changed, entry.id, backupInfo(backup)
+        local replaced = 0
+        for _, p in ipairs(snap and snap.parts or {}) do
+            local rows = Cue.rowsOf(final, p.no)
+            for ui, v in pairs(p.rows) do if not v.cooked and (not rows[ui] or rows[ui].cooked) then replaced = replaced + 1 end end
+        end
+        if replaced > 0 then
+            ctx:warn(replaced .. " values that were stored in the cue without a recipe are gone, the recipe makes them now. Deleting the recipe does not bring"
+                .. " them back, ma3_undo_change does.")
+        end
+        local names = snap and fieldNames(fieldsOf(snap.props), fieldsOf(final.props)) or {}
+        if #names > 0 then ctx:warn("Somebody or MA3 also changed " .. table.concat(names, ", ") .. " of the cue. Please look at it.") end
+        if out.recipe and out.recipe.enabled and changed == 0 then
+            ctx:warn("Nothing about the values of the cue is different now. Values that were stored without a recipe, or a later line, can hide this one.")
+        end
+        local after = Book.with(before, k, pageOf(k, final))
+        out.tracks_into = Book.later(ctx, before, after, k)
+        tellOpen(ctx, after, out.tracks_into)
+        Stage.moved(ctx, seq, was, before, after, k, not snap and k or nil)
+        ctx.cleaning = wasCleaning
+        noteNext(ctx, seq, k)
+        out.print = known and final.print or nil
+        return out
+    end
+
+    -- What both tools start with.
+    local function start(ctx, a, new)
+        Preview.needClean()
+        local seq, k, part = Seq.resolve(ctx, a.sequence), cueNumber(a.cue), integer(a.part, "The part", 0, 255, 0)
+        checkEditable(seq, k)
+        local h = new and Cue.find(seq, k) or (not new and Cue.need(seq, k)) or nil
+        local snap = h and Cue.snapshot(ctx, h) or nil
+        local lines = h and linesOf(seq, k, part) or {}
+        if a.line and not lines[a.line] then
+            fail("not_found", Cue.address(seq, k, part) .. " has no recipe line " .. tostring(a.line)
+                .. ", it has " .. #lines .. ". ma3_get_recipes shows them.")
+        end
+        local problem, known = Cue.guard(seq, k, snap, a.seen, a.override, "values", a.dry_run)
+        local out = sequenceHead(seq)
+        out.cue, out.k = cueText(k), k
+        local function dry(does)
+            out.k, out.dry_run, out.does, out.exists = nil, true, does, h ~= nil
+            out.recipe = a.line and lineOut(a.line, lines[a.line]) or nil
+            out.would_stop = problem and problem.message or nil
+            out.live_effect = Stage.effect(ctx, seq, { { k = k, touches = true, trigger = not snap and Edit.triggerAfter(seq, k) or nil } })
+            return out
+        end
+        local function change(what, run)
+            for key, v in pairs(edit(ctx, a, seq, k, part, snap, known, what, run)) do out[key] = v end
+            return out
+        end
+        return dry, change, part, #lines
+    end
+
+    local function assign(ctx, address, h, what, property)
+        ctx:cmd("Assign " .. what.text .. " At " .. address .. " /NoConfirmation", true)
+        if not ctx:waitFor(0.5, function() local v = refersTo(h, property) return v and Obj.addr(v) == what.addr end) then
+            fail("not_applied", "MA3 said OK, but " .. what.text .. " is not in the recipe. " .. WHERE)
+        end
+    end
+
+    -- MA3 cooks by itself, but there are two things that it only does with this command: a line takes the place of
+    -- values that were stored by hand, and what a line had taken out of other parts comes back when it goes away.
+    -- It replaces the values by hand under every line of the cue. So this is not sent without need.
+    --   new: the line has another group or preset now
+    local function cook(ctx, draft, k, new)
+        local h = Cue.find(draft, k)
+        if not new and not (h and #Cue.parts(h) > 1) then return end
+        ctx:cmd("Cook " .. Cue.address(draft, k) .. " /Merge /NoConfirmation", true)
+    end
+
+    operation("recipe.set", "program", "the recipe", function(ctx, a)
+        if a.line ~= nil then a.line = integer(a.line, "The line", 1, 1000) end
+        local group = a.group and pooled("Groups", "Group", a.group) or nil
+        local preset = a.preset and Preset.resolve(a.preset) or nil
+        if preset then preset.text = "Preset " .. preset.ref end
+        local noMatricks = a.matricks ~= nil and lower(trim(a.matricks)) == "none"
+        local matricks = a.matricks ~= nil and not noMatricks and pooled("MAtricks", "MAtricks", a.matricks) or nil
+        local fields = {}
+        for _, w in ipairs(wantedFields(a.set)) do
+            if a.line or w.value ~= false then fields[#fields + 1] = w end -- a new line has nothing to clear
+        end
+        if not a.line and not (group and preset) then fail("bad_argument", "A new recipe line needs a group and a preset.") end
+        if a.line and not (group or preset or matricks or noMatricks or a.enabled ~= nil or #fields > 0) then
+            fail("bad_argument", "There is nothing to change: pass what line " .. a.line .. " should get.")
+        end
+        local does = Json.array({})
+        for _, x in ipairs({ group or false, preset or false, matricks or false }) do if x then does[#does + 1] = x.text end end
+        if noMatricks then does[#does + 1] = "no MAtricks" end
+        for _, w in ipairs(fields) do does[#does + 1] = w.name .. " " .. (w.text == "" and "None" or type(w.value) == "number" and plain(w.value) or w.text) end
+        if a.enabled ~= nil then does[#does + 1] = a.enabled and "switched on" or "switched off" end
+
+        local dry, change, part, count = start(ctx, a, true)
+        local what = (a.line and "Changed recipe line " .. a.line or "Added recipe line " .. count + 1) .. " (" .. table.concat(does, ", ") .. ")"
+        if a.dry_run then return dry(does) end
+        return change(what, function(draft, k, address)
+            local no = a.line
+            if not no then
+                -- A store takes what is in the programmer into the line, and in Preview with an empty one that is nothing.
+                Preview.run(ctx, "adding a recipe line", function()
+                    ctx:cmd("Store " .. address .. "." .. (count + 1) .. " /NoConfirmation", true)
+                end, function() return WHERE end)
+                no = count + 1
+            end
+            local lines
+            ctx:waitFor(0.5, function() lines = linesOf(draft, k, part) return lines and #lines == math.max(count, no) end)
+            local h = lines and #lines == math.max(count, no) and lines[no]
+            if not h then fail("not_applied", "MA3 said OK, but it did not make a recipe line. " .. WHERE) end
+            local line = address .. "." .. no
+            if group then assign(ctx, line, h, group, "Selection") end
+            if matricks then assign(ctx, line, h, matricks, "MAtricks") end
+            local function set(name, text, done)
+                ctx:cmd("Set " .. line .. ' Property "' .. name .. '" "' .. text .. '"', true)
+                if not ctx:waitFor(0.5, done) then
+                    fail("not_applied", "MA3 said OK, but " .. name .. " of the recipe is \"" .. tostring(Obj.text(h, name))
+                        .. "\" and not \"" .. text .. "\". " .. WHERE)
+                end
+            end
+            if noMatricks then set("MAtricks", "", function() return not refersTo(h, "MAtricks") end) end
+            for _, w in ipairs(fields) do set(w.name, w.text, function() return matches(h, w) end) end
+            if a.enabled ~= nil then
+                set("Enabled", a.enabled and "Yes" or "No", function() return (lower(Obj.text(h, "Enabled") or "") == "yes") == a.enabled end)
+            end
+            if preset then assign(ctx, line, h, preset, "Values") end
+            cook(ctx, draft, k, group or preset)
+            return { line = no, does = does }
+        end)
+    end)
+
+    operation("recipe.delete", "program", "deleting a recipe", function(ctx, a)
+        a.line = integer(a.line, "The line", 1, 1000)
+        local dry, change, part, count = start(ctx, a, false)
+        if a.dry_run then return dry(Json.array({ "delete line " .. a.line .. " and the values that it makes" })) end
+        return change("Deleted recipe line " .. a.line, function(draft, k, address)
+            ctx:cmd("Delete " .. address .. "." .. a.line .. " /NoConfirmation", true)
+            if not ctx:waitFor(0.5, function() local lines = linesOf(draft, k, part) return lines and #lines == count - 1 end) then
+                fail("not_applied", "MA3 said OK, but the recipe line is still there. " .. WHERE)
+            end
+            cook(ctx, draft, k)
+            return { deleted_line = a.line, lines_left = count - 1 }
+        end)
+    end)
+
+    -- Whether a line of this part takes its values from the preset at this address.
+    function Cue.usesPreset(part, address)
+        for _, line in ipairs(Obj.children(part)) do
+            local v = refersTo(line, "Values")
+            if v and Obj.addr(v) == address then return true end
+        end
+        return false
+    end
+end
+
+-- Phaser presets. In a block of its own: Lua allows 200 local variables at a time.
+do
+    -- The attributes of a preset as { [attribute] = value }, see Value. A universal preset holds one fixture.
+    local function presetRows(ctx, h)
+        local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+        local rows, out = {}, {}
+        for key, d in pairs(ok and type(data) == "table" and data or {}) do
+            if type(key) == "number" and type(d) == "table" then Value.read(rows, tonumber(d.ui_channel_index) or key, d) end
+        end
+        for ui, v in pairs(rows) do
+            local name = Channel.info(ctx, ui).attribute .. (ui % 1 == 0 and "" or " relative")
+            out[name] = out[name] or v
+        end
+        return out, countKeys(rows)
+    end
+
+    -- One number for every step, or a list with one for each.
+    local function perStep(v, what, steps, default)
+        if v == nil then v = default end
+        if type(v) ~= "table" then v = { v } end
+        if #v ~= 1 and #v ~= steps then fail("bad_argument", what .. " needs one number, or one for each of the " .. steps .. " steps.") end
+        local out = {}
+        for i = 1, steps do out[i] = percent(v[i] or v[1], what) end
+        return out
+    end
+
+    -- What SetProgPhaser needs, checked:  { ref, pool, name, items = { { name, index, value } } }
+    local function phaserOf(a)
+        local pool, no = trim(a.preset or ""):gsub("^[Pp]reset +", ""):match("^(%d+)%.(%d+)$")
+        pool, no = tonumber(pool), tonumber(no)
+        if not no or no < 1 or no > 9999 then fail("bad_argument", "The preset must be a pool and a number, for example \"21.40\".") end
+        local there
+        for _, p in ipairs(Preset.pools()) do there = there or (Obj.no(p) == pool and p) end
+        if not there then fail("not_found", "There is no preset pool " .. pool .. ".") end
+        local p = { pool = there, no = no, ref = pool .. "." .. no, name = cleanName(a.name), items = {} }
+        local speed = a.speed
+        if speed ~= nil and (type(speed) ~= "number" or speed ~= speed or speed < 0 or speed > 1000) then
+            fail("bad_argument", "speed must be a number of beats per minute from 0 to 1000.")
+        end
+        for _, w in ipairs(type(a.attributes) == "table" and a.attributes or {}) do
+            local name, levels = w.attribute, type(w.values) == "table" and w.values or {}
+            local item = { name = name, index = attributeIndex(name), value = { speed = speed and speed / 60 or nil, phase = w.phase or 0, measure = 100 } }
+            if #levels < 2 or #levels > 32 then fail("bad_argument", tostring(name) .. " needs 2 to 32 steps.") end
+            if type(item.value.phase) ~= "number" or item.value.phase ~= item.value.phase or math.abs(item.value.phase) > 360 then
+                fail("bad_argument", "The phase of " .. name .. " must be from -360 to 360 degrees.")
+            end
+            local width, trans = perStep(a.width, "width", #levels, 100), perStep(a.transition, "transition", #levels, 100)
+            local accel, decel = perStep(a.accel, "accel", #levels, 0), perStep(a.decel, "decel", #levels, 0)
+            for i, level in ipairs(levels) do
+                if type(level) ~= "number" or level ~= level or level > 100 or level < (a.relative and -100 or 0) then
+                    fail("bad_argument", "The values of " .. name .. " must be from " .. (a.relative and "-100" or "0") .. " to 100.")
+                end
+                item.value[i] = { [a.relative and "relative" or "absolute"] = level, width = width[i], trans = trans[i], accel = accel[i], decel = decel[i] }
+            end
+            for _, other in ipairs(p.items) do if other.index == item.index then fail("bad_argument", name .. " is in the list twice.") end end
+            p.items[#p.items + 1] = item
+        end
+        if #p.items == 0 or #p.items > 32 then fail("bad_argument", "A phaser needs 1 to 32 attributes.") end
+        return p
+    end
+
+    local function presetAt(p)
+        for _, h in ipairs(Obj.children(p.pool)) do if Obj.no(h) == p.no then return h end end
+        return nil
+    end
+
+    -- A fixture that has all of these attributes itself. The preset is universal: which one it is does not matter.
+    local function modelFixture(ctx, items)
+        for sf = 0, Fixture.count() - 1 do
+            local channels = {}
+            for _, item in ipairs(items) do
+                local ui = Channel.of(sf, item.index)
+                if not ui then channels = nil break end
+                channels[item.name] = ui
+            end
+            if channels then return channels end
+            ctx:work(#items)
+        end
+        fail("nothing_applied", "No fixture in the patch has all of these attributes. Make one preset for each kind of attribute.")
+    end
+
+    -- Stores the preset and reads it back.   entry: of the change log
+    local function storePhaser(ctx, p, a, entry)
+        local channels, rows = modelFixture(ctx, p.items), {}
+        Preview.run(ctx, "storing phaser preset " .. p.ref, function(pv)
+            ctx:hold(function()
+                local set = {}
+                for _, ui in pairs(channels) do
+                    set[ui] = true
+                    Prog.read(rows, ui)
+                end
+                pv.free(set, rows)
+                Station.check()
+                if not Preview.active() then fail("left_preview", "The console left Preview. Nothing was stored.") end
+                rows = {}
+                for _, item in ipairs(p.items) do
+                    SetProgPhaser(channels[item.name], item.value)
+                    Prog.read(rows, channels[item.name])
+                end
+                pv.put(rows)
+            end)
+            ctx:pause()
+            for _, item in ipairs(p.items) do
+                rows = {}
+                Prog.read(rows, channels[item.name])
+                local v = rows[channels[item.name] + (a.relative and Value.RELATIVE or 0)]
+                if not v or not v.active or #v.steps ~= #item.value then
+                    fail("not_applied", "MA3 did not take the steps for " .. item.name .. ". Nothing was stored.")
+                end
+                pv.put(rows)
+            end
+            if presetAt(p) then fail("changed", "Somebody stored preset " .. p.ref .. " in the meantime. Nothing was stored.") end
+            ctx:cmd("Store Preset " .. p.ref .. " /Universal /Programmer /Active /NoConfirmation", true)
+            ctx:waitFor(0.5, function() local h = presetAt(p) return h and select(2, presetRows(ctx, h)) >= #p.items end)
+        end, function() return "Preset " .. p.ref .. " was stored." end)
+        local h = presetAt(p)
+        if not h then fail("not_applied", "MA3 said OK, but there is no preset " .. p.ref .. ".") end
+        if p.name then
+            ctx:cmd("Label Preset " .. p.ref .. ' "' .. p.name .. '"', true)
+            if not ctx:waitFor(0.5, function() return Obj.name(h) == p.name end) then
+                ctx:warn("The preset is called \"" .. tostring(Obj.name(h)) .. "\": MA3 adds a number when the pool has \"" .. p.name .. "\" already.")
+            end
+        end
+        local now, wrong = presetRows(ctx, h), {}
+        for _, item in ipairs(p.items) do
+            local v = now[item.name .. (a.relative and " relative" or "")]
+            local same = v and #v.steps == #item.value and Value.near(v.phase or 0, item.value.phase % 360) and Value.near(v.speed or 1, item.value.speed or 1)
+            for i, step in ipairs(same and v.steps or {}) do
+                local w = item.value[i]
+                same = same and Value.near(step.level, w.relative or w.absolute) and Value.near(step.width or 100, w.width)
+                    and Value.near(step.trans or 0, w.trans)
+                    and Value.near(step.accel or 0, w.accel) and Value.near(step.decel or 0, w.decel)
+            end
+            if not same then wrong[#wrong + 1] = item.name end
+            now[item.name .. (a.relative and " relative" or "")] = nil
+        end
+        for name in pairs(now) do wrong[#wrong + 1] = name end
+        if #wrong > 0 then
+            table.sort(wrong)
+            fail("stored_wrong", "MA3 said OK, but preset " .. p.ref .. " does not hold what was asked: " .. table.concat(wrong, ", ")
+                .. ". Take it away with ma3_undo_change(\"" .. entry.id .. "\").")
+        end
+        return h
+    end
+
+    operation("phaser.store", "program", "storing the phaser", function(ctx, a)
+        Preview.needClean()
+        Edit.checkStorePreferences()
+        local p = phaserOf(a)
+        if presetAt(p) then
+            fail("exists", "There is a preset " .. p.ref .. " already. This only makes new ones, so take a free number: ma3_list_presets shows what is there.")
+        end
+        local out = { preset = p.ref, name = p.name }
+        if a.dry_run then
+            modelFixture(ctx, p.items)
+            out.dry_run, out.attributes = true, #p.items
+            return out
+        end
+        local entry = { summary = "Stored phaser preset " .. p.ref .. (p.name and " " .. p.name or "") }
+        local h
+        out.change_id = Thing.newPreset(ctx, p.ref, entry, function() h = storePhaser(ctx, p, a, entry) end)
+        out.name, out.attributes = Obj.name(h), #p.items
+        return out
+    end)
+end
+-- end recipes
+
+
+-- ---- fixture positions in 3D --------------------------------------------------
+
+-- begin positions
+do (function() -- a function of its own: this file has almost 200 locals, and that is the limit
+    -- Meters and degrees, in the order of the answers. x goes to the right as the audience sees it, y to the
+    -- back and z up. MA3 turns a fixture around x first, then around y, then around z.
+    local FIELDS = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "rot_x", "RotX" }, { "rot_y", "RotY" }, { "rot_z", "RotZ" } }
+    local AXES = "Meters. x: to the right as the audience sees it, y: to the back, z: up. Degrees, 0 is left out: a fixture without rotation hangs and points "
+        .. "straight down, rot_x turns its beam to the back (negative: to the audience), rot_z turns it counterclockwise as seen from above."
+    local FARTHEST = 1000   -- meters
+    local MOST_ROWS = 100   -- fixtures in the answer to a change
+    local AIMED = { "XYZ_X", "XYZ_Y", "XYZ_Z", "XYZ_MArker" }
+    local FROM_XYZ = " by XYZ values or a MArker now, not by pan and tilt. MA3 works out pan and tilt from the position of the fixture, so "
+
+    local function handle(sf) return GetSubfixture(sf) end
+
+    local function indexOf(h)
+        local n = tonumber(Obj.field(h, "SubfixtureIndex"))
+        return n and n < 0xFFFFFFFF and math.floor(n) or nil
+    end
+
+    local function angle(v)
+        if v > 180 or v < -180 then v = (v + 180) % 360 - 180 end
+        return math.floor(v * 100 + 0.5) / 100 + 0.0
+    end
+
+    -- MA3 keeps a rotation as a quaternion (RotDirect) and works out the three angles from it, with rot_y from
+    -- -90 to 90: 0, 120, 0 comes back as 180, 60, 180, and close to 90 rot_x and rot_z are one and the same
+    -- turn. So rotations are sent, compared and noted as the quaternion: { x, y, z, w }.
+    local function quaternion(at)
+        local x, y, z = math.rad(at.rot_x) / 2, math.rad(at.rot_y) / 2, math.rad(at.rot_z) / 2
+        local sx, cx, sy, cy, sz, cz = math.sin(x), math.cos(x), math.sin(y), math.cos(y), math.sin(z), math.cos(z)
+        return { cz * cy * sx - sz * sy * cx, cz * sy * cx + sz * cy * sx, sz * cy * cx - cz * sy * sx, cz * cy * cx + sz * sy * sx }
+    end
+
+    local function written(q)
+        local out = {}
+        for i = 1, 4 do out[i] = string.format("%.6f", q[i]):gsub(",", ".") .. "" end
+        return table.concat(out, ",")
+    end
+
+    local function parsed(text)
+        local q, size = {}, 0
+        for n in tostring(text or ""):gmatch("[^,]+") do q[#q + 1] = tonumber(trim(n)) end
+        if #q ~= 4 then return nil end
+        for i = 1, 4 do size = size + q[i] ^ 2 end
+        if size < 0.5 then return { 0, 0, 0, 1 } end
+        for i = 1, 4 do q[i] = q[i] / math.sqrt(size) end
+        return q
+    end
+
+    -- Whether two quaternions are different turns. Both signs are the same one.
+    local function turned(p, q)
+        local plus, minus = 0, 0
+        for i = 1, 4 do plus, minus = math.max(plus, math.abs(p[i] - q[i])), math.max(minus, math.abs(p[i] + q[i])) end
+        return math.min(plus, minus) > 0.00002
+    end
+
+    -- { x =, y =, z =, rot_x =, rot_y =, rot_z =, turn = }, or nil for a cell: those have no position of their own.
+    local function placeOf(h)
+        local out = {}
+        for _, f in ipairs(FIELDS) do
+            out[f[1]] = tonumber(Obj.text(h, f[2]))
+            if not out[f[1]] then return nil end
+        end
+        out.turn = Obj.text(h, "RotDirect")
+        if not parsed(out.turn) then return nil end
+        return out
+    end
+
+    -- Whether a fixture is somewhere else than "there" says. Only what "there" has counts.
+    local function differs(now, there)
+        for _, key in ipairs({ "x", "y", "z" }) do if there[key] and math.abs(now[key] - there[key]) > 0.0005 then return true end end
+        return there.turn ~= nil and turned(parsed(now.turn), parsed(there.turn))
+    end
+
+    local function amount(v, what, limit)
+        if type(v) ~= "number" or v ~= v or math.abs(v) > limit then
+            fail("bad_argument", what .. " must be a number from -" .. limit .. " to " .. limit .. ". Positions are in meters, rotations in degrees.")
+        end
+        return v
+    end
+
+    local function point(v, what)
+        if type(v) ~= "table" or #v ~= 3 then fail("bad_argument", what .. " must be a point [x, y, z] in meters.") end
+        return { amount(v[1], "x of " .. what, FARTHEST), amount(v[2], "y of " .. what, FARTHEST), amount(v[3], "z of " .. what, FARTHEST) }
+    end
+
+    -- Patch indices of a selection in its order, without a command: the selection of the user stays as it is.
+    -- Cells in a group stand for their fixture. "" is every fixture with an ID.
+    local function expand(ctx, text)
+        local list, set, ids = {}, {}, nil
+        local function all()
+            if ids then return ids end
+            ids = {}
+            for sf = 0, Fixture.count() - 1 do
+                local h = handle(sf)
+                local fid = h and tonumber(Obj.field(h, "fid"))
+                if fid then ids[#ids + 1] = { fid = fid, sf = sf } end
+                ctx:work(1)
+            end
+            table.sort(ids, function(a, b) return a.fid < b.fid end)
+            return ids
+        end
+        local function noCells() fail("bad_argument", "A cell has no position of its own. Use the whole fixture, for example 201 and not 201.1.") end
+        local function members(group, out)
+            for _, e in ipairs(Selection.members(group) or {}) do
+                local h = handle(e.sf)
+                while h and indexOf(h) and not placeOf(h) do h = Obj.parent(h) end
+                out[#out + 1] = h and indexOf(h) or nil
+                ctx:work(3)
+            end
+        end
+        local function found(t)
+            local out = {}
+            if t.kind == "Fixture" and t.range then
+                local from, to = t.text:match("^Fixture (%d+) Thru *(%d*)$")
+                if not from then noCells() end
+                from, to = tonumber(from), tonumber(to) or math.huge
+                for _, e in ipairs(all()) do if e.fid >= math.min(from, to) and e.fid <= math.max(from, to) then out[#out + 1] = e.sf end end
+                if from > to then for i = 1, #out // 2 do out[i], out[#out + 1 - i] = out[#out + 1 - i], out[i] end end
+            elseif t.kind == "Fixture" then
+                if t.number and t.number:find(".", 1, true) then noCells() end
+                out[1] = t.number and Fixture.find(t.number) or indexOf(Obj.at(t.text))
+            elseif t.range then
+                local from, to = t.text:match("^Group (%d+) Thru *(%d*)$")
+                if not from then fail("bad_argument", "Cannot read \"" .. t.text .. "\" as a range of groups.") end
+                from, to = tonumber(from), tonumber(to) or math.huge
+                local groups = {}
+                for _, g in ipairs(Obj.children(DataPool().Groups)) do
+                    local no = Obj.no(g)
+                    if no and no >= math.min(from, to) and no <= math.max(from, to) then groups[#groups + 1] = { no = no, h = g } end
+                end
+                table.sort(groups, function(a, b) if from > to then return a.no > b.no end return a.no < b.no end)
+                for _, g in ipairs(groups) do members(g.h, out) end
+            else
+                members(Obj.at(t.text), out)
+            end
+            return out
+        end
+        local function add(sf) if not set[sf] then set[sf], list[#list + 1] = true, sf end end
+        if trim(text or "") == "" then
+            for _, e in ipairs(all()) do add(e.sf) end
+        else
+            local terms = Selection.parse(text)
+            Selection.verify(terms)
+            for _, t in ipairs(terms) do
+                local some = found(t)
+                if t.op == "-" then
+                    local gone, rest = {}, {}
+                    for _, sf in ipairs(some) do gone[sf], set[sf] = true, nil end
+                    for _, sf in ipairs(list) do if not gone[sf] then rest[#rest + 1] = sf end end
+                    list = rest
+                else
+                    for _, sf in ipairs(some) do add(sf) end
+                end
+            end
+        end
+        if #list == 0 then fail("not_found", "\"" .. tostring(text) .. "\" has no fixtures in it.") end
+        return list
+    end
+
+    -- What a fixture is in: a grouping fixture, a truss or another fixture, or nil.
+    local function above(h)
+        local p = Obj.parent(h)
+        return p and indexOf(p) and placeOf(p) and p or nil
+    end
+
+    -- Where a fixture is on the stage: MA3 turns and moves everything in a grouping fixture together with it.
+    -- The second result tells whether that is somewhere else than its own values say.
+    local function onStage(h)
+        local at = placeOf(h)
+        local p, x, y, z, moved, depth = above(h), at.x, at.y, at.z, false, 0
+        while p and depth < 8 do
+            local q = placeOf(p)
+            local function turn(a, b, degrees)
+                local r = math.rad(degrees)
+                return a * math.cos(r) - b * math.sin(r), a * math.sin(r) + b * math.cos(r)
+            end
+            y, z = turn(y, z, q.rot_x)
+            z, x = turn(z, x, q.rot_y)
+            x, y = turn(x, y, q.rot_z)
+            x, y, z = x + q.x, y + q.y, z + q.z
+            for _, f in ipairs(FIELDS) do moved = moved or q[f[1]] ~= 0 end
+            p, depth = above(p), depth + 1
+        end
+        return { x = round(x), y = round(y), z = round(z) }, moved
+    end
+
+    local function short(at)
+        local out = {}
+        for _, f in ipairs(FIELDS) do if #f[1] == 1 or at[f[1]] ~= 0 then out[f[1]] = at[f[1]] end end
+        return out
+    end
+
+    -- Labels in the order of the patch: "1, 2, 3 and 9 more"
+    local function some(ctx, sfs)
+        local out = {}
+        for i = 1, math.min(#sfs, 10) do out[i] = tostring(Fixture.label(Fixture.info(ctx, sfs[i]))) end
+        return table.concat(out, ", ") .. (#sfs > 10 and " and " .. #sfs - 10 .. " more" or "")
+    end
+
+    -- Moving a fixture only changes its picture in 3D, with one exception. With XYZ values MA3 works out pan and
+    -- tilt from where the fixture is, so the real one turns. Returns a sentence when that would happen now, or nil.
+    local function effectOf(ctx, set)
+        local indices, marker, out = {}, false, {}
+        for _, name in ipairs(AIMED) do
+            local ok, i = pcall(function() return (GetAttributeIndex(name)) end)
+            if ok and i then indices[#indices + 1] = { name = name, i = i } end
+        end
+        local function active(sf, only)
+            for _, a in ipairs(indices) do
+                local ui = (not only or a.name == only) and Channel.of(sf, a.i)
+                if ui and (Channel.source(ui) or Channel.source(ui + Value.RELATIVE)) then return true end
+            end
+            return false
+        end
+        local moved = Fixture.family(ctx, set)
+        for _, sf in ipairs(sortedKeys(moved)) do
+            local h = handle(sf)
+            marker = marker or h and Obj.text(h, "IDType") == "MArker"
+            if active(sf) then out[#out + 1] = sf end
+            ctx:work(4)
+        end
+        if marker then -- whatever points at it goes along
+            for sf = 0, Fixture.count() - 1 do
+                if not moved[sf] and active(sf, "XYZ_MArker") then out[#out + 1] = sf end
+                ctx:work(2)
+            end
+        end
+        if #out == 0 then return nil end
+        return "Fixture " .. some(ctx, out) .. (#out == 1 and " is aimed" or " are aimed") .. FROM_XYZ
+            .. (#out == 1 and "the real fixture would turn" or "the real fixtures would turn")
+    end
+
+    local function stopIfAimed(effect)
+        if effect then
+            fail("would_change_stage", effect .. ". This would change the stage output now, so it was not done. "
+                .. "Wait until those values are gone, or pass allow_live=True if the operator agrees.")
+        end
+    end
+
+    -- Sends what is needed and reads it back: one step for Oops, one line in the change log.
+    --   items: list of { address =, h =, to = { x =, y =, z =, turn = } }, with only what changes
+    local PROPERTIES = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "turn", "RotDirect" } }
+    --   check: looks once more, right before the first command, whether something speaks against it
+    local function move(ctx, summary, items, undoOf, check)
+        local entry = { kind = "positions", summary = summary, undo_of = undoOf, items = Json.array({}) }
+        local function only(at, to)
+            local out = {}
+            for _, p in ipairs(PROPERTIES) do if to[p[1]] then out[p[1]] = at[p[1]] end end
+            return out
+        end
+        for i, item in ipairs(items) do
+            entry.items[i] = { address = item.address, name = Obj.name(item.h), before = only(placeOf(item.h), item.to) }
+        end
+        ctx.summary = summary
+        -- All of it in one frame, so that nobody can open the patch or start a cue in between.
+        return ctx:hold(function()
+            local open = Thing.patchOpen()
+            if open then fail("busy", open) end
+            check()
+            for i, item in ipairs(items) do
+                if indexOf(item.h) == nil or differs(placeOf(item.h), entry.items[i].before) then
+                    fail("changed", "Somebody moved " .. item.address .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                end
+            end
+            local _, id = Thing.change(ctx, entry, function()
+                for i, item in ipairs(items) do
+                    for _, p in ipairs(PROPERTIES) do
+                        local v = item.to[p[1]]
+                        if v then
+                            ctx:cmd("Set " .. item.address .. ' Property "' .. p[2] .. '" "' .. (p[1] == "turn" and v or plain(v)) .. '"', true)
+                            local now = placeOf(item.h)
+                            entry.items[i].after = only(now, item.to)
+                            if differs(now, { [p[1]] = v }) then
+                                fail("not_applied", "MA3 said OK, but " .. p[2] .. " of " .. item.address .. " is \"" .. tostring(now[p[1]])
+                                    .. "\" and not \"" .. tostring(v) .. "\".")
+                            end
+                        end
+                    end
+                    ctx:work(20)
+                end
+            end)
+            return id
+        end)
+    end
+
+    -- Moves fixtures.   plans: list of { sf =, to = { x =, rot_z =, ... } }
+    local function apply(ctx, a, summary, plans)
+        local items, rows, set, more = {}, Json.array({}), {}, {}
+        for _, plan in ipairs(plans) do
+            local f, h = Fixture.info(ctx, plan.sf), handle(plan.sf)
+            local now = h and placeOf(h)
+            if not now then fail("unreadable", "Fixture " .. tostring(Fixture.label(f)) .. " has no position in the patch.") end
+            -- The number of what has no ID leads to another object in MA3, see Handle:ToAddr.
+            local address = f.fid and "Fixture " .. f.fid or f.cid and f.address
+            local there = address and not address:find(".", 1, true) and Obj.at(address)
+            if not there or indexOf(there) ~= plan.sf then
+                fail("bad_argument", "\"" .. tostring(f.name) .. "\" has no ID in the patch, so it cannot be moved here.")
+            end
+            local up = h
+            for _ = 1, 8 do
+                if up and Obj.locked(up) then fail("object_locked", "\"" .. tostring(Obj.name(up)) .. "\" is locked in the patch, so nothing was moved.") end
+                up = up and Obj.parent(up)
+            end
+            local to, wanted = {}, {}
+            for _, field in ipairs(FIELDS) do
+                local key = field[1]
+                local v = plan.to[key]
+                if not v then wanted[key] = now[key]
+                elseif #key == 1 then
+                    v = amount(round(a.relative and now[key] + v or v), key .. " of fixture " .. tostring(Fixture.label(f)), FARTHEST) + 0.0
+                    wanted[key] = math.abs(v - now[key]) > 0.0005 and v or now[key]
+                    if wanted[key] ~= now[key] then to[key] = v end
+                else
+                    wanted[key], to.turn = angle(a.relative and now[key] + v or v), true
+                end
+            end
+            if to.turn then
+                local turn = quaternion(wanted)
+                to.turn = turned(turn, parsed(now.turn)) and written(turn) or nil
+                if not to.turn then wanted.rot_x, wanted.rot_y, wanted.rot_z = now.rot_x, now.rot_y, now.rot_z end
+            end
+            if next(to) then
+                items[#items + 1] = { address = address, h = h, to = to, was = now, wanted = wanted }
+                set[plan.sf] = true
+            end
+            local parent = above(h)
+            local _, elsewhere = onStage(h)
+            if parent and elsewhere then more[Obj.name(parent) or "?"] = true end
+            if (tonumber(Obj.text(h, "MultipatchCount")) or 0) > 0 then
+                ctx:warn("Fixture " .. tostring(Fixture.label(f)) .. " has multipatch fixtures. They have positions of their own, which this does not change.")
+            end
+            ctx:work(20)
+        end
+        for _, name in ipairs(sortedKeys(more)) do
+            ctx:warn("\"" .. name .. "\" is moved or turned itself. The positions of the fixtures in it are relative to it. "
+                .. "on_stage in ma3_get_positions tells where they are.")
+        end
+        local function row(i, was, now)
+            if i > MOST_ROWS then return end
+            local before, after = {}, {}
+            for _, f in ipairs(FIELDS) do if math.abs(was[f[1]] - now[f[1]]) > 0.0005 then before[f[1]], after[f[1]] = was[f[1]], now[f[1]] end end
+            rows[i] = { fixture = Fixture.label(Fixture.info(ctx, indexOf(items[i].h))), was = before, now = after }
+        end
+        for i, item in ipairs(items) do row(i, item.was, item.wanted) end
+        local out = { moved = #items, unchanged = #plans - #items, fixtures_moved = rows, not_listed = #items > #rows and #items - #rows or nil }
+        if #items == 0 then
+            out.note = "All of them are there already, so nothing was changed."
+            return out
+        end
+        local along = countKeys(Fixture.family(ctx, set)) - countKeys(set)
+        if along > 0 then out.fixtures_or_cells_in_them = along end
+        local effect, open = effectOf(ctx, set), Thing.patchOpen()
+        if a.dry_run then
+            out.dry_run, out.summary, out.would_stop = true, summary, open
+            if effect and a.allow_live then ctx:warn(effect .. ".") else out.would_stop = open or effect end
+            return out
+        end
+        if open then fail("busy", open) end
+        if not a.allow_live then stopIfAimed(effect) end
+        out.change_id = move(ctx, summary, items, nil, function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end)
+        for i, item in ipairs(items) do row(i, item.was, placeOf(item.h)) end
+        return out
+    end
+
+    Thing.undo.positions = function(ctx, change, a)
+        local items, does, newer, set = {}, Json.array({}), {}, {}
+        for _, item in ipairs(change.items or {}) do
+            local h = item.after and Obj.at(item.address)
+            local now = h and placeOf(h)
+            if item.after and not now then
+                newer[#newer + 1] = item.address .. " does not exist any more"
+            elseif item.after and differs(now, item.before) then
+                if differs(now, item.after) then newer[#newer + 1] = item.address .. " was moved" end
+                items[#items + 1] = { address = item.address, h = h, to = item.before }
+                set[indexOf(h)] = true
+                local text = {}
+                for _, key in ipairs({ "x", "y", "z" }) do if item.before[key] then text[#text + 1] = key .. " " .. plain(item.before[key]) end end
+                if item.before.turn then text[#text + 1] = "its old rotation" end
+                does[#does + 1] = "put " .. item.address .. " back to " .. table.concat(text, ", ")
+            end
+            ctx:work(5)
+        end
+        local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
+            .. ". Nothing was undone. To lose the newer values, use override=True." or nil
+        local effect, open = not a.allow_live and effectOf(ctx, set) or nil, Thing.patchOpen()
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = open or not a.override and problem or effect } end
+        if open then fail("busy", open) end
+        if problem and not a.override then fail("changed", problem) end
+        if #items == 0 then Thing.nothingLeft(problem) end
+        stopIfAimed(effect)
+        return { undone = change.id, summary = change.summary, does = does, change_id = move(ctx, undoneText(change.summary), items, change.id,
+            function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end) }
+    end
+
+    operation("pos.get", "read", "the query", function(ctx, a)
+        local out = { positions = Json.array({}), axes = AXES }
+        local types, inside, none, low, high = {}, {}, Json.array({}), {}, {}
+        for _, sf in ipairs(expand(ctx, a.fixtures)) do
+            local f, h = Fixture.info(ctx, sf), handle(sf)
+            local at = placeOf(h)
+            if at then
+                local label, stage, elsewhere = Fixture.label(f), onStage(h)
+                local row = short(at)
+                row.fixture, row.name, row.on_stage = label, f.name, elsewhere and stage or nil
+                out.positions[#out.positions + 1] = row
+                local kind = Obj.name(Obj.field(h, "FixtureType")) or "?"
+                types[kind] = types[kind] or Json.array({})
+                table.insert(types[kind], label)
+                local p = above(h)
+                if p then
+                    local key = indexOf(p)
+                    if not inside[key] then
+                        inside[key] = short(placeOf(p))
+                        inside[key].name, inside[key].fid, inside[key].fixtures = Obj.name(p), tonumber(Obj.field(p, "fid")), Json.array({})
+                    end
+                    table.insert(inside[key].fixtures, label)
+                end
+                if stage.x == 0 and stage.y == 0 and stage.z == 0 then
+                    none[#none + 1] = label
+                else
+                    for _, key in ipairs({ "x", "y", "z" }) do
+                        low[key], high[key] = math.min(low[key] or stage[key], stage[key]), math.max(high[key] or stage[key], stage[key])
+                    end
+                end
+                if (tonumber(Obj.text(h, "MultipatchCount")) or 0) > 0 then
+                    ctx:warn("Fixture " .. tostring(label) .. " has multipatch fixtures. They have positions of their own, which are not listed here.")
+                end
+            end
+            ctx:work(20)
+        end
+        out.count, out.types = #out.positions, Json.array({})
+        for _, kind in ipairs(sortedKeys(types)) do table.insert(out.types, { type = kind, fixtures = types[kind] }) end
+        if next(inside) then
+            out.relative_to = Json.array({})
+            for _, key in ipairs(sortedKeys(inside)) do table.insert(out.relative_to, inside[key]) end
+        end
+        if #none > 0 then out.no_position_yet = { count = #none, fixtures = none } end
+        if low.x then out.lowest, out.highest = low, high end
+        return out
+    end)
+
+    operation("pos.set", "program", "moving the fixtures", function(ctx, a)
+        if type(a.items) ~= "table" or #a.items == 0 then fail("bad_argument", "Say which fixtures go where.") end
+        local plans, seen, texts = {}, {}, {}
+        for _, item in ipairs(a.items) do
+            local to = {}
+            for _, field in ipairs(FIELDS) do
+                local key = field[1]
+                if item[key] ~= nil then to[key] = amount(item[key], key, key:sub(1, 3) == "rot" and 3600 or FARTHEST) end
+            end
+            if not next(to) then
+                fail("bad_argument", "For \"" .. tostring(item.fixtures) .. "\" there is no value. Give at least one of x, y, z, rot_x, rot_y and rot_z.")
+            end
+            if trim(item.fixtures or "") == "" then fail("bad_argument", "Say which fixtures go there.") end
+            for _, sf in ipairs(expand(ctx, item.fixtures)) do
+                if seen[sf] then fail("bad_argument", "Fixture " .. tostring(Fixture.label(Fixture.info(ctx, sf))) .. " is in more than one of the items.") end
+                seen[sf] = true
+                plans[#plans + 1] = { sf = sf, to = to }
+            end
+            texts[#texts + 1] = trim(item.fixtures)
+        end
+        if a.relative then
+            for _, plan in ipairs(plans) do
+                for _, up in ipairs(Fixture.info(ctx, plan.sf).above) do
+                    if seen[up] then
+                        fail("bad_argument", "Fixture " .. tostring(Fixture.label(Fixture.info(ctx, plan.sf))) .. " is inside of fixture "
+                            .. tostring(Fixture.label(Fixture.info(ctx, up))) .. " and moves along with it. Move only one of them by an amount.")
+                    end
+                end
+            end
+        end
+        local text = table.concat(texts, " + ")
+        if #text > 80 then text = #plans .. " fixtures" else text = "Fixture " .. text end
+        return apply(ctx, a, (a.relative and "Moved " or "Placed ") .. (text:gsub("^Fixture ([Ff]ixture )", "%1"):gsub("^Fixture ([Gg]roup )", "%1")), plans)
+    end)
+
+    -- Where the fixtures of a shape go: function(a, n) that returns a list of { x =, y =, z = }, and the
+    -- arguments that it takes.
+    local SHAPES = {}
+
+    SHAPES.line = { { start = true, ["end"] = true }, function(a, n)
+        local from, to, out = point(a.start, "start"), point(a["end"], "end"), {}
+        for i = 1, n do
+            local part = n == 1 and 0.5 or (i - 1) / (n - 1)
+            out[i] = { x = from[1] + (to[1] - from[1]) * part, y = from[2] + (to[2] - from[2]) * part, z = from[3] + (to[3] - from[3]) * part }
+        end
+        return out
+    end }
+
+    SHAPES.grid = { { center = true, columns = true, spacing = true, upright = true }, function(a, n)
+        local center, columns = point(a.center, "center"), math.min(integer(a.columns, "columns", 1, 10000), n)
+        if type(a.spacing) ~= "table" or #a.spacing ~= 2 then
+            fail("bad_argument", "spacing must be two distances in meters: [between columns, between rows].")
+        end
+        local wide, deep = amount(a.spacing[1], "The distance between columns", FARTHEST), amount(a.spacing[2], "The distance between rows", FARTHEST)
+        local rows, out = math.ceil(n / columns), {}
+        for i = 1, n do
+            local side, row = ((i - 1) % columns - (columns - 1) / 2) * wide, ((i - 1) // columns - (rows - 1) / 2) * deep
+            out[i] = { x = center[1] + side, y = center[2] + (a.upright and 0 or row), z = center[3] - (a.upright and row or 0) }
+        end
+        return out
+    end }
+
+    SHAPES.circle = { { center = true, radius = true, from_angle = true, to_angle = true, upright = true, turn_to_center = true }, function(a, n)
+        local center, radius = point(a.center, "center"), amount(a.radius, "radius", FARTHEST)
+        if radius <= 0 then fail("bad_argument", "radius must be more than 0.") end
+        local from, to = amount(a.from_angle or 0, "from_angle", 720), amount(a.to_angle or 360, "to_angle", 720)
+        if math.abs(to - from) > 360 then fail("bad_argument", "From from_angle to to_angle can be 360 degrees at most.") end
+        local steps, out = math.abs(to - from) == 360 and n or math.max(n - 1, 1), {} -- a full circle ends where it starts
+        for i = 1, n do
+            local degrees = from + (to - from) * (i - 1) / steps
+            local side, up = radius * math.cos(math.rad(degrees)), radius * math.sin(math.rad(degrees))
+            out[i] = { x = center[1] + side, y = center[2] + (a.upright and 0 or up), z = center[3] + (a.upright and up or 0) }
+            if a.turn_to_center and a.upright then out[i].rot_x, out[i].rot_y, out[i].rot_z = 0, 90 - degrees, 0
+            elseif a.turn_to_center then out[i].rot_z = degrees + 90 end
+        end
+        return out
+    end }
+
+    operation("pos.arrange", "program", "arranging the fixtures", function(ctx, a)
+        local shape = SHAPES[a.shape]
+        if not shape then fail("bad_argument", "shape must be line, grid or circle.") end
+        for _, key in ipairs({ "start", "end", "center", "columns", "spacing", "radius", "from_angle", "to_angle", "upright", "turn_to_center" }) do
+            if a[key] and not shape[1][key] then fail("bad_argument", key .. " has no meaning for a " .. a.shape .. ".") end
+        end
+        if trim(a.fixtures or "") == "" then fail("bad_argument", "Say which fixtures to arrange.") end
+        local list, turned, plans = expand(ctx, a.fixtures), {}, {}
+        for _, key in ipairs({ "rot_x", "rot_y", "rot_z" }) do turned[key] = a[key] ~= nil and amount(a[key], key, 3600) or nil end
+        local places = shape[2](a, #list)
+        for key in pairs(turned) do
+            if places[1][key] then fail("bad_argument", "turn_to_center sets " .. key .. " already. Leave one of them out.") end
+        end
+        for i, sf in ipairs(list) do
+            for key, v in pairs(turned) do places[i][key] = v end
+            plans[i] = { sf = sf, to = places[i] }
+        end
+        local summary = "Arranged " .. #list .. (#list == 1 and " fixture" or " fixtures") .. " as a " .. a.shape
+        return apply(ctx, { dry_run = a.dry_run, allow_live = a.allow_live }, summary, plans)
+    end)
+end)() end
+-- end positions
+
+
+-- ---- the patch: existing fixtures ---------------------------------------------
+
+-- begin patch
+do
+    local function patch() -- in a function of its own, because the file has nearly 200 locals already
+        local UNIVERSES, CHANNELS, BREAKS = 1024, 512, 8
+
+        -- What can be changed about a fixture besides its addresses. flag: yes or no; output: it changes what
+        -- goes out as DMX, so it needs the setup permission.
+        local FIELDS = {
+            name = { prop = "Name", text = true }, note = { prop = "Note", text = true },
+            dmx_invert_pan = { prop = "DMXInvertPan", flag = true, output = true }, dmx_invert_tilt = { prop = "DMXInvertTilt", flag = true, output = true },
+            offset_pan = { prop = "OffsetPan", output = true }, offset_tilt = { prop = "OffsetTilt", output = true },
+            encoder_invert_pan = { prop = "EncInvertPan", flag = true }, encoder_invert_tilt = { prop = "EncInvertTilt", flag = true },
+            invert_3d_pan = { prop = "Invert3DPan", flag = true }, invert_3d_tilt = { prop = "Invert3DTilt", flag = true },
+        }
+        local BY_PROP = {}
+        for key, f in pairs(FIELDS) do f.key, BY_PROP[f.prop] = key, f end
+        for i = 1, BREAKS do BY_PROP["Break" .. i] = { prop = "Break" .. i, key = "address", address = i, output = true } end
+
+        -- An address as one number: 1.001 is 0, 2.001 is 512.
+        local function absolute(text)
+            local universe, address = tostring(text):match("^(%d+)%.(%d+)$")
+            universe, address = tonumber(universe), tonumber(address)
+            if not universe or universe < 1 or universe > UNIVERSES or address < 1 or address > CHANNELS then return nil end
+            return math.floor((universe - 1) * CHANNELS + address - 1)
+        end
+
+        local function written(at) return string.format("%d.%03d", at // CHANNELS + 1, at % CHANNELS + 1) end
+
+        -- A property as plain data: an address "1.001" or "", true or false, a number, or a text.
+        local function readNow(h, prop)
+            local f = BY_PROP[prop]
+            if f.address or f.text then return Obj.text(h, prop) or "" end
+            local v = Obj.get(h, prop)
+            if f.flag then return v == true end
+            return tonumber(v) or 0
+        end
+
+        local function same(a, b)
+            if type(a) == "number" and type(b) == "number" then return math.abs(a - b) <= 0.006 end
+            return a == b
+        end
+
+        -- What each break of a mode needs: { { first = 0, last = 53 } }, empty when it has no DMX channels.
+        local function footprint(ctx, h)
+            local mode = Obj.field(h, "ModeDirect")
+            if not Obj.is(mode) then return {} end
+            ctx.footprints = ctx.footprints or {}
+            local key = Obj.addr(mode)
+            local out = key and ctx.footprints[key]
+            if not out then
+                out = {}
+                local list = {}
+                for n in (Obj.text(mode, "DMXFootprint") or ""):gmatch("%-?%d+") do list[#list + 1] = tonumber(n) end
+                for i = 1, BREAKS do
+                    local first, last = list[2 * i - 1], list[2 * i]
+                    if first and last and first >= 0 and last >= first then out[i] = { first = first, last = last } end
+                end
+                if key then ctx.footprints[key] = out end
+            end
+            return out
+        end
+
+        -- The whole patch, without the cells: { sf, h, fid, address, label, name, breaks, at = { [1] = 0 } }
+        --   breaks: see footprint;  at: the address of each break, nil for none
+        local function readPatch(ctx)
+            local rows, byFid = {}, {}
+            for sf = 0, Fixture.count() - 1 do
+                local ok, h = pcall(function() return GetSubfixture(sf) end)
+                if ok and h and Obj.class(h) == "Fixture" then
+                    local okA, address = pcall(function() return h:ToAddr() end)
+                    address = okA and address and trim(address) or ""
+                    local r = { sf = sf, h = h, fid = tonumber(Obj.field(h, "fid")), name = Obj.name(h), breaks = footprint(ctx, h), at = {} }
+                    -- Only an ID leads back to the fixture. "Stage 1.2.39", for one without an ID, is another one.
+                    r.address = r.fid and "Fixture " .. r.fid or address:match("^%a+ %d+$")
+                    r.label = r.fid or r.address or r.name or ("patch index " .. sf)
+                    for i in pairs(r.breaks) do r.at[i] = absolute(Obj.text(h, "Break" .. i) or "") end
+                    rows[#rows + 1] = r
+                    if r.fid then byFid[r.fid] = r end
+                end
+                ctx:work(3)
+            end
+            return rows, byFid
+        end
+
+        local function called(r) return (r.fid and "fixture " or "") .. tostring(r.label) .. (r.name and " (" .. r.name .. ")" or "") end
+
+        -- Every range of addresses in use, in order: { from, to, row, part }.   at: other addresses, by row
+        local function spans(ctx, rows, at)
+            local out = {}
+            for _, r in ipairs(rows) do
+                for i, from in pairs(at and at[r] or r.at) do
+                    local b = r.breaks[i]
+                    if from then out[#out + 1] = { from = from + b.first, to = from + b.last, row = r, part = i } end
+                end
+                ctx:work(1)
+            end
+            table.sort(out, function(a, b)
+                if a.from ~= b.from then return a.from < b.from end
+                if a.row.sf ~= b.row.sf then return a.row.sf < b.row.sf end
+                return a.part < b.part
+            end)
+            return out
+        end
+
+        -- Pairs that use the same addresses: { a, b, from, to }.   counts(span): only pairs with one of these
+        local function overlaps(ctx, list, counts)
+            local out, open = {}, {}
+            for _, s in ipairs(list) do
+                local still = {}
+                for _, o in ipairs(open) do
+                    if o.to >= s.from then
+                        still[#still + 1] = o
+                        if not counts or counts(o) or counts(s) then out[#out + 1] = { a = o, b = s, from = s.from, to = math.min(o.to, s.to) } end
+                    end
+                    ctx:work(1)
+                end
+                still[#still + 1], open = s, still
+            end
+            return out
+        end
+
+        local function range(from, to) return from == to and written(from) or written(from) .. " to " .. written(to) end
+
+        -- The fixtures of a selection in its order, without selecting anything.
+        local function resolve(ctx, text, rows, byFid)
+            local list, place = {}, {}
+            local function add(r, op)
+                if op == "-" then place[r] = nil elseif not place[r] then list[#list + 1], place[r] = r, true end
+            end
+            local function each(from, to, what, op, find)
+                from, to = tonumber(from), tonumber(to)
+                local found = {}
+                for _, r in ipairs(rows) do
+                    local n = find(r)
+                    if n and n >= math.min(from, to or math.huge) and n <= math.max(from, to or math.huge) then found[#found + 1] = { n = n, r = r } end
+                end
+                if #found == 0 then fail("not_found", what .. " does not exist.") end
+                table.sort(found, function(a, b) if to and to < from then return a.n > b.n end return a.n < b.n end)
+                for _, f in ipairs(found) do add(f.r, op) end
+            end
+            local function group(h, what, op)
+                local data = h and Selection.members(h)
+                if not data then fail(h and "unreadable" or "not_found", what .. (h and " cannot be read." or " does not exist.")) end
+                local bySf = {}
+                for _, r in ipairs(rows) do bySf[r.sf] = r end
+                for _, s in ipairs(data) do
+                    local r = bySf[s.sf]
+                    if r then add(r, op) elseif op == "+" then
+                        fail("bad_argument", what .. " contains cells of a fixture. Only a whole fixture has an address, so name the fixtures.")
+                    end
+                    ctx:work(1)
+                end
+            end
+
+            local first, last = trim(text or ""):match("^[Mm]ulti[Pp]atch +(%d+) *(.*)$")
+            if first then
+                last = last == "" and first or last:match("^[Tt][Hh][Rr][Uu] +(%d+)$")
+                if not last then fail("bad_argument", "Cannot read \"" .. text .. "\". Write for example Multipatch 1 Thru 4.") end
+                each(first, last, "Multipatch " .. first, "+", function(r) return tonumber((r.address or ""):match("^Multipatch (%d+)$")) end)
+                return list
+            end
+            for _, t in ipairs(Selection.parse(text)) do
+                local from, to = t.text:match("^%a+ ([%d%.]+) Thru *([%d%.]*)$")
+                from = from or t.number
+                if t.kind == "Fixture" and from then
+                    if (from .. (to or "")):find(".", 1, true) then
+                        fail("bad_argument", t.text .. ": a cell has no address of its own. Name the whole fixture.")
+                    end
+                    if to == "" then to = nil elseif not t.range then to = from end
+                    each(from, to, t.text, t.op, function(r) return r.fid end)
+                elseif t.kind == "Fixture" then
+                    local name, any = t.text:match('"(.*)"'), false
+                    for _, r in ipairs(rows) do if r.name == name then add(r, t.op) any = true end end
+                    if not any then fail("not_found", t.text .. " does not exist.") end
+                elseif t.range then
+                    local any
+                    for _, h in ipairs(Obj.children(DataPool().Groups)) do
+                        local no = Obj.no(h)
+                        if no and no >= tonumber(from) and no <= (tonumber(to) or math.huge) then group(h, "Group " .. no, t.op) any = true end
+                    end
+                    if not any then fail("not_found", t.text .. " does not exist.") end
+                else
+                    group(Obj.at(t.text), t.text, t.op)
+                end
+            end
+            local out = {}
+            for _, r in ipairs(list) do if place[r] then out[#out + 1] = r end end
+            if #out == 0 then fail("not_found", "\"" .. tostring(text) .. "\" contains no fixtures.") end
+            return out
+        end
+
+        -- Whether something is playing or set on this fixture now, so that a change of its DMX shows on stage.
+        local function active(ctx, r)
+            local main = Obj.get(r.h, "MultipatchMain")
+            local sf = Obj.is(main) and tonumber(Obj.field(main, "SubfixtureIndex")) or r.sf
+            for i in pairs(Fixture.family(ctx, { [sf] = true })) do
+                for _, ui in ipairs(Channel.list(ctx, i)) do
+                    if Channel.source(ui) or Channel.source(ui + Value.RELATIVE) then return true end
+                    ctx:work(2)
+                end
+            end
+            return false
+        end
+
+        -- ---- reading ----
+
+        local function rowOut(r)
+            local h, out = r.h, { fixture = r.label, name = r.name, note = Obj.text(r.h, "Note") }
+            local kind, layer, class = Obj.field(h, "FixtureType"), Obj.field(h, "Layer"), Obj.field(h, "Class")
+            out.type, out.mode = Obj.is(kind) and Obj.name(kind) or nil, (Obj.text(h, "Mode") or ""):gsub("^%d+ +", "")
+            out.layer, out.class = Obj.is(layer) and Obj.name(layer) or nil, Obj.is(class) and Obj.name(class) or nil
+            local texts, sizes = {}, Json.array({})
+            for i = 1, BREAKS do
+                local b = r.breaks[i]
+                if b then
+                    texts[#texts + 1] = r.at[i] and written(r.at[i]) or "none"
+                    sizes[#sizes + 1] = b.last + 1
+                end
+            end
+            if #texts > 0 then out.address, out.channels = table.concat(texts, ","), #sizes == 1 and sizes[1] or sizes end
+            for key, f in pairs(FIELDS) do
+                if not f.text then
+                    local v = readNow(h, f.prop)
+                    if v ~= false and v ~= 0 then out[key] = v end
+                end
+            end
+            if out.note == "" then out.note = nil end
+            local main = Obj.get(h, "MultipatchMain")
+            if Obj.is(main) then out.multipatch_of = tonumber(Obj.field(main, "fid")) or Obj.name(main) end
+            return out
+        end
+
+        local function conflictsOut(list)
+            local out = Json.array({})
+            for i, c in ipairs(list) do
+                if i > 100 then break end
+                out[i] = { addresses = range(c.from, c.to), fixtures = Json.array({ tostring(c.a.row.label), tostring(c.b.row.label) }) }
+            end
+            return out
+        end
+
+        -- Which addresses of a universe are used, and which are free.
+        local function universeOut(ctx, list, universe)
+            local first, used, free, count = (universe - 1) * CHANNELS, Json.array({}), Json.array({}), 0
+            local last, next = first + CHANNELS - 1, first
+            for _, s in ipairs(list) do
+                if s.to >= first and s.from <= last then
+                    local from, to = math.max(s.from, first), math.min(s.to, last)
+                    used[#used + 1] = { addresses = range(from, to), fixture = s.row.label, name = s.row.name }
+                    if from > next then free[#free + 1] = range(next, from - 1) end
+                    count = count + math.max(0, to - math.max(next, from) + 1)
+                    next = math.max(next, to + 1)
+                    ctx:work(2)
+                end
+            end
+            ctx:work(5)
+            if next <= last then free[#free + 1] = range(next, last) end
+            return { universe = universe, used = used, free = free, used_channels = count, free_channels = CHANNELS - count }
+        end
+
+        operation("patch.read", "read", "the query", function(ctx, a)
+            local rows, byFid = readPatch(ctx)
+            local list = spans(ctx, rows)
+            local text = trim(a.fixtures or "")
+            local out = {}
+            if a.universe then
+                out = universeOut(ctx, list, integer(a.universe, "The universe", 1, UNIVERSES))
+                local first = (out.universe - 1) * CHANNELS
+                out.conflicts = conflictsOut(overlaps(ctx, list, function(s) return s.to >= first and s.from < first + CHANNELS end))
+            end
+            if text ~= "" then
+                local wanted, chosen = resolve(ctx, text, rows, byFid), {}
+                if #wanted > 500 then fail("bad_argument", "These are " .. #wanted .. " fixtures. Ask for at most 500 at once.") end
+                out.patched = Json.array({})
+                for i, r in ipairs(wanted) do
+                    out.patched[i], chosen[r] = rowOut(r), true
+                    ctx:work(10)
+                end
+                out.conflicts = conflictsOut(overlaps(ctx, list, function(s) return chosen[s.row] end))
+            elseif not a.universe then
+                local seen, unpatched = {}, Json.array({})
+                out.universes = Json.array({})
+                for _, s in ipairs(list) do
+                    for universe = s.from // CHANNELS + 1, math.min(s.to // CHANNELS + 1, UNIVERSES) do
+                        if not seen[universe] then
+                            local u = universeOut(ctx, list, universe)
+                            seen[universe] = true
+                            table.insert(out.universes, { universe = universe, fixtures = #u.used, used_channels = u.used_channels, free_channels = u.free_channels })
+                        end
+                    end
+                end
+                for _, r in ipairs(rows) do
+                    if next(r.breaks) and not next(r.at) then unpatched[#unpatched + 1] = r.label end
+                end
+                out.unpatched, out.conflicts = unpatched, conflictsOut(overlaps(ctx, list))
+            end
+            if Thing.patchOpen() then ctx:warn("Somebody has the patch menu open. What they changed there is not in this answer yet.") end
+            return out
+        end)
+
+        -- ---- addresses for several fixtures ----
+
+        -- Puts fixtures one after the other from an address on. MA3 would let one go on in the next universe,
+        -- where no fixture can follow, so it starts there instead.   sizes: { { first, last }, ... }
+        -- Returns the address of each, or nil when the universes are used up.
+        local function inARow(sizes, from)
+            local out, at = {}, from
+            for i, b in ipairs(sizes) do
+                if at // CHANNELS ~= (at + b.last) // CHANNELS then at = (at // CHANNELS + 1) * CHANNELS end
+                if at + b.last >= UNIVERSES * CHANNELS then return nil end
+                out[i], at = at, at + b.last + 1
+            end
+            return out
+        end
+
+        operation("patch.find", "read", "the search", function(ctx, a)
+            local rows, byFid = readPatch(ctx)
+            local sizes, own = {}, {}
+            if trim(a.fixtures or "") ~= "" then
+                for i, r in ipairs(resolve(ctx, a.fixtures, rows, byFid)) do
+                    sizes[i], own[r] = r.breaks[1] or fail("bad_argument", called(r) .. " has no DMX channels."), true
+                end
+            else
+                local channels = integer(a.channels, "The number of channels", 1, CHANNELS)
+                for i = 1, integer(a.amount, "The amount", 1, 2000, 1) do sizes[i] = { first = 0, last = channels - 1 } end
+            end
+            local used = {}
+            for _, s in ipairs(spans(ctx, rows)) do
+                if not own[s.row] then for at = s.from, s.to do used[at] = true end end
+                ctx:work(3)
+            end
+            local from = (integer(a.universe, "The universe", 1, UNIVERSES, 1) - 1) * CHANNELS
+            while true do
+                local places, taken = inARow(sizes, from), nil
+                if not places then
+                    fail("not_found", "There is no free space for " .. #sizes .. (#sizes == 1 and " fixture" or " fixtures one after the other") .. " from there on.")
+                end
+                for i, at in ipairs(places) do
+                    for c = at + sizes[i].last, at + sizes[i].first, -1 do if used[c] then taken = c break end end
+                    ctx:work(1)
+                    if taken then break end
+                end
+                if not taken then
+                    local out = Json.array({})
+                    for i, at in ipairs(places) do out[i] = written(at) end
+                    return { address = out[1], addresses = out, last_channel = written(places[#places] + sizes[#sizes].last) }
+                end
+                from = taken + 1
+            end
+        end)
+
+        -- ---- changing ----
+
+        -- Carries out a list of { row =, before = { Break1 = "1.001" }, after = { ... } }: the checks, the
+        -- commands and the change log. For edits and undos.
+        --   problems: what speaks against it already, "code" and text
+        local function carryOut(ctx, a, rows, items, summary, more, problems)
+            local moved, output, at = {}, {}, {}
+            for _, it in ipairs(items) do
+                for prop, v in pairs(it.after) do
+                    local f = BY_PROP[prop]
+                    if f.address then
+                        at[it.row] = at[it.row] or setmetatable({}, { __index = it.row.at })
+                        moved[it.row] = moved[it.row] or {}
+                        moved[it.row][f.address] = true
+                        at[it.row][f.address] = v ~= "" and absolute(v) or false
+                    end
+                    if f.output then output[it.row] = true end
+                end
+            end
+            for r, new in pairs(at) do -- pairs() has to see what stays as well
+                local full = {}
+                for i in pairs(r.breaks) do full[i] = new[i] or nil end
+                at[r] = full
+            end
+            local setup = next(output) ~= nil
+            if setup and not a.dry_run then Setup.require(ctx, "changing the patch") end
+
+            local stop, texts = problems or {}, {}
+            local open = Thing.patchOpen()
+            if open then table.insert(stop, 1, { "busy", open, always = true }) end
+            local hits = next(moved) and overlaps(ctx, spans(ctx, rows, at), function(s) return moved[s.row] and moved[s.row][s.part] end) or {}
+            for i, c in ipairs(hits) do
+                local first, second = c.a, c.b
+                if not (moved[first.row] and moved[first.row][first.part]) then first, second = second, first end
+                if i <= 10 then texts[i] = called(first.row) .. " and " .. called(second.row) .. " would both use " .. range(c.from, c.to) end
+                output[c.a.row], output[c.b.row] = true, true
+            end
+            if #hits > 0 then
+                stop[#stop + 1] = { "occupied", "Addresses are taken: " .. table.concat(texts, "; ") .. (#hits > 10 and "; and " .. #hits - 10 .. " more" or "")
+                    .. ". Nothing was changed. ma3_find_addresses finds free ones. override=True patches them on top of each other." }
+            end
+            local live = Json.array({})
+            local dark, before = {}, ctx.total
+            for _, r in ipairs(rows) do
+                if output[r] then
+                    if active(ctx, r) then live[#live + 1] = r.label else dark[#dark + 1] = r end
+                end
+            end
+            local short = ctx.total - before <= 3 * FRAME_UNITS -- one frame can take the same look again
+            if #live > 0 then
+                local names = {}
+                for i, label in ipairs(live) do if i <= 20 then names[i] = tostring(label) end end
+                stop[#stop + 1] = { "would_change_stage", "A cue or a programmer is controlling these fixtures now, and they can jump or go dark: " .. table.concat(names, ", ")
+                    .. (#live > 20 and " and " .. #live - 20 .. " more" or "") .. ". Nothing was changed. Wait until they are off, or pass allow_live=True if the operator agrees.", live = true }
+            end
+            local function stops(s) return s.always or (s.live and not a.allow_live) or (not s.live and not a.override) end
+
+            local out = { summary = summary, changes = Json.array({}), on_stage_now = #live > 0 and live or nil, collisions = #hits > 0 and conflictsOut(hits) or nil }
+            for i, it in ipairs(items) do
+                local row = { fixture = it.row.label, name = it.row.name, before = {}, after = {} }
+                for prop, v in pairs(it.after) do
+                    local f = BY_PROP[prop]
+                    local key = f.address and f.address > 1 and "address_" .. f.address or f.key
+                    row.before[key], row.after[key] = f.address and it.before[prop] == "" and "none" or it.before[prop], f.address and v == "" and "none" or v
+                end
+                out.changes[i] = row
+            end
+            if a.dry_run then
+                out.dry_run, out.needs_setup = true, setup and not Setup.allowed() or nil
+                for _, s in ipairs(stop) do if stops(s) then out.would_stop = (out.would_stop and out.would_stop .. " " or "") .. s[2] end end
+                return out
+            end
+            -- All reasons at once: one override accepts every one that it is for.
+            local first, all = nil, {}
+            for _, s in ipairs(stop) do if stops(s) then first = first or s all[#all + 1] = s[2] end end
+            if first then fail(first[1], table.concat(all, " And: "), not a.allow_live and #live > 0 and { on_stage_now = live } or nil) end
+            if #items == 0 then out.unchanged = true return out end
+
+            -- Everything in one frame: nobody can get in between, and fixtures that change places never share an address on stage.
+            local entry = { kind = "patch", summary = summary, setup = setup or nil, items = Json.array({}) }
+            for key, v in pairs(more or {}) do entry[key] = v end
+            for i, it in ipairs(items) do entry.items[i] = { address = it.row.address, name = it.row.name, before = it.before, after = it.after } end
+            ctx:hold(function()
+                local gone = Thing.patchOpen()
+                if gone then fail("busy", gone) end
+                for _, it in ipairs(items) do
+                    local h = Obj.at(it.row.address)
+                    if not h or tonumber(Obj.field(h, "SubfixtureIndex")) ~= it.row.sf then
+                        fail("changed", it.row.address .. " is not the same fixture any more. Nothing was changed.", { retry_safe = true })
+                    end
+                    for prop, was in pairs(it.before) do
+                        if not same(readNow(h, prop), was) then
+                            fail("changed", "Somebody changed " .. called(it.row) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                        end
+                    end
+                end
+                for _, r in ipairs(next(moved) and rows or {}) do
+                    for i in pairs(r.breaks) do
+                        if absolute(Obj.text(r.h, "Break" .. i) or "") ~= r.at[i] then
+                            fail("changed", "Somebody changed the address of " .. called(r) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                        end
+                    end
+                end
+                for _, r in ipairs(short and not a.allow_live and dark or {}) do
+                    if active(ctx, r) then
+                        fail("changed", "A cue or a programmer took control of " .. called(r) .. " just now, while I was preparing this. Nothing was changed.", { retry_safe = true })
+                    end
+                end
+                local _, id = Thing.change(ctx, entry, function()
+                    for i, it in ipairs(items) do
+                        for _, prop in ipairs(sortedKeys(it.after)) do
+                            local v, f = it.after[prop], BY_PROP[prop]
+                            local typed = f.flag and (v and "Yes" or "No") or type(v) == "number" and plain(v) or v
+                            local ok, err = pcall(function() ctx:cmd("Set " .. it.row.address .. ' Property "' .. prop .. '" "' .. typed .. '"', true) end)
+                            local now = readNow(it.row.h, prop)
+                            entry.items[i].after[prop] = now -- also after a refusal: "Illegal value" empties an address
+                            if not ok then error(err, 0) end
+                            if not same(now, v) then
+                                fail("not_applied", "MA3 said OK, but " .. f.key .. " of " .. called(it.row) .. " is \"" .. tostring(now) .. "\" and not \"" .. typed
+                                    .. "\". What was changed before that is in the change log, and ma3_undo_change takes it back.")
+                            end
+                        end
+                    end
+                end)
+                out.change_id = id
+            end)
+            return out
+        end
+
+        -- The addresses for these fixtures as text by break: { [1] = { "1.001", "1.055" } }
+        local function addressesFor(list, text)
+            local out, given = {}, trim(text)
+            if given == "" or lower(given) == "none" then
+                for i = 1, BREAKS do
+                    out[i] = {}
+                    for j, r in ipairs(list) do out[i][j] = r.breaks[i] and "" or nil end
+                end
+                return out
+            end
+            local part = 0
+            for piece in (given .. ","):gmatch("([^,]*),") do
+                local one = trim(piece)
+                part = part + 1
+                if part > BREAKS then break end
+                if one ~= "" then
+                    local from = absolute(one)
+                    if not from then
+                        fail("bad_argument", "\"" .. one .. "\" is not a DMX address. Write universe.address, for example \"3.001\", with universe 1 to " .. UNIVERSES
+                            .. " and address 1 to " .. CHANNELS .. ".")
+                    end
+                    local sizes = {}
+                    for j, r in ipairs(list) do
+                        sizes[j] = r.breaks[part] or fail("bad_argument", called(r) .. " has no DMX channels" .. (part > 1 and " for address number " .. part or "") .. ", so it cannot be patched.")
+                    end
+                    local places = inARow(sizes, from)
+                    if not places then fail("bad_argument", "From " .. one .. " on there are not enough addresses for " .. #list .. " fixtures.") end
+                    if places[1] ~= from then
+                        fail("bad_argument", called(list[1]) .. " needs " .. sizes[1].last + 1 .. " channels, and from " .. one .. " on it would not fit into universe "
+                            .. from // CHANNELS + 1 .. ". The last address for it there is " .. written((from // CHANNELS + 1) * CHANNELS - sizes[1].last - 1) .. ".")
+                    end
+                    out[part] = {}
+                    for j, at in ipairs(places) do out[part][j] = written(at) end
+                end
+            end
+            return out
+        end
+
+        -- "Spot" for three fixtures is Spot 1, Spot 2 and Spot 3, and "Spot 11" is Spot 11, 12 and 13.
+        local function namesFor(n, text)
+            local name = cleanName(text)
+            if not name then fail("bad_argument", "A name is needed. An empty one would be replaced by MA3.") end
+            if n == 1 then return { name } end
+            local head, number = name:match("^(.-)(%d+)$")
+            head, number = head or name .. " ", tonumber(number) or 1
+            local out = {}
+            for i = 1, n do out[i] = head .. math.floor(number + i - 1) end
+            return out
+        end
+
+        operation("patch.set", "program", "changing the patch", function(ctx, a)
+            if type(a.items) ~= "table" or #a.items == 0 then fail("bad_argument", "Nothing to change was given.") end
+            local rows, byFid = readPatch(ctx)
+            local items, known, given = {}, {}, {}
+            for _, item in ipairs(a.items) do
+                local list, any = resolve(ctx, item.fixtures, rows, byFid), false
+                local function want(r, prop, v)
+                    any = true
+                    if not r.address then fail("bad_argument", called(r) .. " has no ID, so it cannot be changed here.") end
+                    local it = known[r]
+                    if not it then
+                        it = { row = r, before = {}, after = {} }
+                        known[r], items[#items + 1] = it, it
+                    end
+                    if it.after[prop] ~= nil then fail("bad_argument", called(r) .. " is in two items with a different " .. BY_PROP[prop].key .. ".") end
+                    it.before[prop], it.after[prop] = readNow(r.h, prop), v
+                end
+                if item.address ~= nil then
+                    for i, texts in pairs(addressesFor(list, item.address)) do
+                        for j, r in ipairs(list) do if texts[j] then want(r, "Break" .. i, texts[j]) end end
+                    end
+                    any = true
+                end
+                local names = item.name ~= nil and namesFor(#list, item.name) or nil
+                for key, f in pairs(FIELDS) do
+                    local v = item[key]
+                    if v ~= nil then
+                        if f.flag then
+                            if type(v) ~= "boolean" then fail("bad_argument", key .. " must be true or false.") end
+                        elseif not f.text then
+                            if type(v) ~= "number" or v ~= v or v < -720 or v > 720 then fail("bad_argument", key .. " must be from -720 to 720 degrees.") end
+                        elseif key == "note" then
+                            v = trim(v)
+                            if v:find('["$' .. CONTROL .. "]") then fail("bad_argument", "Quotes, $ and line breaks are not possible in a note.") end
+                        end
+                        for j, r in ipairs(list) do want(r, f.prop, names and key == "name" and names[j] or v) end
+                    end
+                end
+                if not any then fail("bad_argument", "Nothing to change was given for " .. tostring(item.fixtures) .. ".") end
+                given[#given + 1] = item.fixtures
+                ctx:work(20)
+            end
+            local keys, really = {}, {}
+            for _, it in ipairs(items) do
+                for prop, v in pairs(it.after) do
+                    if same(it.before[prop], v) then it.before[prop], it.after[prop] = nil, nil else keys[(BY_PROP[prop].key:gsub("_", " "))] = true end
+                end
+                if next(it.after) ~= nil then really[#really + 1] = it end
+            end
+            -- One address takes the console 2 ms, and all of them happen in one frame.
+            local many = 0
+            for _, it in ipairs(really) do
+                for prop in pairs(it.after) do if BY_PROP[prop].address then many = many + 1 end end
+            end
+            if many > 200 then fail("bad_argument", "These are " .. many .. " new addresses. Change at most 200 at once, so that the console does not stand still.") end
+            if #really > 1000 then fail("bad_argument", "These are " .. #really .. " fixtures. Change at most 1000 at once.") end
+            return carryOut(ctx, a, rows, really, "Patch of " .. table.concat(given, " + "):sub(1, 120) .. ": " .. table.concat(sortedKeys(keys), ", "))
+        end)
+
+        -- Addresses go back all at once, so it does not matter when they are taken in between, as after a swap.
+        Thing.undo.patch = function(ctx, change, a)
+            local rows = readPatch(ctx)
+            local byAddress, items, newer = {}, {}, {}
+            for _, r in ipairs(rows) do if r.address then byAddress[r.address] = r end end
+            for _, item in ipairs(change.items or {}) do
+                local r = byAddress[item.address]
+                local it = { row = r, before = {}, after = {} }
+                if not r then newer[#newer + 1] = item.address .. " does not exist any more" end
+                for prop, was in pairs(r and item.before or {}) do
+                    local now, f = readNow(r.h, prop), BY_PROP[prop]
+                    if f.address and not r.breaks[f.address] then
+                        newer[#newer + 1] = called(r) .. " has another mode now"
+                    elseif not same(now, was) then
+                        if not same(now, item.after[prop]) then newer[#newer + 1] = f.key .. " of " .. called(r) .. " is \"" .. tostring(now) .. "\" now" end
+                        it.before[prop], it.after[prop] = now, was
+                    end
+                end
+                if next(it.after) ~= nil then items[#items + 1] = it end
+            end
+            local problems = {}
+            if #newer > 0 then
+                problems[1] = { "changed", "Somebody changed the same things since then: " .. table.concat(newer, "; ", 1, math.min(#newer, 20))
+                    .. ". Nothing was undone. To lose the newer values, use override=True." }
+            end
+            if #items == 0 and not a.dry_run and (#newer == 0 or a.override) then Thing.nothingLeft(problems[1] and problems[1][2]) end
+            local again = tostring(change.summary):match("^Undid: (.*)$")
+            local out = carryOut(ctx, a, rows, items, again and "Redid: " .. again or "Undid: " .. tostring(change.summary):gsub("^Redid: ", ""),
+                { undo_of = change.id }, problems)
+            out.undone = not a.dry_run and change.id or nil
+            return out
+        end
+    end
+    patch()
+end
+-- end patch
+
+
+-- ---- the patch: adding and deleting fixtures ----------------------------------
+
+-- begin fixtures
+do
+    -- MA3 changes a copy of the patch. ChangeDestination "ShowData"."Patch" opens it, for one user at a time,
+    -- and ChangeDestination Root puts it in the place of the old one. Every handle of a fixture, a type or a mode
+    -- is another one afterwards. All fixtures and channels behind a deleted fixture get other numbers.
+    -- Never use AddFixtures for this: it reads memory that is not its own. On onPC 2.5.1 it crashed the whole
+    -- console most of the time, also when it was called exactly as the manual says.
+    local Rig = { MOST = 200, UNIVERSES = 1024 }
+    Rig.OPEN_HERE = "The patch is open at this station (if no patch menu is open there, ChangeDestination Root closes it)"
+    Rig.NO_WAY_BACK = "MA3 cannot bring deleted fixtures back, and Oops does not do it either."
+
+    -- To be called after every change: nothing that was remembered under a number counts any more.
+    function Rig.forget(ctx)
+        ctx.fixtures, ctx.children, ctx.channelLists, ctx.channelMap, ctx.groups, ctx.breaks = nil, nil, nil, nil, nil, nil
+        ctx.channels, G.ours = {}, nil
+    end
+
+    -- The patch that is in use, or the copy while this station has it open.
+    function Rig.patch()
+        local ok, p = pcall(function() return Patch() end)
+        if not ok or not Obj.is(p) then fail("unreadable", "The patch cannot be read.") end
+        return p
+    end
+
+    function Rig.isOpen() return Obj.name(Rig.patch()) ~= "LivePatch" end
+
+    -- To be called before anything is saved or opened. When another user has the patch open, MA3 stands still for
+    -- more than five seconds on the command that opens it, and only then refuses.
+    function Rig.needFree()
+        if Rig.isOpen() then Rig.sayNo(Rig.OPEN_HERE) end
+        if Obj.text(Rig.patch(), "Owned") == "Yes" then Rig.sayNo() end
+    end
+
+    function Rig.sayNo(what)
+        fail("busy", (what or "Somebody has the patch open at the moment") .. ", and only one user at a time can change it. Nothing was changed. "
+            .. "Ask the operator to close the patch menu, then try again.", { retry_safe = true })
+    end
+
+    -- Where the commands of this station go, as an address.
+    function Rig.destination()
+        local ok, address = pcall(function() return CmdObj().Destination:Addr() end)
+        return ok and address ~= nil and tostring(address) or nil
+    end
+
+    -- Goes to an object below the opened patch.   steps: the way from the patch;  h: where that has to lead
+    function Rig.enter(ctx, steps, h)
+        for _, step in ipairs(steps) do ctx:cmd("ChangeDestination " .. step) end
+        if not h or Rig.destination() ~= Obj.addr(h) then fail("not_applied", "MA3 said OK, but it did not go to the place in the patch where this has to be done. Nothing was changed there.") end
+    end
+
+    -- Runs work(patch) with the patch open and closes it again whatever happens. The console waits meanwhile, so
+    -- nobody can come in between, and the patch cannot stay open because the plugin was ended.
+    function Rig.edit(ctx, work)
+        return ctx:atOnce(function()
+            Rig.needFree()
+            local ok, result = pcall(function()
+                ctx:cmd("ChangeDestination Root")
+                ctx:cmd('ChangeDestination "ShowData"."Patch"')
+                if not Rig.isOpen() then Rig.sayNo("MA3 said OK, but it did not open the patch") end
+                return work(Rig.patch())
+            end)
+            local cleaning = ctx.cleaning
+            ctx.cleaning = true
+            for _ = 1, 2 do
+                pcall(function() ctx:cmd("ChangeDestination Root") end)
+                if not Rig.isOpen() then break end
+            end
+            ctx.cleaning = cleaning
+            Rig.forget(ctx)
+            if Rig.isOpen() then
+                fail("patch_open", "The patch is still open at my station, and it does not close. Until then nobody else can change it, and it is not certain what was changed. "
+                    .. "Type ChangeDestination Root at this station.")
+            end
+            if ok then return result end
+            if type(result) == "table" and lower(result.answer or ""):find("multi user", 1, true) then Rig.sayNo() end
+            error(result, 0)
+        end)
+    end
+
+    -- ---- what is there
+
+    -- How many addresses a mode needs for each of its DMX breaks: { [1] = 54 }
+    function Rig.sizes(mode)
+        local out, t = {}, Obj.field(mode, "DMXFootprint")
+        for b, d in pairs(type(t) == "table" and t or {}) do
+            local n = type(d) == "table" and d.valid ~= false and tonumber(d.size) or 0
+            if tonumber(b) and n > 0 then out[tonumber(b)] = math.floor(n) end
+        end
+        return out
+    end
+
+    function Rig.types(ctx)
+        local out = {}
+        for i, h in ipairs(Obj.children(Obj.field(Rig.patch(), "FixtureTypes"))) do
+            local t = { no = i, name = Obj.name(h) or "?", manufacturer = Obj.text(h, "Manufacturer"), used = tonumber(Obj.text(h, "Used")) or 0, modes = Json.array({}) }
+            for j, m in ipairs(Obj.children(Obj.field(h, "DMXModes"))) do
+                local sizes, all = Rig.sizes(m), 0
+                for _, n in pairs(sizes) do all = all + n end
+                t.modes[j] = { no = j, name = Obj.name(m) or "?", addresses = all, sizes = sizes, used = tonumber(Obj.text(m, "Used")) or 0 }
+            end
+            out[i] = t
+            ctx:work(20)
+        end
+        return out
+    end
+
+    function Rig.oneOf(list, wanted, what)
+        local text, found, names = lower(trim(wanted or "")), {}, {}
+        for _, o in ipairs(list) do
+            names[#names + 1] = o.no .. " \"" .. o.name .. "\""
+            if text == tostring(o.no) or text == lower(o.name) or (o.manufacturer and text == lower(o.manufacturer .. " " .. o.name)) then found[#found + 1] = o end
+        end
+        if text == "" and #list == 1 then return list[1] end
+        for _, o in ipairs(found) do if text == tostring(o.no) then return o end end
+        if #found == 1 then return found[1] end
+        if #names > 40 then names = { table.concat(names, ", ", 1, 40), "and more" } end
+        fail(#found == 0 and text ~= "" and "not_found" or "bad_argument", (#found > 1 and "Several " .. what .. "s are called \"" .. trim(wanted) .. "\", so give the number."
+            or text == "" and "Say which " .. what .. "." or "There is no " .. what .. " \"" .. trim(wanted) .. "\".") .. " There are: " .. table.concat(names, ", ") .. ".")
+    end
+
+    -- Addresses are counted through from 1, as "3.001" is the 1025th.
+    function Rig.number(text)
+        local u, a = tostring(text or ""):match("^ *(%d+)%.(%d+) *$")
+        u, a = tonumber(u), tonumber(a)
+        return u and u >= 1 and u <= Rig.UNIVERSES and a >= 1 and a <= 512 and (u - 1) * 512 + a or nil
+    end
+
+    function Rig.text(n) return string.format("%d.%03d", (n - 1) // 512 + 1, (n - 1) % 512 + 1) end
+
+    -- Everything in the patch: { list = { { sf, h, fid, name, address } }, byId = {}, taken = { { from, to, label } } }
+    -- The handles are only good until somebody changes the patch.
+    function Rig.fixtures(ctx)
+        local out = { list = {}, byId = {}, taken = {} }
+        for sf = 0, Fixture.count() - 1 do
+            local ok, h = pcall(function() return GetSubfixture(sf) end)
+            local mode = ok and h and Obj.field(h, "ModeDirect")
+            if ok and h then
+                local f = { sf = sf, h = h, fid = tonumber(Obj.field(h, "fid")), cid = tonumber(Obj.field(h, "cid")), name = Obj.name(h), address = trim(Obj.field(h, "patch") or "") }
+                f.type, f.mode = Obj.name(Obj.field(h, "FixtureType")), Obj.name(mode)
+                out.list[#out.list + 1] = f
+                if f.fid then out.byId[f.fid] = f end
+                for b, n in pairs(Obj.is(mode) and Rig.sizes(mode) or {}) do
+                    local from = Rig.number(Obj.text(h, "Break" .. b)) or b == 1 and Rig.number(f.address)
+                    if from then out.taken[#out.taken + 1] = { from = from, to = from + n - 1, label = tostring(f.fid or f.name) } end
+                end
+            end
+            ctx:work(10)
+        end
+        return out
+    end
+
+    -- Addresses for so many fixtures from this one on, as MA3 gives them: one after the other, and the next
+    -- universe when one does not fit into the rest. Second result: who has one of them already.
+    function Rig.addresses(all, from, size, amount)
+        local out, at = {}, from
+        for i = 1, amount do
+            if (at - 1) % 512 + size > 512 then at = ((at - 1) // 512 + 1) * 512 + 1 end
+            if at + size - 1 > Rig.UNIVERSES * 512 then fail("bad_argument", "That goes beyond universe " .. Rig.UNIVERSES .. ".") end
+            for _, t in ipairs(all.taken) do if t.from <= at + size - 1 and t.to >= at then return nil, t end end
+            out[i], at = at, at + size
+        end
+        return out
+    end
+
+    -- What is going to be added. Stops when something is in the way. Changes nothing.
+    function Rig.plan(ctx, a)
+        local t = Rig.oneOf(Rig.types(ctx), tostring(a.type or ""), "fixture type")
+        local mode = Rig.oneOf(t.modes, tostring(a.mode or ""), "mode of " .. t.name)
+        local amount, first = integer(a.amount, "The amount", 1, Rig.MOST), integer(a.first_id, "The first fixture ID", 1, 999999)
+        local plan = { type_no = t.no, type = t.name, mode_no = mode.no, mode = mode.name, amount = amount, first = first, fixtures = Json.array({}) }
+        local all, used = Rig.fixtures(ctx), {}
+        for id = first, first + amount - 1 do if all.byId[id] then used[#used + 1] = id .. " (" .. tostring(all.byId[id].name) .. ")" end end
+        if #used > 0 then fail("occupied", "These fixture IDs exist already: " .. table.concat(used, ", ", 1, math.min(#used, 20)) .. (#used > 20 and " ..." or "") .. ". Nothing was changed.") end
+
+        for _, what in ipairs({ "layer", "class" }) do
+            local wanted = a[what] ~= nil and trim(a[what]) or ""
+            if wanted ~= "" then
+                local list = {}
+                for i, h in ipairs(Obj.children(Obj.field(Rig.patch(), what == "layer" and "Layers" or "Classes"))) do list[i] = { no = i, name = Obj.name(h) or "?" } end
+                plan[what] = Rig.oneOf(list, wanted, what).name -- MA3 ignores one that does not exist
+            end
+        end
+
+        local name = cleanName(a.name) or cleanName(t.name .. " " .. first)
+        if amount > 1 and not name:match("%d$") then name = name .. " 1" end
+        plan.name = name
+        local base, n = name:match("^(.-)(%d+)$")
+
+        local text, places = trim(a.address or ""), nil
+        if text ~= "" then
+            local breaks = 0
+            for _ in pairs(mode.sizes) do breaks = breaks + 1 end
+            if breaks == 0 then fail("bad_argument", t.name .. " (" .. mode.name .. ") needs no DMX addresses. Leave the address out.") end
+            if breaks > 1 or not mode.sizes[1] then
+                fail("bad_argument", t.name .. " (" .. mode.name .. ") needs " .. breaks .. " separate DMX addresses for each fixture, which I cannot plan. Leave the address out and patch them afterwards.")
+            end
+            local size, universe = mode.sizes[1], tonumber(text:match("^%d+$"))
+            local from, blocked = Rig.number(universe and universe .. ".1" or text), nil
+            if not from then fail("bad_argument", "The address must be like \"3.001\", or \"3\" for the first free place from universe 3 on. The universes go from 1 to " .. Rig.UNIVERSES .. ".") end
+            repeat
+                places, blocked = Rig.addresses(all, from, size, amount)
+                from = blocked and blocked.to + 1
+                ctx:work(#all.taken)
+            until places or not universe
+            if not places then
+                fail("occupied", "Address " .. Rig.text(blocked.from) .. " to " .. Rig.text(blocked.to) .. " belongs to fixture " .. blocked.label .. ", so " .. amount .. " fixtures with " .. size
+                    .. " addresses each do not fit there. Nothing was changed. With only the universe as address I take the first free place.")
+            end
+        end
+        for i = 1, amount do
+            plan.fixtures[i] = { fid = first + i - 1, name = base and base .. string.format("%0" .. #n .. "d", tonumber(n) + i - 1) or name, address = places and Rig.text(places[i]) or nil }
+        end
+        plan.address = places and Rig.text(places[1]) or nil
+        plan.summary = "Added " .. amount .. " x " .. t.name .. " (" .. mode.name .. ") as fixture " .. first .. (amount > 1 and " Thru " .. first + amount - 1 or "")
+            .. (places and ", addresses " .. Rig.text(places[1]) .. " to " .. Rig.text(places[amount] + mode.sizes[1] - 1) or ", not patched")
+        return plan
+    end
+
+    -- ---- before a change
+
+    -- After a change of the patch, all layers of the values in a programmer are active on channels where a phaser
+    -- runs. The next store then takes the phaser along. So: whose values are there, or nil.
+    function Rig.values(ctx)
+        local fixtures, users = {}, {}
+        for ui, v in pairs(Prog.scan(ctx).rows) do
+            local whose, names = Prog.owner(ctx, ui, v)
+            fixtures[tostring(Channel.info(ctx, ui).fixture)] = true
+            users[names or whose == "ours" and "me" or "somebody"] = true
+        end
+        local n = countKeys(fixtures)
+        if n == 0 then return nil end
+        return "There are values of " .. table.concat(sortedKeys(users), ", ") .. " in the programmer, on " .. n .. (n == 1 and " fixture" or " fixtures")
+            .. ". When the patch changes, MA3 can make more of them active than before, and the next store takes that along. Clear or store them first"
+    end
+
+    function Rig.save(ctx, a)
+        if a.save_show == false then return nil end
+        local show = Station.network("ShowFile")
+        Thing.saveShow(ctx)
+        if Station.network("ShowFile") ~= show then
+            fail("not_saved", "MA3 saved the show under another name (" .. tostring(Station.network("ShowFile")) .. " instead of " .. tostring(show) .. ") and works in that now. I did not change the patch.")
+        end
+        local ok, need = pcall(function() return NeedShowSave() end)
+        if not ok or need ~= false then fail("not_saved", "MA3 did not save the show, so I did not change the patch. Save it at the console, or go on with save_show=False.") end
+        return show
+    end
+
+    function Rig.start(ctx, what)
+        Setup.require(ctx, what)
+        Preview.needClean()
+        Rig.needFree()
+    end
+
+    -- What is different about the other fixtures.   gone: IDs that do not count, as a set
+    function Rig.others(before, now, gone)
+        local was, n = {}, 0
+        local function key(f) return tostring(f.fid) .. " " .. tostring(f.name) .. " " .. f.address end
+        for _, f in ipairs(before.list) do if f.fid and not gone[f.fid] then was[f.fid] = key(f) end end
+        for fid, f in pairs(now.byId) do
+            if not gone[fid] and was[fid] ~= key(f) then n = n + 1 end
+            was[fid] = nil
+        end
+        return n + countKeys(was)
+    end
+
+    function Rig.checkOthers(ctx, before, gone)
+        local n = Rig.others(before, Rig.fixtures(ctx), gone)
+        if n > 0 then ctx:warn(n .. " other fixtures are different now as well. Probably somebody changed them at the same time. Look at the patch.") end
+    end
+
+    -- ---- adding
+
+    Rig.KEPT = { "Name", "Layer", "Class", "PosX", "PosY", "PosZ", "RotX", "RotY", "RotZ" }
+
+    function Rig.record(f)
+        local out = Thing.read(f.h, Rig.KEPT)
+        out.Address, out.Type, out.Mode = f.address, f.type, f.mode
+        return out
+    end
+
+    -- Adds what is planned, with the patch open. What MA3 did not add as planned is taken out again.
+    function Rig.create(ctx, plan)
+        Rig.edit(ctx, function(patch)
+            local function child(h, no, name)
+                local c = Obj.children(h)[no]
+                if not c or Obj.name(c) ~= name then fail("changed", "Somebody changed the fixture types just now. Nothing was changed. Try again.", { retry_safe = true }) end
+                return c
+            end
+            local list = Obj.field(Obj.first(Obj.field(patch, "Stages")), "Fixtures")
+            Rig.enter(ctx, { "\"Stages\".1.\"Fixtures\"" }, list)
+            local mode = child(Obj.field(child(Obj.field(patch, "FixtureTypes"), plan.type_no, plan.type), "DMXModes"), plan.mode_no, plan.mode)
+            for _, f in ipairs(plan.fixtures) do
+                if CheckFIDCollision(f.fid) == false then fail("occupied", "MA3 says that fixture ID " .. f.fid .. " is used already. Nothing was changed.") end
+                if f.address and CheckDMXCollision(mode, f.address, 1) == false then fail("occupied", "MA3 says that address " .. f.address .. " is used already. Nothing was changed.") end
+            end
+            local before = #Obj.children(list)
+            ctx:check()
+            Station.check()
+            ctx.touched = true
+            local ok, err = pcall(function()
+                for _, f in ipairs(plan.fixtures) do
+                    local h = list:Append()
+                    if not Obj.is(h) then error("no new fixture", 0) end
+                    h:Set("ModeDirect", mode)
+                    h:Set("FID", tostring(f.fid))
+                    h:Set("Name", f.name)
+                    if f.address then h:Set("Patch", f.address) end
+                    if plan.layer then h:Set("Layer", plan.layer) end
+                    if plan.class then h:Set("Class", plan.class) end
+                end
+            end)
+            local now, problem = Obj.children(list), nil
+            if not ok or #now ~= before + plan.amount then
+                problem = "MA3 added " .. (#now - before) .. " fixtures instead of " .. plan.amount .. (ok and "" or " (" .. tostring(err) .. ")")
+            end
+            for i, f in ipairs(problem and {} or plan.fixtures) do
+                local h = now[before + i]
+                local fid, address = tonumber(Obj.field(h, "fid")), trim(Obj.field(h, "patch") or "")
+                if fid ~= f.fid or Rig.number(address) ~= Rig.number(f.address) then
+                    problem = "Fixture " .. f.fid .. " became " .. tostring(fid) .. " with the address \"" .. address .. "\" instead of \"" .. (f.address or "") .. "\""
+                    break
+                end
+            end
+            if not problem then return end
+            for i = #now, before + 1, -1 do ctx:cmd("Delete " .. i .. " /NoConfirmation", true) end
+            local left = #Obj.children(list) - before
+            fail("not_applied", problem .. ". " .. (left == 0 and "I took them out again, so nothing was changed." or left .. " new fixtures are still there. Look at the patch."))
+        end)
+    end
+
+    -- Does it, reads it back, and writes the change log.   more: other fields for the entry
+    function Rig.add(ctx, plan, make, more)
+        local entry = { kind = "fixtures_added", summary = plan.summary, plan = plan, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local _, id = Thing.change(ctx, entry, function()
+            local before
+            ctx:hold(function()
+                Rig.forget(ctx)
+                before = Rig.fixtures(ctx)
+                if Json.encode(make()) ~= Json.encode(plan) then fail("changed", "Somebody changed the patch just now. Nothing was changed. Try again.", { retry_safe = true }) end
+                Rig.create(ctx, plan)
+            end)
+            local all
+            local function there()
+                all = Rig.fixtures(ctx)
+                for _, f in ipairs(plan.fixtures) do
+                    local now = all.byId[f.fid]
+                    if not now or now.type ~= plan.type or now.mode ~= plan.mode or Rig.number(now.address) ~= Rig.number(f.address) then return false end
+                end
+                return true
+            end
+            if not ctx:waitFor(5, there) then
+                for _, f in ipairs(plan.fixtures) do -- so that the undo knows which ones are from here
+                    local now = not before.byId[f.fid] and all.byId[f.fid]
+                    if now then entry.items[#entry.items + 1] = { fid = f.fid, after = Rig.record(now) } end
+                end
+                fail("not_applied", "MA3 said OK, but the new fixtures are not in the patch as planned. Look at the patch, and undo this change if some of them are there.")
+            end
+            local gone, names = {}, 0
+            for i, f in ipairs(plan.fixtures) do
+                local now = all.byId[f.fid]
+                gone[f.fid], f.name = true, now.name
+                entry.items[i] = { fid = f.fid, after = Rig.record(now) }
+                if plan.layer and not entry.items[i].after.Layer:find(plan.layer, 1, true) or plan.class and not entry.items[i].after.Class:find(plan.class, 1, true) then names = names + 1 end
+            end
+            if names > 0 then ctx:warn("MA3 did not put " .. names .. " of the fixtures on the layer or in the class that was asked for.") end
+            Rig.checkOthers(ctx, before, gone)
+        end)
+        return id
+    end
+
+    -- ---- deleting
+
+    -- The IDs in a selection, without selecting anything.
+    function Rig.ids(ctx, text, all)
+        local set = {}
+        for _, term in ipairs(Selection.parse(text)) do
+            local found, from, to = {}, term.text:match("^Fixture (%d+) Thru *(%d*)$")
+            if term.kind == "Fixture" and term.text:match("^Fixture %d+$") then from = term.text:match("%d+") to = from end
+            if from then
+                for fid in pairs(all.byId) do if fid >= tonumber(from) and fid <= (tonumber(to) or math.huge) then found[fid] = true end end
+            elseif term.kind == "Group" and not term.range then
+                local group = Obj.at(term.text)
+                if not group then fail("not_found", term.text .. " does not exist.") end
+                local sfs = {}
+                for _, row in ipairs(Obj.get(group, "SelectionData") or {}) do sfs[tonumber(row.sf_index) or -1] = true end
+                for _, f in ipairs(all.list) do if sfs[f.sf] and f.fid then found[f.fid] = true end end
+            else
+                fail("bad_argument", "Only whole fixtures can be deleted. Name them by their ID, for example \"101 Thru 112 + 115\", or one group at a time.")
+            end
+            if next(found) == nil then fail("not_found", term.text .. ": there are no such fixtures in the patch.") end
+            for fid in pairs(found) do set[fid] = term.op == "+" or nil end
+        end
+        local out = sortedKeys(set)
+        if #out == 0 then fail("bad_argument", "No fixtures are left in this selection.") end
+        if #out > Rig.MOST then fail("bad_argument", "These are " .. #out .. " fixtures. Delete at most " .. Rig.MOST .. " in one call.") end
+        return out
+    end
+
+    -- Who uses these fixtures: { groups =, worlds =, layouts =, presets =, sequences =, inside =, live = } without what
+    -- is empty, and all of it as a text (nil for nothing).
+    function Rig.uses(ctx, ids, all)
+        local set, mine, out, words = {}, {}, {}, {}
+        for _, fid in ipairs(ids) do set[all.byId[fid].sf], mine[fid] = true, true end
+        set = Fixture.family(ctx, set)
+        local channels, names = channelsOn(ctx, set), {}
+        for _, f in ipairs(all.list) do if set[f.sf] and f.name then names[f.name] = true end end
+        local function note(key, value, what)
+            if not out[key] then out[key], words[#words + 1] = Json.array({}), { key, what } end
+            table.insert(out[key], value)
+        end
+        for _, f in ipairs(all.list) do if set[f.sf] and f.fid and not mine[f.fid] then note("inside", f.fid, "other fixtures inside them") end end
+        for _, f in ipairs(all.list) do
+            local main = not f.fid and Obj.get(f.h, "MultipatchMain")
+            if Obj.is(main) and set[tonumber(Obj.field(main, "SubfixtureIndex")) or -1] then
+                note("multipatch", { of = tonumber(Obj.field(main, "fid")), name = f.name, address = f.address ~= "" and f.address or nil }, "multipatch fixtures of them")
+            end
+        end
+        local function lookIn(pools, name) -- name: of a data pool that is not the one in use
+            for _, kind in ipairs({ "Groups", "Worlds" }) do
+                for _, h in ipairs(Obj.children(Obj.field(pools, kind))) do
+                    local n, rows = 0, Obj.get(h, "SelectionData")
+                    for _, row in ipairs(type(rows) == "table" and rows or {}) do if set[tonumber(row.sf_index) or -1] then n = n + 1 end end
+                    if n > 0 then note(lower(kind), { no = Obj.no(h), name = Obj.name(h), data_pool = name, fixtures_used = n }, lower(kind)) end
+                    ctx:work(5)
+                end
+            end
+            for _, y in ipairs(Obj.children(Obj.field(pools, "Layouts"))) do
+                local n = 0
+                for _, e in ipairs(Obj.children(y)) do
+                    -- Once somebody had the patch open, the object of an element is gone until the show is loaded again. Its
+                    -- name is still there, so this can also find another fixture with the same name.
+                    local ok, name = pcall(function() return e:Get("Object", Enums.Roles.Display) end)
+                    if ok and Obj.text(e, "AssignType") == "Fixture" and names[tostring(name)] then n = n + 1 end
+                    ctx:work(1)
+                end
+                if n > 0 then note("layouts", { no = Obj.no(y), name = Obj.name(y), data_pool = name, elements = n }, "layouts") end
+            end
+            for _, pool in ipairs(Obj.children(Obj.field(pools, "PresetPools"))) do
+                for _, h in ipairs(Obj.children(pool)) do
+                    local ok, data = pcall(function() return GetPresetData(h, false, false) end)
+                    for key, d in pairs(ok and type(data) == "table" and data or {}) do
+                        if type(key) == "number" and type(d) == "table" and channels[tonumber(d.ui_channel_index) or key] then
+                            note("presets", tostring(Obj.no(pool)) .. "." .. tostring(Obj.no(h)) .. " " .. tostring(Obj.name(h)) .. (name and " (data pool " .. name .. ")" or ""), "presets")
+                            break
+                        end
+                    end
+                    ctx:work(20)
+                end
+            end
+            for i, h in ipairs(Obj.children(name and Obj.field(pools, "Sequences") or Seq.pool(ctx))) do
+                local cues = {}
+                ctx.step = "sequence " .. i
+                for _, c in ipairs(Obj.name(h) ~= BACKUP_SEQUENCE_NAME and Seq.cues({ no = Obj.no(h), h = h }) or {}) do
+                    local n = 0
+                    for _, p in ipairs(Cue.values(ctx, c.h)) do for ui in pairs(p.rows) do if channels[math.floor(ui)] then n = n + 1 end end end
+                    if n > 0 then cues[#cues + 1] = cueText(c.k) end
+                end
+                if #cues > 0 then note("sequences", { sequence = Obj.no(h), sequence_name = Obj.name(h), data_pool = name, in_cues = table.concat(cues, ", ", 1, math.min(#cues, 50)) .. (#cues > 50 and " ..." or "") }, "sequences") end
+            end
+        end
+        local current = DataPool()
+        lookIn(current)
+        for _, pool in ipairs(Obj.children(Obj.field(ShowData(), "DataPools"))) do
+            if Obj.addr(pool) ~= Obj.addr(current) then lookIn(pool, tostring(Obj.name(pool) or Obj.no(pool))) end
+        end
+        for ui in pairs(channels) do
+            local source = Channel.source(ui) or Channel.source(ui + Value.RELATIVE)
+            if source then out.live = true break end
+        end
+        for i, w in ipairs(words) do words[i] = #out[w[1]] .. " " .. (#out[w[1]] == 1 and not w[2]:find("them$") and w[2]:gsub("s$", "") or w[2]) end
+        return out, #words > 0 and table.concat(words, ", ") or nil
+    end
+
+    -- Takes these fixtures out of the patch. Those with the same parent are done together: after each time that the
+    -- patch closes, all handles are new.
+    function Rig.remove(ctx, ids)
+        local wanted = {}
+        for _, fid in ipairs(ids) do wanted[fid] = true end
+        for _ = 1, #ids do
+            local again = Rig.edit(ctx, function(patch)
+                local found, parent, way
+                local function look(h, path)
+                    for i, c in ipairs(Obj.children(h)) do
+                        local fid = tonumber(Obj.field(c, "fid"))
+                        if fid and wanted[fid] then
+                            if parent == nil then parent, way, found = h, path, {} end
+                            if parent == h then found[#found + 1] = { at = i, fid = fid } end
+                        else
+                            local deeper = { table.unpack(path) }
+                            deeper[#deeper + 1] = tostring(i)
+                            look(c, deeper)
+                        end
+                    end
+                end
+                for i, stage in ipairs(Obj.children(Obj.field(patch, "Stages"))) do look(Obj.field(stage, "Fixtures"), { "\"Stages\"." .. i .. ".\"Fixtures\"" }) end
+                if not parent then return false end
+                Rig.enter(ctx, way, parent)
+                for i = #found, 1, -1 do -- from the end: the ones before keep their place
+                    local f, was = found[i], Obj.children(parent)
+                    -- Except when multipatch fixtures went: MA3 deletes them together with their main fixture.
+                    if not was[f.at] or tonumber(Obj.field(was[f.at], "fid")) ~= f.fid then
+                        f.at = nil
+                        for at, h in ipairs(was) do if tonumber(Obj.field(h, "fid")) == f.fid then f.at = at break end end
+                        if not f.at then fail("changed", "Fixture " .. f.fid .. " is not where it was just now.") end
+                    end
+                    ctx:cmd("Delete " .. f.at .. " /NoConfirmation", true)
+                    local now = Obj.children(parent)
+                    if #now >= #was or (now[f.at] and tonumber(Obj.field(now[f.at], "fid")) == f.fid) then
+                        fail("not_applied", "MA3 said OK, but fixture " .. f.fid .. " is still in the patch.")
+                    end
+                end
+                return true
+            end)
+            if not again then return end
+        end
+    end
+
+    function Rig.delete(ctx, ids, summary, more)
+        local entry = { kind = "fixtures_deleted", summary = summary, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local all = Rig.fixtures(ctx)
+        for i, fid in ipairs(ids) do entry.items[i] = { fid = fid, before = Rig.record(all.byId[fid]) } end
+        local _, id = Thing.change(ctx, entry, function()
+            local before, gone = nil, {}
+            local ok, err = pcall(function()
+                ctx:hold(function()
+                    Rig.forget(ctx)
+                    before = Rig.fixtures(ctx)
+                    for i, fid in ipairs(ids) do
+                        local f = before.byId[fid]
+                        if not f or Json.encode(Rig.record(f)) ~= Json.encode(entry.items[i].before) then
+                            fail("changed", "Somebody changed fixture " .. fid .. " just now. Nothing was changed. Try again.", { retry_safe = true })
+                        end
+                        gone[fid] = true
+                    end
+                    for _, f in ipairs(more and more.inside or {}) do gone[f] = true end
+                    Rig.remove(ctx, ids)
+                end)
+            end)
+            local left
+            ctx.cleaning = not ok
+            local done = ctx:waitFor(ok and 5 or 0, function()
+                left = {}
+                local now = Rig.fixtures(ctx)
+                for _, fid in ipairs(ids) do if now.byId[fid] then left[#left + 1] = fid end end
+                return #left == 0
+            end)
+            entry.left = #left > 0 and Json.array(left) or nil
+            if not ok then
+                if type(err) == "table" and #left < #ids then err.message = err.message .. " " .. (#ids - #left) .. " of the " .. #ids .. " fixtures are gone. Still there: " .. (#left > 0 and table.concat(left, ", ") or "none") .. "." end
+                error(err, 0)
+            end
+            if not done then fail("not_applied", "MA3 said OK, but these fixtures are still in the patch: " .. table.concat(left, ", ") .. ".") end
+            Rig.checkOthers(ctx, before, gone)
+        end)
+        return id
+    end
+
+    -- ---- the library
+
+    -- The files that Import Library knows, by their name: { ["ayrton@alienpix-rs.xml"] = "MA" or "user" }
+    function Rig.library()
+        local out = {}
+        for _, place in ipairs({ { "FixtureLibrary", "/grandma3", "MA" }, { "UserFixtures", "", "user" } }) do
+            local ok, files = pcall(function() return DirList(GetPath(Enums.PathType[place[1]]) .. place[2], "*.xml") end)
+            for _, f in ipairs(ok and type(files) == "table" and files or {}) do if f.name then out[tostring(f.name)] = place[3] end end
+        end
+        return out
+    end
+
+    function Rig.bring(ctx, file, more)
+        local entry = { kind = "types_added", summary = "Imported the fixture type " .. file, file = file, setup = true, items = Json.array({}) }
+        for key, v in pairs(more or {}) do entry[key] = v end
+        local _, id = Thing.change(ctx, entry, function()
+            local before = #Rig.types(ctx)
+            ctx:hold(function()
+                Rig.edit(ctx, function(patch)
+                    Rig.enter(ctx, { "\"FixtureTypes\"" }, Obj.field(patch, "FixtureTypes"))
+                    ctx:cmd('Import Library "' .. file .. '" /NoConfirmation', true)
+                end)
+            end)
+            local types
+            if not ctx:waitFor(5, function() types = Rig.types(ctx) return #types > before end) then
+                fail("not_applied", "MA3 said OK, but there is no new fixture type.")
+            end
+            for i = before + 1, #types do entry.items[#entry.items + 1] = { no = types[i].no, name = types[i].name } end
+        end)
+        return id, entry
+    end
+
+    -- ---- operations
+
+    operation("fixtures.types", "read", "the list", function(ctx, a)
+        local out, files, search = Rig.types(ctx), nil, lower(trim(a.search or ""))
+        for _, t in ipairs(out) do for _, m in ipairs(t.modes) do m.sizes = nil end end
+        if search ~= "" then
+            files = Json.array({})
+            for _, name in ipairs(sortedKeys(Rig.library())) do
+                if lower(name):find(search, 1, true) and #files < 100 then files[#files + 1] = name end
+            end
+        end
+        return { types = Json.array(out), library = files }
+    end)
+
+    operation("fixtures.import", "program", "importing a fixture type", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "importing a fixture type") end
+        local file = trim(a.file or "")
+        if not file:find("%.xml$") then file = file .. ".xml" end
+        if not Rig.library()[file] or file:find('["$]') then fail("not_found", "The library has no file \"" .. file .. "\". ma3_list_fixture_types(search=\"...\") lists what can be imported.") end
+        local there, problem
+        for _, t in ipairs(Rig.types(ctx)) do
+            if lower(tostring(t.manufacturer) .. "@" .. t.name .. ".xml") == lower(file) then there = t end
+        end
+        if there then problem = "The show has this fixture type already: number " .. there.no .. ", \"" .. there.name .. "\". Nothing was changed. override=True imports it once more." end
+        local values = Rig.values(ctx)
+        if a.dry_run then return { dry_run = true, file = file, would_stop = not a.override and problem or not a.allow_live and values or nil } end
+        if problem and not a.override then fail("occupied", problem) end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local show = Rig.save(ctx, a)
+        local id, entry = Rig.bring(ctx, file, { saved_show = show })
+        return { imported = entry.items, file = file, saved_show = show, change_id = id }
+    end)
+
+    operation("fixtures.add", "program", "adding fixtures", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "adding fixtures") end
+        local plan = Rig.plan(ctx, a)
+        local values = Rig.values(ctx)
+        local out = { type = plan.type, mode = plan.mode, layer = plan.layer, class = plan.class, added = plan.fixtures, summary = plan.summary }
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.would_add, out.added = true, not a.allow_live and values or nil, plan.fixtures, nil
+            out.summary = nil
+            return out
+        end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        out.saved_show = Rig.save(ctx, a)
+        out.change_id = Rig.add(ctx, plan, function() return Rig.plan(ctx, a) end, { saved_show = out.saved_show })
+        return out
+    end)
+
+    operation("fixtures.delete", "program", "deleting fixtures", function(ctx, a)
+        if not a.dry_run then Rig.start(ctx, "deleting fixtures") end
+        local ids, uses, text, problem, live, list
+        local function look()
+            local all = Rig.fixtures(ctx)
+            ids = Rig.ids(ctx, a.fixtures, all)
+            uses, text = Rig.uses(ctx, ids, all)
+            list = Json.array({})
+            for i, fid in ipairs(ids) do local f = all.byId[fid] list[i] = { fid = fid, name = f.name, type = f.type, address = f.address ~= "" and f.address or nil } end
+            problem = text and "These fixtures are used: " .. text .. ". All of that is lost for them. " .. Rig.NO_WAY_BACK .. " Ask the operator, then use override=True." or nil
+            live = Rig.values(ctx)
+            if uses.live then live = "Something is on stage from these fixtures now, or a running sequence holds them" .. (live and ". " .. live or "") end
+        end
+        look()
+        if a.dry_run then
+            return { dry_run = true, would_delete = list, used_by = text and uses or nil,
+                would_stop = not a.override and problem or not a.allow_live and live and live .. ". allow_live=True goes on." or nil }
+        end
+        local function stop()
+            if problem and not a.override then fail("in_use", problem .. " Nothing was changed.", { result = { used_by = uses } }) end
+            if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was changed. allow_live=True goes on.") end
+        end
+        stop()
+        local show = Rig.save(ctx, a)
+        if show then
+            Rig.forget(ctx)
+            look() -- saving takes a while
+            stop()
+        end
+        local id = Rig.delete(ctx, ids, "Deleted " .. (#ids == 1 and "fixture " .. ids[1] or #ids .. " fixtures: " .. table.concat(ids, ", ", 1, math.min(#ids, 12)) .. (#ids > 12 and " ..." or "")),
+            { saved_show = show, inside = uses.inside, used_by = text })
+        ctx:warn(Rig.NO_WAY_BACK .. (show and " The show was saved as \"" .. show .. "\" right before. Loading that file is the only way back, and it also loses everything that was done since. Do not save over it: keep a copy when you may need it."
+            or " The show was not saved before this."))
+        ctx:warn("The console numbers its channels anew after this. Read cues again before you change them. An earlier change of a cue may no longer be possible to undo.")
+        return { deleted = list, used_by = text and uses or nil, saved_show = show, change_id = id }
+    end)
+
+    -- ---- undo
+
+    Thing.undo.fixtures_added = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "taking added fixtures out again") end
+        local all, ids, newer, added = Rig.fixtures(ctx), {}, {}, {}
+        for _, item in ipairs(change.items or {}) do if item.after then added[math.floor(item.fid)] = item.after end end
+        if next(added) == nil then fail("cannot_undo", "This change did not add any fixtures, so there is nothing to undo. Fixtures with these IDs are from somebody else.") end
+        for _, f in ipairs(change.plan.fixtures) do
+            local was = added[math.floor(f.fid)]
+            local now = was and all.byId[math.floor(f.fid)] -- one that was not added here belongs to somebody else
+            if now and (now.type ~= change.plan.type or now.mode ~= change.plan.mode) then
+                fail("changed", "Fixture " .. math.floor(f.fid) .. " is another one now (" .. tostring(now.type) .. "), so nothing was undone.")
+            end
+            if now then
+                ids[#ids + 1] = math.floor(f.fid)
+                local is, different = Rig.record(now), {}
+                for _, name in ipairs(sortedKeys(is)) do if was and is[name] ~= was[name] then different[#different + 1] = name end end
+                if #different > 0 then newer[#newer + 1] = "somebody changed " .. table.concat(different, ", ") .. " of fixture " .. ids[#ids] end
+            elseif was then
+                newer[#newer + 1] = "fixture " .. math.floor(f.fid) .. " does not exist any more"
+            end
+        end
+        if #ids == 0 then fail("changed", "None of these fixtures is in the patch any more, so there is nothing to undo.") end
+        local uses, text = Rig.uses(ctx, ids, all)
+        if text then newer[#newer + 1] = "the fixtures are used by now: " .. text end
+        local problem = #newer > 0 and "Since then: " .. table.concat(newer, "; ") .. ". Nothing was undone. To delete them anyway, use override=True." or nil
+        local live = Rig.values(ctx)
+        if uses.live then live = "Something is on stage from these fixtures now" end
+        local does = Json.array({ "delete fixture " .. table.concat(ids, ", ") })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, used_by = text and uses or nil, would_stop = not a.override and problem or not a.allow_live and live or nil } end
+        if problem and not a.override then fail("changed", problem) end
+        if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was undone. allow_live=True goes on.") end
+        local show = problem and Rig.save(ctx, a) or nil
+        local id = Rig.delete(ctx, ids, undoneText(change.summary), { undo_of = change.id, plan = not problem and #ids == #change.plan.fixtures and change.plan or nil, saved_show = show, inside = uses.inside })
+        return { undone = change.id, summary = change.summary, does = does, saved_show = show, change_id = id }
+    end
+
+    Thing.undo.fixtures_deleted = function(ctx, change, a)
+        local plan = change.plan
+        if not plan then
+            fail("cannot_undo", Rig.NO_WAY_BACK .. " It was: " .. tostring(change.summary) .. ". " .. (change.saved_show and "The show was saved as \"" .. change.saved_show .. "\" right before that ("
+                .. tostring(change.time) .. "). Only the operator can load that file, or an older one from its backups. That also loses everything that was done since." or "The show was not saved before that."))
+        end
+        if not a.dry_run then Rig.start(ctx, "adding fixtures again") end
+        local function make()
+            local p = Rig.plan(ctx, { type = math.floor(plan.type_no), mode = math.floor(plan.mode_no), amount = plan.amount, first_id = plan.first, address = plan.address, name = plan.name, layer = plan.layer, class = plan.class })
+            if p.type ~= plan.type or p.mode ~= plan.mode then fail("changed", "The fixture types of the show are others now, so the fixtures were not added again.") end
+            p.summary = "Redid: " .. plan.summary
+            return p
+        end
+        local new, values, does = make(), Rig.values(ctx), Json.array({ "add the fixtures again" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local id = Rig.add(ctx, new, make, { undo_of = change.id })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    Thing.undo.types_added = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "taking an imported fixture type out again") end
+        local types, problem = Rig.types(ctx), nil
+        for _, item in ipairs(change.items) do
+            local t = types[math.floor(item.no)]
+            if not t or t.name ~= item.name then problem = "The fixture types of the show are others now"
+            elseif t.used > 0 then problem = "\"" .. t.name .. "\" is used by " .. t.used .. " fixtures now" end
+        end
+        problem = (problem or #change.items == 0 and "It is not known what was imported") and (problem or "It is not known what was imported") .. ", so nothing was undone." or nil
+        local values, does = Rig.values(ctx), Json.array({ "delete the fixture type" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem or not a.allow_live and values or nil } end
+        if problem then fail("changed", problem) end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local entry = { kind = "types_deleted", undo_of = change.id, file = change.file, summary = undoneText(change.summary), setup = true }
+        local _, id = Thing.change(ctx, entry, function()
+            ctx:hold(function()
+                Rig.edit(ctx, function(patch)
+                    local list = Obj.field(patch, "FixtureTypes")
+                    Rig.enter(ctx, { "\"FixtureTypes\"" }, list)
+                    for i = #change.items, 1, -1 do
+                        local no = math.floor(change.items[i].no)
+                        if Obj.name(Obj.children(list)[no]) ~= change.items[i].name then fail("changed", "Somebody changed the fixture types just now.") end
+                        ctx:cmd("Delete " .. no .. " /NoConfirmation", true)
+                    end
+                end)
+            end)
+            if not ctx:waitFor(5, function() return #Rig.types(ctx) == #types - #change.items end) then fail("not_applied", "MA3 said OK, but the fixture type is still there.") end
+        end)
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+
+    Thing.undo.types_deleted = function(ctx, change, a)
+        if not a.dry_run then Rig.start(ctx, "importing a fixture type") end
+        local values, does = Rig.values(ctx), Json.array({ "import " .. change.file .. " again" })
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
+        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        local id = Rig.bring(ctx, change.file, { undo_of = change.id, summary = undoneText(change.summary) })
+        return { undone = change.id, summary = change.summary, does = does, change_id = id }
+    end
+end
+-- end fixtures
+
+
+-- ---- sequences and the order of cues ------------------------------------------
+
+-- begin sequences
+do (function() -- in a function of its own, because one function can only have 200 local variables
+    -- Moving and copying cues, and sequences as a whole. The command Move brings a cue to another number just as
+    -- it is, also into another sequence: links, parts, trigger, note and tracking break stay, the cue object is the
+    -- same one, and MA3 writes nothing into other cues. That is also how a cue is put away here (into the backup
+    -- sequence) and comes back. The trap: at a number that is taken, MA3 pushes the other cue to a new number.
+    local MOST_CUES = 300
+
+    -- ---- which cues, and where they go
+
+    -- The cues in these ranges in ascending order.   ranges: { { first, last }, ... }, last can be missing
+    local function chosen(ctx, seq, ranges)
+        if type(ranges) ~= "table" or #ranges == 0 or #ranges > 100 then fail("bad_argument", "Name at least one cue, for example \"2 Thru 5\".") end
+        local out, spans = {}, {}
+        for i, r in ipairs(ranges) do
+            spans[i] = { cueNumber(r[1]), r[2] and cueNumber(r[2]) or math.huge }
+            if spans[i][1] > spans[i][2] then fail("bad_argument", "A range has to go upwards, for example \"2 Thru 5\".") end
+        end
+        local found = {}
+        for _, c in ipairs(Seq.cues(seq)) do
+            local wanted = false
+            for i, s in ipairs(spans) do if c.k >= s[1] and c.k <= s[2] then wanted, found[i] = true, true end end
+            if wanted then out[#out + 1] = c end
+            ctx:work(1)
+        end
+        for i, s in ipairs(spans) do
+            if not found[i] then
+                fail("not_found", "Sequence " .. seq.no .. " has no cue " .. cueText(s[1])
+                    .. (s[2] == s[1] and "" or s[2] == math.huge and " or higher" or " to " .. cueText(s[2])) .. ". Nothing was changed.")
+            end
+        end
+        if #out > MOST_CUES then fail("bad_argument", "These are " .. #out .. " cues. Take at most " .. MOST_CUES .. " at once.") end
+        return out
+    end
+
+    -- The new number of each cue: with its distance to the first one, or in equal steps.
+    local function places(cues, a)
+        local to, step, out = cueNumber(a.to), a.step and integer(a.step, "The step (in thousandths)", 1, 999999999) or nil, {}
+        for i, c in ipairs(cues) do
+            out[i] = to + (step and step * (i - 1) or c.k - cues[1].k)
+            if out[i] > 999999999 then fail("bad_argument", "There is no cue number above 999999.999.") end
+        end
+        return out
+    end
+
+    -- Cue numbers for a message.
+    local function listed(numbers)
+        local out = {}
+        for i, k in ipairs(numbers) do
+            if i > 10 then out[11] = "..." break end
+            out[i] = cueText(k)
+        end
+        return (#numbers == 1 and "cue " or "cues ") .. table.concat(out, ", ")
+    end
+
+    -- ---- what it does to the sequence and the stage
+    --
+    -- Steps of one sequence, done one after the other:
+    --   out, into: number that a cue leaves, and number where one appears. One of them can be nil
+    --   snap:      the cue
+
+    local function pageOfStep(s)
+        s.page = s.page or pageWith(s.into, s.snap.parts, fieldsOf(s.snap.props))
+        return s.page
+    end
+
+    local function apply(book, s)
+        if s.out then book = Book.with(book, s.out, nil) end
+        if s.into then book = Book.with(book, s.into, pageOfStep(s)) end
+        return book
+    end
+
+    -- Where cue k is after these steps, nil when it is gone. Second result: whether another one has its number.
+    local function follow(steps, k, last)
+        local gone, replaced = false, false
+        for i = 1, last or #steps do
+            local s = steps[i]
+            if gone then
+                replaced = replaced or s.into == k
+            elseif s.out == k then
+                if s.into then k = s.into else gone = true end
+            end
+        end
+        if gone then return replaced and k or nil, replaced end
+        return k, false
+    end
+
+    -- The channels that these steps can change, as a set. Everything when a cue gets past another one, because
+    -- something else tracks into it there, and when a release or a tracking distance is part of it.
+    local function reachOf(ctx, seq, book, steps)
+        local out, all, last = {}, false, -1
+        for _, page in ipairs(book.pages) do
+            local k, replaced = follow(steps, page.k)
+            if k and not replaced then all, last = all or k < last, math.max(last, k) end
+            ctx:work(1)
+        end
+        for _, s in ipairs(steps) do
+            for _, p in ipairs(s.snap.parts) do for ui in pairs(p.rows) do out[ui] = true end ctx:work(p.count // 4 + 1) end
+            all = all or fieldsOf(s.snap.props).release ~= ""
+        end
+        for _, c in ipairs(all and {} or Seq.cues(seq)) do
+            for _, p in ipairs(Cue.parts(c.h)) do all = all or Cue.flag(p.h, "TrackingDistance") ~= nil end
+            ctx:work(4)
+        end
+        for _, page in ipairs(all and book.pages or {}) do
+            Book.rows(ctx, book, page.k) -- reads the page
+            for _, p in ipairs(page.parts) do for ui in pairs(p.rows) do out[ui] = true end ctx:work(p.count // 4) end
+        end
+        return out
+    end
+
+    -- How many of these channels look different in cue ka of one book and cue kb of another one.
+    local function differ(ctx, a, ka, b, kb, channels, way)
+        if next(channels) == nil then return 0 end
+        local n, x, y = 0, Book.look(ctx, a, ka, channels, way), Book.look(ctx, b, kb, channels, way)
+        for ui in pairs(channels) do if not Book.same(x[ui] and x[ui].v, y[ui] and y[ui].v) then n = n + 1 end end
+        ctx:work(countKeys(channels) // 4)
+        return n
+    end
+
+    -- The cues that look different afterwards, by their new number, or nil.
+    local function changedCues(ctx, before, after, steps, channels)
+        local out = Json.array({})
+        for _, page in ipairs(next(channels) ~= nil and before.pages or {}) do
+            local k, replaced = follow(steps, page.k)
+            if k and not replaced and differ(ctx, before, page.k, after, k, channels) > 0 then out[#out + 1] = k end
+        end
+        table.sort(out)
+        for i, k in ipairs(out) do out[i] = cueText(k) end
+        return #out > 0 and out or nil
+    end
+
+    local function sharing(ctx, seq)
+        ctx.sharing = ctx.sharing or {}
+        ctx.sharing[seq.no] = ctx.sharing[seq.no] or Seq.sharing(ctx, seq)
+        return ctx.sharing[seq.no]
+    end
+
+    -- What these steps would do to the stage now, as a sentence, or nil. Second result: whether nobody may allow
+    -- it: the running cue would be taken away.
+    local function effectOf(ctx, seq, steps, quick)
+        for i, s in ipairs(sharing(ctx, seq)) do
+            local playing, current = Seq.playing(ctx, s, quick or i > 1)
+            if playing then
+                local head = "Sequence " .. s.no .. (i > 1 and ", which has the same cues as sequence " .. seq.no .. "," or "") .. " is running"
+                if not current then return head .. ", and its current cue cannot be read" end
+                head = head .. " in cue " .. cueText(current)
+                local before = Book.open(ctx, s)
+                local after, channels, planned = before, reachOf(ctx, s, before, steps), {}
+                for j, step in ipairs(steps) do
+                    local at, replaced = follow(steps, current, j)
+                    if not at or replaced then return head .. ", which is the cue that would be taken away", true end
+                    after = apply(after, step)
+                    local n = differ(ctx, before, current, after, at, channels)
+                    if n == 0 and before.wraps and before.tracks and not before.first then
+                        n = differ(ctx, before, current, after, at, channels, { round = true })
+                    end
+                    if n > 0 then return head .. ", where this would change " .. n .. (n == 1 and " value" or " values") .. " by tracking" end
+                    if step.out then planned[step.out] = false end
+                    if step.into then planned[step.into] = { type = step.snap.props.trigger_type or "Go", time = step.snap.props.trigger_time or 0 } end
+                end
+                local now, new = Seq.goesOn(s, current), Seq.goesOn(s, follow(steps, current), planned)
+                local same = not now and not new
+                if now and new then
+                    local k = now.k
+                    if k ~= Seq.OFF then k = follow(steps, k) end
+                    same = k == new.k and lower(now.type) == lower(new.type) and Obj.sameTime(now.time, new.time)
+                end
+                if not same then
+                    local function name(c) return not c and "nothing" or c.k == Seq.OFF and "the OffCue" or "cue " .. cueText(c.k)
+                        .. (lower(c.type) ~= "go" and " (trigger " .. c.type .. ")" or "") end
+                    return head .. ", and " .. name(new) .. " would be the next to play instead of " .. name(now)
+                end
+            end
+        end
+        return nil
+    end
+
+    local function stopIfLive(effect, never, allowLive)
+        if effect and never then
+            fail("would_change_stage", effect .. ". Nothing was changed. Do it when the sequence is in another cue or off. allow_live does not help here.")
+        end
+        if not allowLive then Stage.stopIfLive(effect) end
+    end
+
+    -- Tells about tracking distances that name a cue number, when these steps change what that means.
+    local function tellDistances(ctx, seq, steps, done)
+        local names = {}
+        for _, c in ipairs(Seq.cues(seq)) do
+            for _, p in ipairs(Cue.parts(c.h)) do
+                local text = Cue.flag(p.h, "TrackingDistance")
+                local n = text and tonumber(trim(text):match("^%+?%s*(%d+%.?%d*)$"))
+                local limit, other = n and math.floor(n * 1000 + 0.5), false
+                for _, s in ipairs(limit and steps or {}) do
+                    if s.out and s.into then other = other or (s.out <= limit) ~= (s.into <= limit) or (done and s.into or s.out) == c.k end
+                end
+                if other then names[#names + 1] = cueText(c.k) .. " (until cue " .. cueText(limit) .. ")" break end
+            end
+            ctx:work(4)
+        end
+        if #names > 0 then
+            ctx:warn("There is a tracking distance with a cue number in cue " .. table.concat(names, ", ")
+                .. ". MA3 does not change that number, so check whether it still is the right one.")
+        end
+    end
+
+    -- Commands in macros and cues that name one of these cues, or the sequence when numbers is nil. MA3 does not
+    -- change them. Finds only what is written out: "Goto Cue 5 Sequence 1".
+    --   numbers: { [k] = true }
+    local function mentions(ctx, seq, numbers)
+        local out = Json.array({})
+        local function look(where, text)
+            text = lower(text or "")
+            if text == "" or #out >= 20 then return end
+            local no = text:match("sequence%s+(%d+)")
+            local found = not numbers and tonumber(no) == seq.no
+            if numbers and (not no or tonumber(no) == seq.no) then
+                for n in text:gmatch("cue%s+(%d+%.?%d*)") do found = found or numbers[math.floor(tonumber(n) * 1000 + 0.5)] end
+            end
+            if found then out[#out + 1] = where .. ": " .. text end
+        end
+        local pools = Obj.parent(Seq.pool(ctx))
+        for _, macro in ipairs(pools and Obj.children(Obj.field(pools, "Macros")) or {}) do
+            for i, line in ipairs(Obj.children(macro)) do look("Macro " .. tostring(Obj.no(macro)) .. " line " .. i, Obj.text(line, "Command")) ctx:work(2) end
+        end
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            if not Backup.named(Obj.name(h)) then
+                for _, c in ipairs(Seq.cues({ h = h })) do
+                    for _, p in ipairs(Cue.parts(c.h)) do look("Sequence " .. tostring(Obj.no(h)) .. " cue "
+                        .. cueText(c.k), Obj.text(p.h, "Command")) ctx:work(2) end
+                end
+            end
+        end
+        return #out > 0 and out or nil
+    end
+
+    -- ---- doing it
+
+    -- Sequences by their number, looked up once.
+    local function finder(ctx, ...)
+        local known = {}
+        for _, seq in ipairs({ ... }) do known[seq.no] = seq end
+        return function(no)
+            no = math.floor(no)
+            known[no] = known[no] or Seq.resolve(ctx, no)
+            return known[no]
+        end
+    end
+
+    -- Two looks at the same cue, also under another number. Second result: only details differ
+    local function sameCue(ctx, a, b)
+        if a.print.props ~= b.print.props then return false end
+        return a.print.values == b.print.values or (a.readable and b.readable and Cue.sameValues(a.parts, b.parts)), a.print.values ~= b.print.values
+    end
+
+    -- Brings one cue to a free number and checks that it is there.
+    local function moveOne(ctx, m)
+        local from, to = Cue.address(m.from, m.k), Cue.address(m.into, m.to)
+        if Cue.find(m.into, m.to) then
+            fail("changed", "Somebody created cue " .. cueText(m.to) .. " in sequence " .. m.into.no .. " just now. It was not touched.")
+        end
+        ctx:cmd("Move " .. from .. " At " .. to .. " /NoConfirmation", true)
+        local function there() return Cue.find(m.into, m.to) ~= nil and Cue.find(m.from, m.k) == nil end
+        if not there() then
+            ctx:pause(0.1)
+            if not there() then
+                fail("not_applied", "MA3 said OK, but cue " .. cueText(m.k) .. " of sequence " .. m.from.no .. " did not move to " .. cueText(m.to) .. ".")
+            end
+        end
+        m.item.done = true
+    end
+
+    -- Moves cues in one go, so that nobody can do anything in between.
+    --   seq:   the sequence that the change is about
+    --   moves: { { from =, k =, into =, to =, snap = }, ... }, from and into are sequences. Each number has to be
+    --          free by then
+    --   more:  { allow_live, summary, undo_of, prepare = function to run when nothing can stop it any more }
+    -- Returns the entry in the change log, and the steps.
+    local function moveAll(ctx, seq, moves, more)
+        local entry = { kind = "order", sequence = seq.no, items = Json.array({}), summary = more.summary, undo_of = more.undo_of }
+        local steps, watched = {}, {}
+        for i, m in ipairs(moves) do
+            m.item = { act = "move", sequence = m.from.no, k = m.k, to_sequence = m.into.no, to = m.to, print = m.snap.print, known = m.known }
+            entry.items[i] = m.item
+            local s = { out = m.from.no == seq.no and m.k or nil, into = m.into.no == seq.no and m.to or nil, snap = m.snap }
+            if s.out or s.into then steps[#steps + 1] = s end
+            -- The values of many cues take too long to read in one frame. Moving a cue does not lose any.
+            if s.out then watched[#watched + 1] = { k = m.k, snap = m.snap, what = #moves > 20 and "props" or nil } end
+        end
+        local function effect(quick) return effectOf(ctx, seq, steps, quick) end
+        local text, never = effect()
+        stopIfLive(text, never, more.allow_live)
+        ctx:openUndo("MCP: " .. tostring(more.summary):sub(1, 60))
+        local was = Stage.ready(ctx, seq, watched, function(quick)
+            local now, cannot = effect(quick)
+            stopIfLive(now, cannot, more.allow_live)
+            return nil
+        end, false)
+        Log.begin(ctx, entry)
+        local ok, err = pcall(function()
+            ctx:atOnce(function() for _, m in ipairs(moves) do moveOne(ctx, m) end end)
+        end)
+        ctx.cleaning = true -- only the log and the answer are missing
+        if ok then
+            ctx:pause()
+            ok, err = pcall(function()
+                for _, m in ipairs(moves) do
+                    local h = Cue.find(m.into, m.to)
+                    m.after = h and Cue.snapshot(ctx, h) or nil
+                    if not m.after or not sameCue(ctx, m.snap, m.after) then
+                        ctx:warn("Cue " .. cueText(m.to) .. " in sequence " .. m.into.no
+                            .. " is not the same as before it moved. Somebody may have changed it in the same moment. Please look at it.")
+                    end
+                end
+            end)
+        end
+        Log.close(ctx, entry, ok, err)
+        for _, place in ipairs(was) do
+            local playing, k = Seq.playing(ctx, place.seq, true)
+            if playing and (not place.k or k ~= follow(steps, place.k)) then
+                ctx:warn("Sequence " .. place.seq.no .. " started or went on to " .. (k and "cue " .. cueText(k) or "another cue")
+                    .. " in the same moment. Look at the stage, and tell the operator.")
+            end
+        end
+        return entry, steps
+    end
+
+    -- The sequence for what is put away, and the first free number in it.
+    local function putAwayTo(ctx)
+        local b = Backup.ready(ctx)
+        local cues = Seq.cues(b)
+        return b, (#cues > 0 and cues[#cues].k // 1000 or 0) + 1
+    end
+
+    local function answer(ctx, seq, steps, before)
+        local out, after = sequenceHead(seq), before
+        for _, s in ipairs(steps) do after = apply(after, s) end
+        out.tracks_into = changedCues(ctx, before, after, steps, reachOf(ctx, seq, before, steps))
+        if tellOpen(ctx, after, out.tracks_into) then out.breaks_ignored = true end
+        return out
+    end
+
+    operation("cues.move", "program", "moving cues", function(ctx, a)
+        Preview.needClean()
+        local seq = Seq.resolve(ctx, a.sequence)
+        local cues = chosen(ctx, seq, a.cues)
+        local to, moves, leaves, taken, problem = places(cues, a), {}, {}, {}, nil
+        for i, c in ipairs(cues) do
+            checkEditable(seq, c.k)
+            leaves[c.k] = true
+            if to[i] ~= c.k then
+                local snap = Cue.snapshot(ctx, c.h)
+                local seen = a.seen and a.seen[tostring(c.k)]
+                -- No value gets lost, so it does not take more than the list of cues. But who has read more knows more.
+                local read = type(seen) == "table" and seen[tostring(seq.no)] or nil
+                local stop, known = Cue.guard(seq, c.k, snap, seen, a.override, read and read.values and "values" or "props", a.dry_run)
+                problem, read = problem or stop, known and read or nil
+                moves[#moves + 1] = { from = seq, k = c.k, into = seq, to = to[i], snap = snap, name = snap.props.name,
+                    known = read and { props = true, values = read.values == snap.print.values or nil } or nil }
+            end
+        end
+        for _, m in ipairs(moves) do if Cue.find(seq, m.to) and not leaves[m.to] then taken[#taken + 1] = m.to end end
+        if #taken > 0 then
+            fail("occupied", "In sequence " .. seq.no .. " there is already " .. listed(taken)
+                .. ". Nothing was moved. Choose other numbers, or move or delete what is there first.")
+        end
+        if #moves == 0 then fail("bad_argument", "These cues have these numbers already. Nothing was moved.") end
+        -- The order stays the same, so this way each number is free when its turn comes.
+        table.sort(moves, function(x, y)
+            local upX, upY = x.to > x.k, y.to > y.k
+            if upX ~= upY then return upX end
+            if upX then return x.k > y.k end
+            return x.k < y.k
+        end)
+        local steps, numbers, before = {}, {}, Book.open(ctx, seq)
+        for i, m in ipairs(moves) do steps[i], numbers[m.k] = { out = m.k, into = m.to, snap = m.snap }, true end
+        local out = answer(ctx, seq, steps, before)
+        tellDistances(ctx, seq, steps)
+        out.named_in_commands = mentions(ctx, seq, numbers)
+        if out.named_in_commands then ctx:warn("Commands name cues that get another number, see named_in_commands. They are not changed.") end
+        local function show()
+            out.moved = Json.array({})
+            for i, m in ipairs(moves) do out.moved[i] = { from = cueText(m.k), to = cueText(m.to), name = m.name } end
+            table.sort(out.moved, function(x, y) return tonumber(x.from) < tonumber(y.from) end)
+        end
+        show()
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effectOf(ctx, seq, steps)
+            return out
+        end
+        local first, last = moves[1], cues[#cues]
+        local entry = moveAll(ctx, seq, moves, { allow_live = a.allow_live, summary = "Moved " .. (#moves == 1 and "cue " .. cueText(first.k)
+            .. " to " .. cueText(first.to)
+            or #moves .. " cues (" .. cueText(cues[1].k) .. " to " .. cueText(last.k) .. ") to " .. cueText(to[1]) .. " and up") .. " in sequence " .. seq.no })
+        -- The client forgets the old numbers first, and what it knew about the new ones.
+        out.change_id, out.prints = entry.id, Json.array({})
+        for _, m in ipairs(moves) do for _, k in ipairs({ m.k, m.to }) do table.insert(out.prints, { k = k }) end end
+        for _, m in ipairs(moves) do
+            if m.known and m.after and sameCue(ctx, m.snap, m.after) then
+                table.insert(out.prints, { k = m.to, print = { props = m.after.print.props, values = m.known.values and m.after.print.values or nil } })
+            end
+        end
+        return out
+    end)
+
+    operation("cues.copy", "program", "copying cues", function(ctx, a)
+        Preview.needClean()
+        local from = Seq.resolve(ctx, a.sequence)
+        local seq = a.to_sequence and Seq.resolve(ctx, a.to_sequence) or from
+        local cues = chosen(ctx, from, a.cues)
+        local to, items, taken, source, same = places(cues, a), {}, {}, {}, false
+        for _, s in ipairs(sharing(ctx, seq)) do same = same or s.no == from.no end
+        for _, c in ipairs(cues) do source[c.k] = same or nil end
+        local steps = {}
+        for i, c in ipairs(cues) do
+            checkEditable(seq, to[i])
+            if source[to[i]] then
+                fail("bad_argument", "Cue " .. cueText(to[i])
+                    .. " is one of the cues to copy, and one of the numbers to copy to. Nothing was copied. Choose a number behind them.")
+            end
+            local item = { k = c.k, h = c.h, to = to[i], snap = Cue.snapshot(ctx, c.h) }
+            if not item.snap.readable then
+                fail("unreadable", "The console does not hand out the values of cue " .. cueText(c.k)
+                    .. ", so a copy could not be checked. Nothing was copied.")
+            end
+            local old = Cue.find(seq, to[i])
+            if old then
+                taken[#taken + 1], item.old = to[i], Cue.snapshot(ctx, old)
+                steps[#steps + 1] = { out = to[i], snap = item.old }
+            end
+            steps[#steps + 1] = { into = to[i], snap = item.snap }
+            items[i] = item
+        end
+        local problem = #taken > 0 and not a.override and "In sequence " .. seq.no .. " there is already " .. listed(taken)
+            .. ". Nothing was copied. Choose other numbers, or replace what is there with override=True." or nil
+        if problem and not a.dry_run then fail("occupied", problem) end
+        local out = answer(ctx, seq, steps, Book.open(ctx, seq))
+        if from.no ~= seq.no then out.from_sequence = from.no end
+        out.copied, out.replaced = Json.array({}), #taken > 0 and Json.array({}) or nil
+        for i, item in ipairs(items) do out.copied[i] = { from = cueText(item.k), to = cueText(item.to), name = item.snap.props.name, values = item.snap.count } end
+        for i, k in ipairs(taken) do out.replaced[i] = cueText(k) end
+        for _, item in ipairs(items) do
+            for _, p in ipairs(item.snap.props.parts) do
+                if p.tracking_distance and not trim(p.tracking_distance):find("^[^%d+]") then
+                    ctx:warn("Cue " .. cueText(item.k) .. " has a tracking distance with a cue number (" .. trim(p.tracking_distance)
+                        .. "). The copy gets the same number. Check whether that is right.")
+                    break
+                end
+            end
+        end
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, problem, effectOf(ctx, seq, steps)
+            return out
+        end
+        stopIfLive(effectOf(ctx, seq, steps), select(2, effectOf(ctx, seq, steps, true)), a.allow_live)
+        local away, free
+        local entry = { kind = "order", sequence = seq.no, items = Json.array({}), summary = "Copied " .. (#cues == 1 and "cue " .. cueText(cues[1].k)
+            or #cues .. " cues (" .. cueText(cues[1].k) .. " to " .. cueText(cues[#cues].k) .. ")") .. (from.no ~= seq.no and " of sequence " .. from.no or "")
+            .. " to cue " .. cueText(to[1]) .. (#cues > 1 and " and up" or "") .. " in sequence " .. seq.no }
+        ctx:openUndo("MCP: " .. entry.summary:sub(1, 60))
+        if #taken > 0 then away, free = putAwayTo(ctx) end
+        local begun, at = false, 1
+        local ok, err = pcall(function()
+            for _, item in ipairs(items) do
+                local rest = {}
+                for j = at, #steps do rest[#rest + 1] = steps[j] end
+                Stage.ready(ctx, seq, { { k = item.to, snap = item.old } }, function(quick)
+                    local text, never = effectOf(ctx, seq, rest, quick)
+                    stopIfLive(text, never, a.allow_live)
+                    return nil
+                end, false, function() Cue.unchanged(ctx, from, item.k, item.snap) end)
+                if not begun then Log.begin(ctx, entry) begun = true end
+                local note = { act = "copy", from_sequence = from.no, from = item.k, to_sequence = seq.no, to = item.to, print = item.snap.print }
+                ctx:atOnce(function()
+                    if item.old then
+                        local gone = { act = "move", sequence = seq.no, k = item.to, to_sequence = away.no, to = free * 1000, print = item.old.print }
+                        table.insert(entry.items, gone)
+                        moveOne(ctx, { from = seq, k = item.to, into = away, to = free * 1000, item = gone })
+                        free = free + 1
+                    end
+                    table.insert(entry.items, note)
+                    copyCue(ctx, Cue.address(from, item.k), item.h, Cue.address(seq, item.to), false, true)
+                end)
+                at = at + (item.old and 2 or 1)
+                ctx:pause()
+                local h = Cue.find(seq, item.to)
+                local now = h and Cue.snapshot(ctx, h) or nil
+                if now then note.print, note.done = now.print, true end
+                local fine, details = false, nil
+                if now then fine, details = sameCue(ctx, item.snap, now) end
+                if not fine then
+                    fail("not_applied", "MA3 said OK, but cue " .. cueText(item.to) .. " is not the same as cue " .. cueText(item.k)
+                        .. ". The change can be undone.")
+                end
+                if details then
+                    ctx:warn("Cue " .. cueText(item.to) .. " holds the same values, but not every detail of them (for example a recipe, or times per fixture).")
+                end
+            end
+        end)
+        ctx.cleaning = true -- only the log and the answer are missing
+        if not begun then error(err, 0) end
+        Log.close(ctx, entry, ok, err)
+        out.change_id, out.prints = entry.id, Json.array({})
+        for i, item in ipairs(items) do out.prints[i] = { k = item.to } end
+        return out
+    end)
+
+    -- Moves and copies are undone by moving: a copy goes to the backup sequence, and everything else back.
+    Thing.undo.order = function(ctx, change, a)
+        local seq = Seq.resolve(ctx, change.sequence)
+        local find, moves, newer, does = finder(ctx, seq), {}, {}, Json.array({})
+        local there = {} -- { ["1 2000"] = whether there is such a cue by then }
+        local function is(s, k)
+            local v = there[s.no .. " " .. k]
+            if v == nil then v = Cue.find(s, k) ~= nil end
+            return v
+        end
+        checkEditable(seq, -1)
+        local away, free
+        local unclear = change.state == "started"
+        for i = #(change.items or {}), 1, -1 do
+            local item = change.items[i]
+            local now, k = find(item.to_sequence), math.floor(item.to)
+            local h = Cue.find(now, k)
+            local snap = h and Cue.snapshot(ctx, h) or nil
+            local mine = snap and snap.print.props == item.print.props and snap.print.values == item.print.values
+            -- Of an interrupted change nobody knows how far it got. What is not there was not done.
+            if item.done or (mine and unclear) then
+                local where = "cue " .. cueText(k) .. " in sequence " .. now.no
+                if not snap then
+                    fail("changed", "There is no " .. where .. " any more, so this cannot be undone. Nothing was changed. Read the sequence.")
+                elseif not mine then
+                    newer[#newer + 1] = where
+                end
+                local m = { from = now, k = k, snap = snap, known = item.known }
+                if item.act == "move" then
+                    m.into, m.to = find(item.sequence), math.floor(item.k)
+                    does[#does + 1] = now.no == m.into.no and "move cue " .. cueText(k) .. " back to " .. cueText(m.to) or "bring cue "
+                        .. cueText(m.to) .. " of sequence " .. m.into.no .. " back"
+                else
+                    if not away then
+                        away, free = Backup.sequence(ctx), 1
+                        if not a.dry_run then
+                            ctx:openUndo("MCP: undo " .. change.id)
+                            away, free = putAwayTo(ctx)
+                        end
+                    end
+                    m.into, m.to, free = away or { no = 0 }, free * 1000, free + 1
+                    does[#does + 1] = "take away " .. where
+                end
+                if m.into.no > 0 and m.into.no ~= (away and away.no) and is(m.into, m.to) then
+                    fail("occupied", "There is another cue " .. cueText(m.to) .. " in sequence " .. m.into.no .. " by now, so cue " .. cueText(k)
+                        .. " cannot go back. Nothing was changed.")
+                end
+                there[now.no .. " " .. k], there[m.into.no .. " " .. m.to] = false, true
+                checkEditable(seq, now.no == seq.no and k or m.to)
+                moves[#moves + 1] = m
+            end
+        end
+        local problem
+        if unclear then
+            problem = "This change was interrupted, so it is not known how far it got. Look at the sequence; override=True takes back what is there of it."
+        end
+        if #newer > 0 then
+            problem = "Somebody changed " .. table.concat(newer, ", ")
+                .. " since then. Nothing was undone. Read the cue; override=True goes on with it as it is now."
+        end
+        if #moves == 0 then fail("cannot_undo", "Nothing of this change is there to be undone.") end
+        local steps = {}
+        for _, m in ipairs(moves) do
+            local s = { out = m.from.no == seq.no and m.k or nil, into = m.into.no == seq.no and m.to or nil, snap = m.snap }
+            if s.out or s.into then steps[#steps + 1] = s end
+        end
+        local out = answer(ctx, seq, steps, Book.open(ctx, seq))
+        out.summary, out.does = change.summary, does
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem or nil, effectOf(ctx, seq, steps)
+            return out
+        end
+        if problem and not a.override then fail(unclear and "interrupted" or "changed", problem) end
+        local entry = moveAll(ctx, seq, moves, { allow_live = a.allow_live, summary = undoneText(change.summary), undo_of = change.id })
+        out.undone, out.change_id, out.prints = change.id, entry.id, Json.array({})
+        for _, m in ipairs(moves) do
+            if m.from.no == seq.no then table.insert(out.prints, { k = m.k }) end
+            if m.into.no == seq.no then table.insert(out.prints, { k = m.to }) end
+        end
+        for _, m in ipairs(moves) do
+            if change.by == ctx.clientId and m.known and m.into.no == seq.no and m.after and sameCue(ctx, m.snap, m.after) then
+                table.insert(out.prints, { k = m.to, print = { props = m.after.print.props, values = m.known.values and m.after.print.values or nil } })
+            end
+        end
+        return out
+    end
+
+    -- Stops the undo of an older change to a cue when the cue has another number by now, or its sequence was
+    -- deleted: the number can belong to another cue.
+    function Thing.moved(ctx, change, seq)
+        local numbers, shared, list = {}, {}, Log.newest(ctx, nil, change.id)
+        for _, s in ipairs(sharing(ctx, seq)) do shared[s.no] = true end
+        for _, t in ipairs(change.targets or {}) do numbers[math.floor(t.k)] = true end
+        for _, name in ipairs({ "written", "taken_back", "to_take_back" }) do
+            for _, w in ipairs(change[name] or {}) do numbers[math.floor(w.k)] = true end
+        end
+        for k in pairs(numbers) do
+            local at, away, by, lost = k, nil, nil, false -- away: the sequence it was put away to
+            for i = #list - 1, 1, -1 do
+                local e = list[i]
+                if e.kind == "sequence" and shared[math.floor(e.sequence)] and (e.state == "done" or e.state == "started") then
+                    lost, by = e.action == "delete" or not e.undo_of, e.id
+                end
+                for _, item in ipairs(e.kind == "order" and e.items or {}) do
+                    local from, into = math.floor(item.sequence or 0), math.floor(item.to_sequence)
+                    local here = item.act == "move" and item.k == at and (away and from == away or not away and shared[from])
+                    if here and not item.done and e.state == "started" then
+                        fail("interrupted", "Change " .. e.id .. " that moves cue " .. cueText(k)
+                            .. " was interrupted, so it is not known which cue this is now. Nothing was undone. Undo that change first.")
+                    elseif here and item.done then
+                        at, away, by = math.floor(item.to), not shared[into] and into or nil, e.id
+                    end
+                end
+            end
+            if lost then
+                fail("moved", "Sequence " .. seq.no .. " was deleted or created again since then, by change " .. by
+                    .. ". So this cannot be undone. Nothing was changed.")
+            elseif at ~= k or away then
+                fail("moved", "Cue " .. cueText(k) .. (away and " was put away" or " is cue " .. cueText(at) .. " now") .. ", because of change " .. by
+                    .. ". So this would hit another cue, and nothing was undone. Undo change " .. by .. " first.")
+            end
+        end
+    end
+
+    -- ---- sequences as a whole
+
+    -- What can be set, with its values. "quiet": it does not change what is on stage now.
+    local YESNO = { "Yes", "No" }
+    local SCALE = { "One" }
+    for i = 1, 8 do table.insert(SCALE, "Mul" .. (1 << i)) table.insert(SCALE, "Div" .. (1 << i)) end
+    local function master(name, count, more) return { pattern = "^" .. name .. "(%d+)$", name = name, count = count, more or "None", "None" } end
+    local SETTINGS = {
+        tracking = { "Tracking", YESNO }, wrap_around = { "WrapAround", YESNO }, release_first_cue = { "ReleaseFirstCue", YESNO },
+        restart_mode = { "RestartMode", { "First Cue", "Current Cue", "Next Cue" }, quiet = true },
+        priority = { "Priority", { "Super", "Swap", "HTP", "Highest", "High", "LTP", "Low", "Lowest" } }, soft_ltp = { "SoftLTP", YESNO },
+        off_when_overridden = { "OffWhenOverridden", YESNO }, auto_stomp = { "AutoStomp", YESNO },
+        auto_start = { "AutoStart", YESNO, quiet = true }, auto_stop = { "AutoStop", YESNO }, auto_fix = { "AutoFix", YESNO, quiet = true },
+        master_go = { "MasterGoMode", { "None", "Go", "On", "Top" } },
+        swap_protect = { "SwapProtect", YESNO }, kill_protect = { "KillProtect", YESNO, quiet = true },
+        speed_master = { "SpeedMaster", master("Speed", 15, "BPM") }, rate_master = { "RateMaster", master("Speed", 15) },
+        playback_master = { "PlaybackMaster", master("Playback", 50) },
+        speed_scale = { "SpeedScale", SCALE }, rate_scale = { "RateScale", SCALE }, speed_from_rate = { "SpeedFromRate", YESNO },
+        use_executor_time = { "UseExecutorTime", YESNO }, include_link_last_go = { "IncludeLinkLastGo", YESNO, quiet = true },
+        xfade_mode = { "XFadeMode", { "AB", "Split" } }, xfade_reload = { "XFadeReload", YESNO },
+        cue_command = { "CueCommand", { "Enabled", "Force No", "Force Yes" }, quiet = true },
+        mib = { "SequMIB", { "Enabled", "Never", "Force Early", "Force UponGo", "Force Late" } },
+        mib_mode = { "SequMIBMode", { "None", "Early", "UponGo", "Late" } }, auto_prepos = { "AutoPrePos", YESNO },
+        prefer_cue_appearance = { "PreferCueAppearance", YESNO, quiet = true }, note = { "Note", quiet = true },
+    }
+
+    local function choices(setting)
+        local values = setting[2]
+        if not values then return "a text" end
+        local text = table.concat(values, ", ")
+        return values.pattern and values[1] .. (values[1] ~= "None" and ", None" or "") .. ", " .. values.name .. "1 to " .. values.name .. values.count or text
+    end
+
+    -- What was asked for as { [property] = value for the command }, and whether that can change the stage.
+    local function checkSettings(settings)
+        local out, live = {}, false
+        for _, name in ipairs(sortedKeys(settings or {})) do
+            local setting, v = SETTINGS[name], settings[name]
+            if not setting then
+                fail("bad_argument", "\"" .. tostring(name) .. "\" is not one of the settings: " .. table.concat(sortedKeys(SETTINGS), ", ")
+                    .. ". Nothing was changed.")
+            end
+            local values, found = setting[2], nil
+            if v == true then v = "Yes" elseif v == false then v = "No" elseif type(v) == "number" then v = plain(v) end
+            v = trim(tostring(v))
+            if not values then
+                found = v:gsub("[" .. CONTROL .. "]", " ")
+                if found:find('["$]') then fail("bad_argument", "Quotes and $ are not possible in a note.") end
+            else
+                local wanted = lower(v):gsub(" ", "")
+                for _, value in ipairs(values) do if lower(value):gsub(" ", "") == wanted then found = value end end
+                local n = values.pattern and tonumber(wanted:match(lower(values.pattern)))
+                if n and n >= 1 and n <= values.count then found = values.name .. math.floor(n) end
+            end
+            if not found then fail("bad_argument", name .. " can be " .. choices(setting) .. ". It cannot be \"" .. v .. "\". Nothing was changed.") end
+            out[setting[1]], live = found, live or not setting.quiet
+        end
+        return out, live
+    end
+
+    local function settingsOf(h)
+        local out = {}
+        for name, setting in pairs(SETTINGS) do
+            local v = Obj.text(h, setting[1])
+            if v and v ~= "" then out[name] = v end
+        end
+        return out
+    end
+
+    -- MA3 gives a second sequence with the same name another one: "Main#2".
+    local function checkName(ctx, no, name)
+        local clean = cleanName(name)
+        if name ~= nil and not clean then fail("bad_argument", "This name is empty, or the console does not take any of its characters.") end
+        for _, h in ipairs(clean and Obj.children(Seq.pool(ctx)) or {}) do
+            if Obj.no(h) ~= no and lower(Obj.name(h) or "") == lower(clean) then
+                fail("occupied", "Sequence " .. tostring(Obj.no(h)) .. " is already called \"" .. clean .. "\". Nothing was changed. Choose another name.")
+            end
+        end
+        if Backup.named(clean) then
+            fail("bad_argument", "This name is for the backups. Nothing was changed.")
+        end
+        return clean
+    end
+
+    local function checkSequence(seq)
+        checkEditable(seq, -1)
+        if Backup.named(seq.name) then
+            fail("bad_argument", "Sequence " .. seq.no .. " is the backup of a sequence that was deleted here. Nothing was changed.")
+        end
+    end
+
+    -- Everything about a sequence but its name, as a short text to compare. Also the cues as { k, print }.
+    local function printOfSequence(ctx, h)
+        local hash, cues, off = Hash.new(), Json.array({}), Obj.first(h)
+        Hash.add(hash, Json.encode(settingsOf(h)))
+        if off then Hash.add(hash, tostring(Obj.text(off, "TrigType")) .. tostring(Obj.time(off, "TrigTime"))) end
+        for i, c in ipairs(Seq.cues({ h = h })) do
+            local snap = Cue.snapshot(ctx, c.h)
+            cues[i] = { k = c.k, print = snap.print, snap = snap }
+            Hash.add(hash, c.k .. " " .. snap.print.props .. " " .. snap.print.values .. "\n")
+        end
+        return Hash.text(hash), cues
+    end
+
+    -- What uses a sequence: its executors, sequences with the same cues, and other objects as texts.
+    local function usersOf(ctx, seq)
+        local executors, others = Json.array({}), Json.array({})
+        local ok, list = pcall(function() return seq.h:GetReferences() end)
+        for _, h in ipairs(ok and type(list) == "table" and list or {}) do
+            local class = Obj.class(h)
+            if class == "Executor" then
+                local page = Obj.parent(h)
+                executors[#executors + 1] = "Page " .. tostring(page and Obj.no(page)) .. "." .. tostring(Obj.no(h))
+            elseif class ~= "Output" and class ~= "Sequence" then
+                others[#others + 1] = tostring(class) .. " " .. tostring(Obj.no(h) or "") .. (Obj.name(h) and " \"" .. Obj.name(h) .. "\"" or "")
+            end
+        end
+        for i, s in ipairs(sharing(ctx, seq)) do if i > 1 then others[#others + 1] = "Sequence " .. s.no .. " (it has the same cues)" end end
+        if not ok then others[#others + 1] = "something that the console does not tell" end
+        table.sort(executors)
+        return executors, others
+    end
+
+    -- Copies a sequence to a free number and compares the two. Unlike the copy of a single cue this is safe, with
+    -- all cues and settings.
+    local function copySequence(ctx, from, no, name)
+        ctx:cmd("Copy Sequence " .. from.no .. " At Sequence " .. no .. " /NoConfirmation", true)
+        local h
+        ctx:waitFor(1, function() h = Seq.find(ctx, no) return h ~= nil end)
+        if not h then fail("not_applied", "MA3 said OK, but there is no copy of sequence " .. from.no .. ".") end
+        if name then Thing.set(ctx, "Sequence " .. no, h, "Name", name) end
+        local print = printOfSequence(ctx, h)
+        if print ~= printOfSequence(ctx, from.h) then fail("not_applied", "The copy of sequence " .. from.no .. " is not the same as the original.") end
+        return h, print
+    end
+
+    -- The next free number behind the last sequence, below the backups.
+    local function freeNumber(ctx)
+        local last, taken = 0, {}
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            local no = Obj.no(h) or 0
+            taken[no] = true
+            if no < BACKUP_SEQUENCE_FIRST then last = math.max(last, no) end
+        end
+        if last + 1 < BACKUP_SEQUENCE_FIRST then return math.floor(last + 1) end
+        for no = 1, BACKUP_SEQUENCE_FIRST - 1 do if not taken[no] then return no end end
+        fail("occupied", "There is no free sequence number below " .. BACKUP_SEQUENCE_FIRST .. ".")
+    end
+
+    operation("seq.create", "program", "creating the sequence", function(ctx, a)
+        local no = integer(a.sequence, "The sequence number", 0, 999999, 0)
+        if no == 0 then no = freeNumber(ctx) end
+        local old = Seq.find(ctx, no)
+        if old then
+            fail("occupied", "Sequence " .. no .. " exists already" .. (Obj.name(old) and " (" .. Obj.name(old) .. ")" or "")
+                .. ". Nothing was changed. Choose another number, or 0 for the next free one.")
+        end
+        local from, name, values = a.copy_from and Seq.resolve(ctx, a.copy_from) or nil, checkName(ctx, no, a.name), checkSettings(a.settings)
+        if from then name = name or checkName(ctx, no, (from.name or "Sequence " .. from.no) .. " copy") end
+        local out = { sequence = no, sequence_name = name, copy_of = from and from.no or nil, cue_count = from and #Seq.cues(from) or 0 }
+        if a.dry_run then out.dry_run = true return out end
+        local entry = { kind = "sequence", action = "create", sequence = no, summary = "Created sequence " .. no .. (name and " (" .. name
+            .. ")" or "") .. (from and " as a copy of sequence " .. from.no or "") }
+        local h
+        Thing.change(ctx, entry, function()
+            if from then
+                h = copySequence(ctx, from, no, name)
+            else
+                -- Store Sequence would take along what is active in the programmer.
+                ctx:check()
+                Station.check()
+                ctx.touched = true
+                pcall(function() Seq.pool(ctx):Create(no, "Sequence", ctx.undo) end)
+                ctx:waitFor(0.5, function() h = Seq.find(ctx, no) return h ~= nil end)
+                if not h then fail("not_applied", "MA3 did not create sequence " .. no .. ".") end
+                if name then Thing.set(ctx, "Sequence " .. no, h, "Name", name) end
+            end
+            for _, property in ipairs(sortedKeys(values)) do Thing.set(ctx, "Sequence " .. no, h, property, values[property]) end
+            entry.name, entry.print = Obj.name(h), printOfSequence(ctx, h)
+        end)
+        out.sequence_name, out.settings, out.change_id = Obj.name(h), settingsOf(h), entry.id
+        out.cue_count = #Seq.cues({ h = h })
+        return out
+    end)
+
+    -- What a change of these properties does to the cues: the numbers of those that look different, and a sentence
+    -- when a running sequence is one of them.
+    local function effectOfSettings(ctx, seq, values, live)
+        local text, later
+        for i, s in ipairs(sharing(ctx, seq)) do
+            -- Tracking belongs to the cues, so it counts for all sequences with the same ones.
+            if live and not text and (i == 1 or values.Tracking) and Seq.playing(ctx, s, i > 1) then
+                text = "Sequence " .. s.no .. " is running, and this setting counts at once"
+            end
+        end
+        if values.Tracking or values.ReleaseFirstCue then
+            local before = Book.open(ctx, seq)
+            local after, channels = Book.with(before, -1, nil), {}
+            if values.Tracking then after.tracks = values.Tracking == "Yes" end
+            if values.ReleaseFirstCue then after.first = values.ReleaseFirstCue == "Yes" end
+            if after.tracks ~= before.tracks then
+                for _, page in ipairs(before.pages) do
+                    Book.rows(ctx, before, page.k)
+                    for _, p in ipairs(page.parts) do for ui in pairs(p.rows) do channels[ui] = true end ctx:work(p.count // 4) end
+                end
+            end
+            later = changedCues(ctx, before, after, {}, channels)
+        end
+        return text, later
+    end
+
+    operation("seq.set", "program", "the settings of the sequence", function(ctx, a)
+        local seq = Seq.resolve(ctx, a.sequence)
+        checkSequence(seq)
+        local values, live = checkSettings(a.settings)
+        local name = checkName(ctx, seq.no, a.name)
+        if name then values.Name = name end
+        local out, changes = sequenceHead(seq), {}
+        for property, v in pairs(values) do if (Obj.text(seq.h, property) or "") ~= v then changes[property] = v end end
+        if next(values) == nil then
+            if not a.dry_run then fail("bad_argument", "There is nothing to change: no name and no settings were given.") end
+            out.dry_run, out.settings, out.choices = true, settingsOf(seq.h), {}
+            for key, setting in pairs(SETTINGS) do out.choices[key] = choices(setting) end
+            return out
+        end
+        out.set = Json.array({})
+        for i, property in ipairs(sortedKeys(changes)) do out.set[i] = property .. ": " .. tostring(Obj.text(seq.h, property) or "") .. " -> "
+            .. changes[property] end
+        local quiet = true
+        for _, setting in pairs(SETTINGS) do if changes[setting[1]] and not setting.quiet then quiet = false end end
+        local text, later = effectOfSettings(ctx, seq, changes, live and not quiet)
+        out.tracks_into = later
+        if a.dry_run then
+            out.dry_run, out.live_effect = true, text
+            return out
+        end
+        if next(changes) == nil then out.unchanged = true return out end
+        if not a.allow_live then Stage.stopIfLive(text) end
+        local _, id = Thing.setAll(ctx, "Set " .. table.concat(out.set, ", ") .. " of sequence " .. seq.no,
+            { { address = "Sequence " .. seq.no, h = seq.h, values = changes } }, { kind = "sequence_settings" })
+        out.sequence_name, out.settings, out.change_id = Obj.name(seq.h), settingsOf(seq.h), id
+        return out
+    end)
+
+    Thing.undo.sequence_settings = function(ctx, change, a)
+        local item = change.items and change.items[1]
+        local seq = Seq.resolve(ctx, tonumber(tostring(item and item.address):match("%d+")))
+        checkSequence(seq)
+        local quiet, values = true, {}
+        for _, setting in pairs(SETTINGS) do
+            local was = (item.after or {})[setting[1]] and item.before[setting[1]]
+            if was and was ~= Obj.text(seq.h, setting[1]) then values[setting[1]], quiet = was, quiet and setting.quiet or false end
+        end
+        local text, later = effectOfSettings(ctx, seq, values, not quiet)
+        if not a.dry_run and not a.allow_live then Stage.stopIfLive(text) end
+        local out = Thing.undo.props(ctx, change, a)
+        out.tracks_into = later
+        if a.dry_run then out.live_effect = text end
+        return out
+    end
+
+    -- Deletes a sequence, after it was copied to a free number of the backups.   more: fields for the change log
+    local function deleteSequence(ctx, seq, a, more)
+        local print, cues = printOfSequence(ctx, seq.h)
+        local executors, others = usersOf(ctx, seq)
+        local problem
+        if #executors + #others > 0 then
+            local all = {}
+            for _, list in ipairs({ executors, others }) do for _, text in ipairs(list) do all[#all + 1] = text end end
+            problem = { code = "in_use", message = "Sequence " .. seq.no .. " is used by " .. table.concat(all, ", ")
+                .. ". Nothing was deleted. override=True deletes it all the same." }
+        end
+        for _, c in ipairs(cues) do
+            if problem or more.undo_of then break end
+            problem = Cue.guard(seq, c.k, c.snap, a.seen and a.seen[tostring(c.k)], false, "props", true)
+        end
+        if more.expect and more.expect ~= print then
+            problem = { code = "changed", message = "Somebody changed sequence " .. seq.no
+                .. " since then. Nothing was undone. Read it; override=True takes it away all the same." }
+        end
+        local out = sequenceHead(seq)
+        out.cue_count, out.executors, out.used_by = #cues, #executors > 0 and executors or nil, #others > 0 and others or nil
+        out.named_in_commands = mentions(ctx, seq)
+        local live = Seq.playing(ctx, seq) and "Sequence " .. seq.no .. " is running, and deleting it switches it off" or nil
+        if a.dry_run then
+            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem and problem.message or nil, live
+            return out
+        end
+        if problem and not a.override then fail(problem.code, problem.message) end
+        if not a.allow_live then Stage.stopIfLive(live) end
+        local free
+        for no = BACKUP_SEQUENCE_FIRST, BACKUP_SEQUENCE_LAST do if not Seq.find(ctx, no) then free = no break end end
+        if not free then
+            fail("backup_failed", "There is no free sequence number for the backup (9900 to 9999). Nothing was deleted. The operator can delete old ones.")
+        end
+        local entry = { kind = "sequence", action = "delete", sequence = seq.no, name = seq.name, executors = executors, others = others }
+        for key, v in pairs(more) do entry[key] = v end
+        entry.expect = nil
+        Thing.change(ctx, entry, function()
+            local _, copied = copySequence(ctx, seq, free, Backup.COPY .. seq.no .. os.date(" %Y-%m-%d %H%M%S ") .. free)
+            entry.backup = { sequence = free, print = copied }
+            ctx:hold(function()
+                if not Obj.alive(seq.h) or Seq.find(ctx, seq.no) == nil then fail("changed", "Somebody deleted sequence " .. seq.no .. " just now.") end
+                if not a.allow_live then Stage.stopIfLive(Seq.runs(seq.h) and "Sequence " .. seq.no .. " was started just now" or nil) end
+                if #cues ~= #Seq.cues(seq) then fail("changed", "Somebody changed sequence " .. seq.no .. " just now. It was not deleted.") end
+                for _, c in ipairs(cues) do Cue.unchanged(ctx, seq, c.k, c.snap, #cues > 20 and "props" or nil) end
+                ctx:cmd("Delete Sequence " .. seq.no .. " /NoConfirmation", true)
+            end)
+            if not ctx:waitFor(1, function() return Seq.find(ctx, seq.no) == nil end) then
+                fail("not_applied", "MA3 said OK, but sequence " .. seq.no .. " is still there.")
+            end
+        end)
+        if #others > 0 then ctx:warn("An undo brings the sequence and its executors back, but not the link to: " .. table.concat(others, ", ") .. ".") end
+        out.deleted, out.change_id, out.backup, out.prints = true, entry.id, { sequence = free }, Json.array({})
+        for i, c in ipairs(cues) do out.prints[i] = { k = c.k } end
+        return out
+    end
+
+    operation("seq.delete", "program", "deleting the sequence", function(ctx, a)
+        Preview.needClean()
+        if integer(a.sequence, "The sequence number", 1, 999999) then a.sequence = math.floor(a.sequence) end -- never "the selected one"
+        local seq = Seq.resolve(ctx, a.sequence)
+        checkSequence(seq)
+        return deleteSequence(ctx, seq, a, { summary = "Deleted sequence " .. seq.no .. (seq.name and " (" .. seq.name .. ")" or "") })
+    end)
+
+    Thing.undo.sequence = function(ctx, change, a)
+        local no = math.floor(change.sequence)
+        if change.action == "create" then
+            local seq = Seq.resolve(ctx, no)
+            checkSequence(seq)
+            local out = deleteSequence(ctx, seq, a, { summary = undoneText(change.summary), undo_of = change.id, expect = change.print or "?" })
+            out.summary, out.does, out.undone = change.summary, Json.array({ "delete sequence " .. no }), not a.dry_run and change.id or nil
+            return out
+        end
+        local b = change.backup and { no = math.floor(change.backup.sequence) }
+        b = b and { no = b.no, h = Seq.find(ctx, b.no) }
+        if Seq.find(ctx, no) then
+            fail("occupied", "There is a sequence " .. no .. " again" .. (change.state == "done" and "" or ", because it was not deleted")
+                .. ". Nothing was changed.")
+        end
+        if not b or not b.h or printOfSequence(ctx, b.h) ~= change.backup.print then
+            fail("no_backup", "The backup of sequence " .. no .. (b and " (sequence " .. b.no .. ")" or "")
+                .. " is gone or was changed, so it cannot be brought back. It also changes together with a group or preset that it uses: "
+                .. "when one of them was changed or deleted later, undo that first.")
+        end
+        -- MA3 does not let two sequences have the same name.
+        local name, taken, n = change.name, {}, 2
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do taken[lower(Obj.name(h) or "")] = Obj.no(h) end
+        if name and taken[lower(name)] then
+            while taken[lower(name .. "#" .. n)] do n = n + 1 end
+            ctx:warn("Sequence " .. taken[lower(name)] .. " is called \"" .. name .. "\" now, so this one gets the name \"" .. name .. "#" .. n .. "\".")
+            name = name .. "#" .. n
+        end
+        local out, does = { sequence = no, sequence_name = name, summary = change.summary }, Json.array({ "bring sequence " .. no
+            .. " back from sequence " .. b.no })
+        out.does = does
+        for _, address in ipairs(change.executors or {}) do
+            does[#does + 1] = Obj.at(address) and "leave " .. address .. " as it is, because something else is on it" or "put it on " .. address .. " again"
+        end
+        if a.dry_run then out.dry_run = true return out end
+        local entry, h = { kind = "sequence", action = "create", sequence = no, undo_of = change.id, summary = undoneText(change.summary) }, nil
+        Thing.change(ctx, entry, function()
+            local print
+            h, print = copySequence(ctx, b, no, name)
+            entry.name, entry.print = Obj.name(h), print
+            for _, address in ipairs(change.executors or {}) do
+                if address:match("^Page %d+%.%d+$") and not Obj.at(address) then
+                    ctx:cmd("Assign Sequence " .. no .. " At " .. address .. " /NoConfirmation", true)
+                    ctx:pause()
+                    local exec = Obj.at(address)
+                    local target = exec and assignedTo(exec)
+                    if not target or Obj.no(target) ~= no then
+                        fail("not_applied", "MA3 said OK, but " .. address .. " does not hold sequence " .. no .. ".")
+                    end
+                end
+            end
+        end)
+        if #(change.executors or {}) > 0 then ctx:warn("The executors have the sequence again, but in the default size and with the default buttons and faders.") end
+        if #(change.others or {}) > 0 then
+            ctx:warn("These had to do with the sequence and are not linked to it again: " .. table.concat(change.others, ", ") .. ".")
+        end
+        out.undone, out.change_id = change.id, entry.id
+        return out
+    end
+end)() end
+-- end sequences
+
+
+-- ---- cloning ------------------------------------------------------------------
+
+-- begin clone
+do
+local function cloning() -- a function has 200 local names of its own, and the file has used up most of its
+    -- Clone gives fixtures the same values as others in groups, worlds, presets and cues. MA3 answers OK whatever
+    -- happens, so everything is read before and afterwards. A "box" is one object that can hold values:
+    --   { kind = "group", "world", "preset" or "cue", key = "Sequence 1 Cue 2 Part 0", h, address, name,
+    --     set = { [patch index] = true } for groups and worlds, rows = values as Value.read makes them for the others,
+    --     types = { [channel] = true } for what a preset holds for all fixtures of a type,
+    --     groups, presets = what its recipes use, by address,  number, or pool and number, or seq, k and part }
+    local OPTION = { MergeLowPriority = true, MergeHighPriority = true, Overwrite = true }
+    local MANY = 150         -- fixtures on each side of one command
+    local MOST = 1000        -- fixtures in one clone
+    local LISTED = 100       -- objects of each kind in an answer
+    local POOLS = { group = "Groups", world = "Worlds" }
+
+    -- "a, b, c and 7 more"
+    local function some(list)
+        return table.concat(list, ", ", 1, math.min(#list, 10)) .. (#list > 10 and " and " .. #list - 10 .. " more" or "")
+    end
+
+    local function pool(ctx, name)
+        local all = Obj.parent(Seq.pool(ctx))
+        return Obj.children(all and Obj.field(all, name) or nil)
+    end
+
+    -- ---- which fixtures ----
+
+    local function members(h) return Selection.members(h) or {} end
+
+    -- All fixtures with an ID, by that ID.
+    local function byId(ctx)
+        if not ctx.byId then
+            ctx.byId = {}
+            for sf = 0, Fixture.count() do
+                local fid = Fixture.info(ctx, sf).fid
+                if fid then ctx.byId[#ctx.byId + 1] = { fid = fid, sf = sf } end
+                ctx:work(5)
+            end
+            table.sort(ctx.byId, function(a, b) return a.fid < b.fid end)
+        end
+        return ctx.byId
+    end
+
+    -- The patch indices of a selection, in its order. This only reads, so it needs no programmer.
+    local function fixturesOf(ctx, text, what)
+        local out, has = {}, {}
+        for _, t in ipairs(Selection.parse(text)) do
+            local found, from, to = {}, t.text:match("^%a+ (%d+) Thru ?(%d*)$")
+            if t.kind == "Group" then
+                local name = t.text:match('^Group "(.*)"$')
+                local low, high = tonumber(from or t.number), from and (tonumber(to) or math.huge) or tonumber(t.number)
+                local hits = 0
+                for _, h in ipairs(pool(ctx, "Groups")) do
+                    local no = Obj.no(h)
+                    if name and lower(Obj.name(h) or "") == lower(name) or not name and low and no and no >= low and no <= high then
+                        for _, m in ipairs(members(h)) do found[#found + 1] = m.sf end
+                        hits = hits + 1
+                    end
+                end
+                if name and hits > 1 then fail("ambiguous", "Several groups are called \"" .. name .. "\". Use the number.") end
+            elseif from then
+                local low, high = tonumber(from), tonumber(to) or math.huge
+                for _, f in ipairs(byId(ctx)) do
+                    if f.fid >= math.min(low, high) and f.fid <= math.max(low, high) then table.insert(found, low > high and 1 or #found + 1, f.sf) end
+                end
+            elseif t.number and not t.number:find(".", 1, true) then
+                found[1] = Fixture.find(t.number)
+            else
+                fail("bad_argument", "Use the IDs of whole fixtures or groups for the " .. what .. ", not " .. t.text .. ". Cells come along with their fixture.")
+            end
+            if #found == 0 then fail("not_found", "There are no fixtures in " .. t.text .. ".") end
+            for _, sf in ipairs(found) do
+                if not Fixture.info(ctx, sf).fid then
+                    fail("not_supported", t.text .. " contains " .. tostring(Fixture.label(Fixture.info(ctx, sf)))
+                        .. ", which is no whole fixture with an ID. Name the fixtures by their IDs.")
+                end
+                if t.op == "-" then has[sf] = nil elseif not has[sf] then has[sf], out[#out + 1] = true, sf end
+            end
+            if t.op == "-" then
+                local left = {}
+                for _, sf in ipairs(out) do if has[sf] then left[#left + 1] = sf end end
+                out = left
+            end
+        end
+        if #out == 0 then fail("bad_argument", "The " .. what .. " has no fixtures in it.") end
+        if #out > MOST then fail("bad_argument", "The " .. what .. " has " .. #out .. " fixtures. At most " .. MOST .. " are possible in one call.") end
+        return out
+    end
+
+    -- The channels of a fixture with everything in it: { at = { ["1.Dimmer"] = channel }, named = { Dimmer = channel } },
+    -- the first number is the cell.
+    local function channelsIn(ctx, sf)
+        local out = { at = {}, named = {}, text = {} }
+        local function add(i, path)
+            for _, ui in ipairs(Channel.list(ctx, i)) do
+                local a = Channel.info(ctx, ui).attribute
+                out.at[path .. a], out.named[a] = ui, out.named[a] or ui
+            end
+            for n, child in ipairs(Fixture.children(ctx, i)) do add(child, path .. n .. ".") end
+            ctx:work(10)
+        end
+        add(sf, "")
+        out.type = Obj.shown(GetSubfixture(sf), "FixtureType") or "?"
+        out.text = table.concat(sortedKeys(out.at), " ")
+        return out
+    end
+
+    -- Who gets the values of whom. MA3 goes through both selections in their order, and starts again with the first
+    -- source when there are more targets.
+    --   pairs: { { from, to } };  from: { [channel of a target] = channel of its source, or false }
+    --   to:    { [channel of a source] = { channels of targets } };  guess: channels where MA3 converts the values
+    local function pair(ctx, a)
+        local c = { source = fixturesOf(ctx, a.source, "source"), target = fixturesOf(ctx, a.target, "target"), pairs = {}, from = {}, to = {}, guess = {},
+            types = Json.array({}), mode = a.mode or "MergeLowPriority", alone = a.no_dependencies or false }
+        if not OPTION[c.mode] then fail("bad_argument", "The mode must be MergeLowPriority, MergeHighPriority or Overwrite.") end
+        if #c.source > #c.target then
+            fail("bad_argument", #c.source .. " fixtures cannot be cloned to " .. #c.target .. ": the last " .. #c.source - #c.target
+                .. " would have no target. Name as many targets as sources, or more.")
+        end
+        local function setIn(list)
+            local set = {}
+            for _, sf in ipairs(list) do set[sf] = true end
+            return Fixture.family(ctx, set)
+        end
+        local sources = setIn(c.source)
+        for sf in pairs(setIn(c.target)) do
+            if sources[sf] then
+                fail("bad_argument", "Fixture " .. tostring(Fixture.label(Fixture.info(ctx, sf))) .. " is in the source and in the target. They must not overlap.")
+            end
+        end
+        local layouts, seen = {}, {}
+        for i, to in ipairs(c.target) do
+            local from = c.source[(i - 1) % #c.source + 1]
+            layouts[from] = layouts[from] or channelsIn(ctx, from)
+            local s, t = layouts[from], channelsIn(ctx, to)
+            local same = s.type == t.type and s.text == t.text
+            c.pairs[i] = { from = from, to = to }
+            for path, ui in pairs(t.at) do
+                local source = s.at[path] or not same and s.named[Channel.info(ctx, ui).attribute] or false
+                c.from[ui], c.guess[ui] = source, not same or nil
+                if source then
+                    c.to[source] = c.to[source] or {}
+                    table.insert(c.to[source], ui)
+                end
+            end
+            local key = s.type .. " | " .. s.text .. " | " .. t.type .. " | " .. t.text
+            if not same and not seen[key] then
+                seen[key] = true
+                local missing, extra = Json.array({}), Json.array({})
+                for _, name in ipairs(sortedKeys(s.named)) do if not t.named[name] then missing[#missing + 1] = name end end
+                for _, name in ipairs(sortedKeys(t.named)) do if not s.named[name] then extra[#extra + 1] = name end end
+                table.insert(c.types, { from = Fixture.label(Fixture.info(ctx, from)), to = Fixture.label(Fixture.info(ctx, to)), from_type = s.type, to_type = t.type,
+                    target_does_not_have = missing, source_does_not_have = extra })
+            end
+        end
+        return c
+    end
+
+    -- ---- which objects ----
+
+    -- The objects of one kind: groups, worlds, sequences, or the presets of a pool.
+    local function objects(ctx, kind, no)
+        if kind == "cue" then return Obj.children(Seq.pool(ctx)) end
+        for _, p in ipairs(kind == "preset" and Preset.pools() or {}) do if Obj.no(p) == no then return Obj.children(p) end end
+        return kind == "preset" and {} or pool(ctx, POOLS[kind])
+    end
+
+    local function isBackup(kind, h)
+        if kind == "cue" then return Backup.named(Obj.name(h)) end
+        return kind ~= "world" and Backup.object(h)
+    end
+
+    -- "Sequence 1 Thru 5 + 8 + Sequence 9 Cue 2 + Preset 4 + Preset 2.1 + Group 3" as a list of
+    -- { kind, pool, from, to, first, last }. MA3 answers OK for objects that do not exist, so each of them has to be there.
+    local function scopeOf(ctx, text)
+        local terms, kind, out = {}, nil, {}
+        local help = " Examples: \"Sequence 1 Thru 5 + 8\", \"Sequence 9 Cue 2 Thru 4\", \"Preset 4 + Preset 2.1\", \"Group 3\"."
+        local function add(k, no, from, to, first, last) terms[#terms + 1] = { kind = k, pool = no, from = from, to = to, first = first, last = last } end
+        text = trim(text or "")
+        if text:find("[^%w%s%.%+]") then fail("bad_argument", "Cannot read the scope \"" .. text .. "\"." .. help) end
+        for piece in (text .. (text ~= "" and "+" or "")):gmatch("([^+]*)%+") do
+            local s = lower(trim(piece)):gsub("%s+", " ")
+            local word, rest = s:match("^(%a+) (.+)$")
+            if word then kind, s = word, rest end
+            local function range(t)
+                local from, to = t:match("^(%d+) thru (%d+)$")
+                from, to = from or t:match("^(%d+)$"), to or t:match("^(%d+)$")
+                if not from or tonumber(from) > tonumber(to) then fail("bad_argument", "Cannot read \"" .. trim(piece) .. "\" in the scope." .. help) end
+                return tonumber(from), tonumber(to)
+            end
+            if kind == "sequence" and s:find(" cue ", 1, true) then
+                local no, first, last = s:match("^(%d+) cue ([%d%.]+)(.*)$")
+                last = last == "" and first or last and last:match("^ thru ([%d%.]+)$")
+                if not no or not tonumber(first) or not tonumber(last) then fail("bad_argument", "Cannot read \"" .. trim(piece) .. "\" in the scope." .. help) end
+                add("cue", nil, tonumber(no), tonumber(no), round(tonumber(first) * 1000) // 1, round(tonumber(last) * 1000) // 1)
+            elseif kind == "preset" and s:match("^%d+%.%d+$") then
+                local p, no = s:match("^(%d+)%.(%d+)$")
+                add("preset", tonumber(p), tonumber(no), tonumber(no))
+            elseif kind == "preset" then
+                local from, to = range(s)
+                for _, p in ipairs(Preset.pools()) do if Obj.no(p) >= from and Obj.no(p) <= to and Obj.first(p) then add("preset", Obj.no(p), 1, math.huge) end end
+                if #terms == 0 or terms[#terms].pool == nil or terms[#terms].pool < from then fail("not_found", "There is no preset in \"" .. trim(piece) .. "\".") end
+            elseif kind == "sequence" then
+                add("cue", nil, range(s))
+            elseif kind == "group" or kind == "world" then
+                add(kind, nil, range(s))
+            else
+                fail("bad_argument", "Cannot read \"" .. trim(piece) .. "\" in the scope." .. help)
+            end
+        end
+        if text == "" then
+            add("group", nil, 1, math.huge)
+            add("world", nil, 1, math.huge)
+            for _, p in ipairs(Preset.pools()) do if Obj.first(p) then add("preset", Obj.no(p), 1, math.huge) end end
+            add("cue", nil, 1, math.huge)
+        end
+        -- The backups must stay as they are, or nothing that was done before could be undone.
+        for _, t in ipairs(terms) do
+            if t.kind == "preset" and t.to ~= math.huge then Preset.resolve(t.pool .. "." .. t.from) end
+            local low, high
+            local function close()
+                if low then out[#out + 1] = { kind = t.kind, pool = t.pool, from = low, to = high, first = t.first, last = t.last } end
+                low, high = nil, nil
+            end
+            local list, before, backups = {}, #out, 0
+            for _, h in ipairs(objects(ctx, t.kind, t.pool)) do
+                local no = Obj.no(h)
+                if no and no >= t.from and no <= t.to then list[#list + 1] = { no = no, backup = isBackup(t.kind, h) } end
+            end
+            table.sort(list, function(a, b) return a.no < b.no end)
+            for _, o in ipairs(list) do
+                if o.backup then backups = backups + 1 close() else low, high = low or o.no, o.no end
+            end
+            if t.kind == "preset" and low and backups == 0 and t.to == math.huge then low, high = 1, math.huge end -- the whole pool
+            close()
+            if text ~= "" and #out == before then
+                if backups > 0 then fail("backup", "There are only backups of this server in \"" .. text .. "\". They must stay as they are.") end
+                fail("not_found", "There is no " .. (t.kind == "cue" and "sequence" or t.kind) .. " "
+                    .. (t.kind == "preset" and "in pool " .. t.pool or t.from .. (t.to ~= t.from and " to " .. t.to or "")) .. " to clone in.")
+            end
+            if t.first then
+                local any = false
+                for _, q in ipairs(Seq.cues(Seq.resolve(ctx, t.from))) do any = any or q.k >= t.first and q.k <= t.last end
+                if not any then fail("not_found", "Sequence " .. t.from .. " has no such cue: " .. cueText(t.first) .. ".") end
+            end
+        end
+        return out
+    end
+
+    -- The same for the command line, behind If. The trap: MA3 says OK to "Preset 4.1 Thru 4.8" and does nothing.
+    local function scopeText(terms)
+        local out = {}
+        for i, t in ipairs(terms) do
+            if t.kind == "preset" then
+                out[i] = "Preset " .. t.pool .. (t.to ~= math.huge and "." .. t.from .. (t.to ~= t.from and " Thru " .. t.to or "") or "")
+            else
+                out[i] = ({ cue = "Sequence ", group = "Group ", world = "World " })[t.kind] .. t.from .. (t.to ~= t.from and " Thru " .. t.to or "")
+                    .. (t.first and " Cue " .. cueText(t.first) .. (t.last ~= t.first and " Thru " .. cueText(t.last) or "") or "")
+            end
+        end
+        return table.concat(out, " + ")
+    end
+
+    local function has(list, no)
+        for _, v in ipairs(list) do if v == no then return true end end
+        return false
+    end
+
+    local function inScope(terms, box)
+        for _, t in ipairs(terms) do
+            if t.kind == box.kind and t.kind == "preset" then
+                if t.pool == box.pool and box.number >= t.from and box.number <= t.to then return not box.backup end
+            elseif t.kind == box.kind and (not t.first or box.k >= t.first and box.k <= t.last) then
+                for _, no in ipairs(box.numbers) do if no >= t.from and no <= t.to then return not box.backup end end
+            end
+        end
+        return false
+    end
+
+    -- The values in a preset or a part of a cue. wanted: only these channels, nil for all
+    local function readRows(ctx, box, wanted)
+        local ok, data = pcall(function() return GetPresetData(box.h, false, false) end)
+        local n = 0
+        box.rows, box.types = {}, {}
+        for key, d in pairs(ok and type(data) == "table" and data or {}) do
+            if type(key) == "number" and type(d) == "table" then
+                local ui = tonumber(d.ui_channel_index) or key
+                n = n + 1
+                if not wanted or wanted[ui] ~= nil then
+                    if box.kind == "preset" and d.selective == false then box.types[ui] = true else Value.read(box.rows, ui, d) end
+                end
+            end
+        end
+        ctx:work(20 + n)
+        return n
+    end
+
+    -- Everything that a clone can reach, in this data pool. Of the backups only groups and presets are in it, with
+    -- box.backup: something that was deleted here goes there, and cues can still use it.
+    --   wanted: { [channel] = anything }
+    local function readAll(ctx, wanted)
+        local boxes = {}
+        local function add(box)
+            boxes[#boxes + 1] = box
+            box.address, box.name = Obj.addr(box.h), Obj.name(box.h)
+            return box
+        end
+        for _, kind in ipairs({ "group", "world" }) do
+            for _, h in ipairs(pool(ctx, POOLS[kind])) do
+                local no = Obj.no(h)
+                if no then
+                    local box = add({ kind = kind, h = h, numbers = { no }, key = (kind == "group" and "Group " or "World ") .. no, set = {},
+                        backup = isBackup(kind, h) })
+                    for _, m in ipairs(members(h)) do box.set[m.sf] = true end
+                    ctx:work(20 + countKeys(box.set))
+                end
+            end
+        end
+        local function recipes(box)
+            box.groups, box.presets = {}, {}
+            for _, r in ipairs(Obj.children(box.h)) do
+                local group, values = Obj.get(r, "Selection"), Obj.get(r, "Values")
+                if Obj.is(group) then box.groups[Obj.addr(group) or ""] = true end
+                if Obj.is(values) then box.presets[Obj.addr(values) or ""] = true end
+            end
+        end
+        for _, p in ipairs(Preset.pools()) do
+            for _, h in ipairs(Obj.children(p)) do
+                if Obj.no(h) then
+                    local box = add({ kind = "preset", h = h, pool = Obj.no(p), number = Obj.no(h), key = "Preset " .. Obj.no(p) .. "." .. Obj.no(h),
+                        backup = isBackup("preset", h) })
+                    readRows(ctx, box, wanted)
+                    recipes(box)
+                    box.forTypes = ({ global = true, universal = true })[lower(Obj.text(h, "PresetMode") or "")]
+                end
+            end
+        end
+        -- Sequences with the same cues are read once.
+        local numbers = {}
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            local seq = { no = Obj.no(h), h = h, name = Obj.name(h) }
+            local first = Obj.first(h)
+            local address = first and Obj.addr(first) or ""
+            if not seq.no or Backup.named(seq.name) then
+                ctx:work(1)
+            elseif numbers[address] then
+                table.insert(numbers[address], seq.no)
+            else
+                numbers[address] = { seq.no }
+                for _, c in ipairs(Seq.cues(seq)) do
+                    for _, p in ipairs(Cue.parts(c.h)) do
+                        local box = add({ kind = "cue", h = p.h, cue = c.h, seq = seq, k = c.k, part = p.no, numbers = numbers[address],
+                            key = Cue.address(seq, c.k, p.no) })
+                        box.name = Cue.name(c.h)
+                        if readRows(ctx, box, wanted) == 0 and Cue.ownData(p.h) then box.unreadable = true end
+                        recipes(box)
+                    end
+                end
+            end
+        end
+        return boxes
+    end
+
+    -- ---- what it does ----
+
+    -- What one object would be like afterwards: box.want = { [channel or patch index] = value, or false when it goes },
+    -- and box.count. This is what onPC 2.5.1 was measured to do:
+    --   MergeLowPriority:  a channel of the target that has anything in this part or preset stays as it is
+    --   MergeHighPriority: the absolute and the relative value are replaced, each by itself
+    --   Overwrite:         the target has exactly what the source has, also when that is nothing
+    -- Every part of a cue is a world of its own. A Global or Universal preset stays as it is between fixtures of the
+    -- same type, also where it has values for single ones.
+    local function plan(ctx, c, box)
+        local n = { source = 0, target = 0, add = 0, replace = 0, remove = 0, keep = 0, same = 0 }
+        box.want, box.count = {}, n
+        local over = c.mode == "Overwrite"
+        local function up(key) n[key] = n[key] + 1 end
+        if box.set then
+            for _, p in ipairs(c.pairs) do
+                local s, t = box.set[p.from], box.set[p.to]
+                if s then up("source") end
+                if t then up("target") end
+                if s and t then up("same")
+                elseif s then up("add") box.want[p.to] = true
+                elseif t and over then up("remove") box.want[p.to] = false
+                elseif t then up("keep") end
+            end
+            ctx:work(#c.pairs)
+            return
+        end
+        local targets = {}
+        for ui in pairs(box.rows) do
+            local channel = math.floor(ui)
+            if c.from[channel] ~= nil then targets[channel] = true end
+            for _, to in ipairs(c.to[channel] or {}) do targets[to] = true end
+        end
+        for to in pairs(targets) do
+            local from = c.from[to]
+            local any = box.rows[to] or box.rows[to + Value.RELATIVE]
+            for _, half in ipairs({ 0, Value.RELATIVE }) do
+                local s, t = from and box.rows[from + half], box.rows[to + half]
+                if s then up("source") end
+                if t then up("target") end
+                if box.forTypes and not c.guess[to] or from and box.types[from] or box.types[to] then
+                    if t then up("keep") end
+                elseif s and not c.guess[to] and t and Value.stored(s, t) and Value.stored(t, s) then up("same")
+                elseif s and not t and (not any or c.mode ~= "MergeLowPriority") then up("add") box.want[to + half] = c.guess[to] and Book.unknown() or s
+                elseif s and t and c.mode ~= "MergeLowPriority" then up("replace") box.want[to + half] = c.guess[to] and Book.unknown() or s
+                elseif t and not s and over then up("remove") box.want[to + half] = false
+                elseif s or t then up("keep") end
+                if c.guess[to] then box.guessed = true end
+            end
+        end
+        ctx:work(countKeys(box.rows))
+    end
+
+    -- Plans everything in the scope, and what comes along with it: presets of the source's values, and the groups
+    -- and presets of recipes.
+    local function planAll(ctx, c)
+        local byAddress, todo = {}, {}
+        for _, box in ipairs(c.boxes) do
+            if box.address then byAddress[box.address] = box end
+            if inScope(c.scope, box) then todo[#todo + 1] = box box.planned = true end
+        end
+        local function along(address)
+            local box = byAddress[address]
+            if box and not box.planned then box.planned, box.along = true, true todo[#todo + 1] = box end
+        end
+        local i = 1
+        while todo[i] do
+            local box = todo[i]
+            plan(ctx, c, box)
+            if box.rows and not c.alone then
+                for ui, v in pairs(box.rows) do
+                    if c.to[math.floor(ui)] then for address in pairs(Value.presets(v)) do along(address) end end
+                end
+                for address in pairs(box.groups) do along(address) end
+                for address in pairs(box.presets) do along(address) end
+            end
+            i = i + 1
+        end
+        c.total = { source = 0, target = 0, add = 0, replace = 0, remove = 0, keep = 0, same = 0 }
+        c.changes = 0
+        for _, box in ipairs(todo) do
+            for key, v in pairs(box.count) do c.total[key] = c.total[key] + v end
+        end
+        c.changes = c.total.add + c.total.replace + c.total.remove
+        c.byAddress = byAddress
+    end
+
+    -- Which sequences run, and where, as a text to compare.
+    local function positions(ctx)
+        local out = {}
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do if Seq.runs(h) then out[#out + 1] = tostring(Obj.no(h)) .. " " .. Seq.position({ h = h }) end end
+        return table.concat(out, ",")
+    end
+
+    -- A sequence as a Book, from what was read already, so only with the fixtures of this clone.
+    --   changed: see onStage, nil for how it is now
+    local function bookOf(ctx, boxes, seq, changed)
+        local book, parts, flags = Book.open(ctx, seq), {}, {}
+        for _, box in ipairs(boxes) do
+            if box.kind == "cue" and has(box.numbers, seq.no) then
+                local want, rows = changed and changed(box), box.rows
+                if want and next(want) ~= nil then
+                    rows = {}
+                    for ui, v in pairs(box.rows) do rows[ui] = v end
+                    for ui, v in pairs(want) do rows[ui] = v or nil end
+                end
+                parts[box.k], flags[box.k] = parts[box.k] or {}, flags[box.k] or {}
+                table.insert(parts[box.k], { no = box.part, rows = rows, readable = not box.unreadable })
+                flags[box.k][box.part] = Cue.flag(box.h, "TrackingDistance")
+                ctx:work(5)
+            end
+        end
+        for _, page in ipairs(book.pages) do
+            if parts[page.k] then page.parts = Book.page(page.k, parts[page.k], flags[page.k]).parts end
+        end
+        return book
+    end
+
+    -- What would change on stage now, as a sentence, or nil.
+    --   changed: function(box) that returns { [channel or patch index] = value or false } for what changes in it
+    --   known:   whether these are the values that it would have afterwards. Otherwise every change counts
+    local function onStage(ctx, boxes, changed, known)
+        local cues, presets, groups, channels = {}, {}, {}, {}
+        for _, box in ipairs(boxes) do
+            local want = changed(box)
+            if want and next(want) ~= nil then
+                if box.kind == "cue" then
+                    for _, no in ipairs(box.numbers) do
+                        cues[no] = math.min(cues[no] or box.k, box.k) -- the first cue that changes
+                    end
+                elseif box.kind == "preset" then
+                    presets[box.address] = { key = box.key, want = want }
+                    for ui in pairs(want) do channels[ui] = true end
+                elseif box.kind == "group" then
+                    local mode = Obj.text(box.h, "Mode") or ""
+                    if mode ~= "" and lower(mode) ~= "none" then return box.key .. " is a group master (mode " .. mode .. "), and this would change its fixtures" end
+                    groups[box.address or ""] = box.key
+                end
+            end
+        end
+        local function uses(ui, v)
+            for address in pairs(Value.presets(v)) do
+                if presets[address] and (presets[address].want[ui] ~= nil or presets[address].want[Value.otherHalf(ui)] ~= nil) then return presets[address].key end
+            end
+        end
+        for _, h in ipairs(Obj.children(Seq.pool(ctx))) do
+            local seq = { no = Obj.no(h), h = h, name = Obj.name(h) }
+            local playing, current = Seq.playing(ctx, seq, true)
+            if playing then
+                local head = "Sequence " .. seq.no .. " is running"
+                if not current then return head .. ", and its current cue cannot be read" end
+                head = head .. " in cue " .. cueText(current)
+                local before, first = bookOf(ctx, boxes, seq), cues[seq.no]
+                if first then
+                    if not known and (first <= current or not Seq.releasesFirst(seq)) then return head .. ", and this would change cue " .. cueText(first) end
+                    local n = known and Book.effect(ctx, before, bookOf(ctx, boxes, seq, changed), current) or 0
+                    if n > 0 then return head .. ", where this would change " .. n .. (n == 1 and " value" or " values") end
+                end
+                if next(channels) ~= nil then
+                    for ui, e in pairs(Book.look(ctx, before, current, channels)) do
+                        local key = e.v and uses(ui, e.v)
+                        if key then return head .. ", which uses " .. key .. ", and this would change that preset" end
+                    end
+                end
+                for _, box in ipairs(next(groups) ~= nil and boxes or {}) do
+                    if box.kind == "cue" and has(box.numbers, seq.no) and box.k <= current then
+                        for address in pairs(box.groups) do
+                            if groups[address] and next(changed(box) or {}) == nil then
+                                return head .. ", and cue " .. cueText(box.k) .. " has a recipe with " .. groups[address] .. ", which could be cooked again"
+                            end
+                        end
+                    end
+                end
+            end
+            ctx:work(1)
+        end
+        if next(channels) ~= nil then
+            for ui, v in pairs(Prog.scan(ctx).rows) do
+                local key = channels[ui] and uses(ui, v)
+                if key then return "Fixture " .. tostring(Channel.info(ctx, ui).fixture) .. " has " .. key .. " in a live programmer, and this would change that preset" end
+            end
+        end
+        return nil
+    end
+
+    local function wantOf(box) return box.want end
+
+    -- ---- answers ----
+
+    local function pairsOut(ctx, c)
+        local out = Json.array({})
+        for i, p in ipairs(c.pairs) do out[i] = { from = Fixture.label(Fixture.info(ctx, p.from)), to = Fixture.label(Fixture.info(ctx, p.to)) } end
+        return out
+    end
+
+    -- The objects where something happens, or where the target keeps something of its own.
+    local function boxesOut(c, out)
+        local lists, hidden, alone = { cue = Json.array({}), preset = Json.array({}), group = Json.array({}), world = Json.array({}) }, 0, 0
+        for _, box in ipairs(c.boxes) do
+            local n = box.count
+            if n and (n.source > 0 or n.remove > 0) then
+                local list = lists[box.kind]
+                local row = { object = box.key, name = box.name, along = box.along, estimated = box.guessed }
+                for key, v in pairs(n) do if v > 0 then row[key] = v end end
+                if #list < LISTED then list[#list + 1] = row else hidden = hidden + 1 end
+            end
+            if box.planned and (box.forTypes or box.types and next(box.types) ~= nil) then alone = alone + 1 end
+        end
+        out.cues, out.presets, out.groups, out.worlds = lists.cue, lists.preset, lists.group, #lists.world > 0 and lists.world or nil
+        out.not_listed = hidden > 0 and hidden or nil
+        out.total = c.total
+        out.presets_for_fixture_types = alone > 0 and alone or nil
+    end
+
+    -- Where the target has the same value in another part of a cue than the source. Both stay there, and the higher part counts.
+    local function inTwoParts(c)
+        local cues, out = {}, {}
+        for _, box in ipairs(c.boxes) do
+            if box.kind == "cue" and box.planned then
+                local key = box.numbers[1] .. " " .. box.k
+                cues[key] = cues[key] or {}
+                table.insert(cues[key], box)
+            end
+        end
+        for _, list in pairs(cues) do
+            local hit = false
+            for _, box in ipairs(#list > 1 and list or {}) do
+                for ui, v in pairs(box.want) do
+                    for _, other in ipairs(list) do
+                        local stays = other.want[ui]
+                        if stays == nil then stays = other.rows[ui] end
+                        hit = hit or v and other ~= box and stays and c.from[math.floor(ui)] and not other.rows[c.from[math.floor(ui)] + ui % 1] and true
+                    end
+                end
+            end
+            if hit then out[#out + 1] = (list[1].key:gsub(" Part %d+$", "")) end
+        end
+        table.sort(out)
+        return out
+    end
+
+    local function warnings(ctx, c)
+        if #c.types > 0 then
+            ctx:warn("Some targets are of another fixture type or mode than their source, see different_types. MA3 converts the values, so the numbers for them are estimates.")
+        end
+        for _, t in ipairs(c.types) do
+            if #t.target_does_not_have > 0 then
+                ctx:warn("Fixture " .. tostring(t.to) .. " (" .. t.to_type .. ") does not have " .. table.concat(t.target_does_not_have, ", ") .. ", which fixture " .. tostring(t.from) .. " has.")
+            end
+        end
+        for _, box in ipairs(c.boxes) do
+            if box.planned and box.unreadable then ctx:warn(box.key .. " holds values that the console does not hand out, so they are not in these numbers.") end
+        end
+        local kept = {}
+        for _, box in ipairs(c.boxes) do if box.backup and box.want and next(box.want) ~= nil then kept[#kept + 1] = box.key end end
+        if #kept > 0 then
+            ctx:warn(some(kept) .. (#kept == 1 and " was" or " were") .. " deleted here and moved to the backups, but recipes or cues still use "
+                .. (#kept == 1 and "it" or "them") .. ", so MA3 clones in there too. The undo of that deletion needs override=True then.")
+        end
+        local double = inTwoParts(c)
+        if #double > 0 then
+            ctx:warn("In " .. some(double)
+                .. " the target has some of these values in another part than the source. They stay there as well, and the highest part counts.")
+        end
+        if c.alone then
+            ctx:warn("Without dependencies the presets are not touched. Where the target is not in a preset of the source, it gets plain values "
+                .. "that do not follow the preset.")
+        end
+    end
+
+    -- ---- afterwards ----
+
+    -- Fingerprints of an object: of everything in it, and of the targets only. Oops brings the whole object back, so its name,
+    -- times and so on are in the first one.
+    local function prints(ctx, c, box)
+        local all, mine = Hash.new(), Hash.new()
+        local function add(key, text, target)
+            Hash.add(all, key .. " " .. text .. "\n")
+            if target then Hash.add(mine, key .. " " .. text .. "\n") end
+        end
+        if box.kind == "cue" then add("cue", Cue.propsPrint(Cue.props(box.cue)) .. " " .. tostring(Obj.text(box.cue, "Note")))
+        else for _, name in ipairs({ "Name", "Note", "Appearance" }) do add(name, tostring(Obj.text(box.h, name))) end end
+        ctx:work(20)
+        if box.set then
+            local targets = {}
+            for _, p in ipairs(c.pairs) do targets[p.to] = true end
+            for _, sf in ipairs(sortedKeys(box.set)) do add(sf, "", targets[sf]) end
+        else
+            local full = { kind = box.kind, h = box.h }
+            readRows(ctx, full)
+            for _, ui in ipairs(sortedKeys(full.types)) do add(ui, "type", c.from[ui] ~= nil) end
+            for _, ui in ipairs(sortedKeys(full.rows)) do
+                local v = full.rows[ui]
+                if not Cue.workedOut(ctx, ui, v) then add(ui, Value.canon(v), c.from[math.floor(ui)] ~= nil) end
+            end
+        end
+        return Hash.text(all), Hash.text(mine)
+    end
+
+    -- Compares what is there now with the plan. Returns the boxes that changed, and what is not as planned.
+    local function compare(ctx, c, now)
+        local changed, wrong, more, recooked = {}, {}, {}, 0
+        local byKey = {}
+        for _, box in ipairs(now) do byKey[box.key] = box end
+        for _, old in ipairs(c.boxes) do
+            local new, n, bad = byKey[old.key], 0, 0
+            if new and old.set then
+                for _, p in ipairs(c.pairs) do
+                    local want = old.want and old.want[p.to]
+                    if want == nil then want = old.set[p.to] or false end
+                    local is = new.set[p.to] or false
+                    if is ~= (old.set[p.to] or false) then n = n + 1 end
+                    if is ~= want then bad = bad + 1 end
+                end
+                ctx:work(#c.pairs)
+            elseif new then
+                local seen = {}
+                for _, rows in ipairs({ old.rows, new.rows, old.want or {} }) do for ui in pairs(rows) do if c.from[math.floor(ui)] ~= nil then seen[ui] = true end end end
+                for ui in pairs(seen) do
+                    local was, is, want = old.rows[ui], new.rows[ui], old.want and old.want[ui]
+                    if want == nil then want = was end
+                    local channel = math.floor(ui)
+                    local source = c.from[channel] and new.rows[c.from[channel] + ui % 1]
+                    local function same(a, b) return (not a and not b) or (a and b and Value.stored(a, b) and Value.stored(b, a)) or false end
+                    local fine = same(is, want) or c.guess[channel] or (c.alone and is and want and Value.same(is, want))
+                    if not same(was, is) then
+                        n = n + 1
+                        -- What the source has got in the meantime as well is right.
+                        if not fine and same(is, source) then fine = true end
+                    end
+                    if not fine and (is and is.cooked or want and want.cooked) then recooked, fine = recooked + 1, true end
+                    if not fine then bad = bad + 1 end
+                end
+                ctx:work(countKeys(seen))
+            end
+            if new and new.types and old.types then
+                for ui in pairs(new.types) do if c.from[ui] ~= nil and not old.types[ui] then n = n + 1 end end
+                for ui in pairs(old.types) do if c.from[ui] ~= nil and not new.types[ui] then n = n + 1 end end
+            end
+            if not new and old.want and next(old.want) ~= nil then bad = 1 end
+            if n > 0 then
+                changed[#changed + 1] = new
+                if not old.planned then more[#more + 1] = new.key end
+            end
+            if bad > 0 and old.planned then wrong[#wrong + 1] = old.key .. ": " .. bad .. (bad == 1 and " value is" or " values are") .. " not as expected" end
+        end
+        return changed, wrong, more, recooked
+    end
+
+    -- ---- the way back ----
+
+    -- What Oops would take back at this station: the names of the steps, the newest one last.
+    local function undoSteps()
+        local ok, list = pcall(function()
+            for _, h in ipairs(CmdObj():Children()) do if Obj.name(h) == "Undos" then return h:Children() end end
+        end)
+        return ok and type(list) == "table" and list or {}
+    end
+
+    local function newestStep()
+        local list = undoSteps()
+        return #list > 0 and Obj.name(list[#list]) or nil
+    end
+
+    local function wayBack(change)
+        return change.saved and "The way back is the show file: \"" .. tostring(change.saved.show) .. "\" was saved at " .. tostring(change.saved.at)
+            .. ", right before the clone. If it was saved again after that, MA3 has the older file in its backups. "
+            .. "Loading it loses everything that was done since, so only the operator can decide that."
+            or "The show was not saved before this clone (save_show=False), so I know of no other way back."
+    end
+
+    --   change: the undo that this undoes, or nil
+    local function run(ctx, a, change)
+        if not a.dry_run then
+            Setup.require(ctx, "cloning")
+            Preview.needClean()
+        end
+        ctx.step = "looking up the fixtures"
+        local c = pair(ctx, a)
+        c.scope = scopeOf(ctx, a.scope)
+        local wanted = {}
+        for ui, from in pairs(c.from) do wanted[ui] = true if from then wanted[from] = true end end
+        ctx.step = "reading groups, presets and cues"
+        c.boxes = readAll(ctx, wanted)
+        planAll(ctx, c)
+        local text = "from " .. trim(a.source) .. " to " .. trim(a.target) .. (trim(a.scope or "") ~= "" and " in " .. trim(a.scope) or "")
+        local out = { mode = c.mode, scope = trim(a.scope or "") ~= "" and scopeText(c.scope) or "all groups, worlds, presets and sequences of this data pool" }
+        out.pairs = pairsOut(ctx, c)
+        out.different_types = #c.types > 0 and c.types or nil
+        boxesOut(c, out)
+        warnings(ctx, c)
+        local losses = c.total.replace + c.total.remove
+        local loss = losses > 0 and "This would replace " .. c.total.replace .. " and remove " .. c.total.remove .. " values or places in groups that the target has already. "
+            .. "MergeLowPriority keeps them, override=True goes on anyway." or nil
+        ctx.step = "looking at the stage"
+        local effect = c.changes > 0 and onStage(ctx, c.boxes, wantOf, true) or nil
+        if a.dry_run then
+            out.dry_run, out.would_stop = true, not a.override and loss or nil
+            out.stage = effect and effect .. ". It needs allow_live=True, or the sequence has to be elsewhere." or nil
+            out.needs_setup = not Setup.allowed() or nil
+            return out
+        end
+        if c.changes == 0 then
+            out.changed, out.message = false, "There is nothing to do: the source has no values here that the target does not have already, or keeps."
+            return out
+        end
+        if loss and not a.override then fail("would_overwrite", loss .. " Nothing was changed. dry_run=True shows where.") end
+        if not a.allow_live then Stage.stopIfLive(effect) end
+        for _, box in ipairs(c.boxes) do
+            if box.want and next(box.want) ~= nil and (Obj.locked(box.h) or box.cue and (Obj.locked(box.cue) or Obj.locked(box.seq.h))) then
+                fail("object_locked", box.key .. " is locked at the console. Nothing was changed.")
+            end
+        end
+
+        -- One command for so many fixtures as fit into it. MA3 starts again with the first source by itself.
+        local step = #c.source == #c.target and MANY or MANY // #c.source * #c.source
+        if step == 0 then fail("bad_argument", "At most " .. MANY .. " sources are possible when there are more targets than sources.") end
+        -- The trap: next to anything else in the scope, "Sequence 1 Cue 2" means all cues of sequence 1. So
+        -- each term with cues gets a command of its own.
+        local commands, rest, scopes = {}, {}, {}
+        for _, t in ipairs(c.scope) do
+            if t.first then scopes[#scopes + 1] = { t } else rest[#rest + 1] = t end
+        end
+        if #rest > 0 then table.insert(scopes, 1, rest) end
+        for first = 1, #c.target, step do
+            local from, to, seen = {}, {}, {}
+            for i = first, math.min(first + step - 1, #c.target) do
+                local p = c.pairs[i]
+                if not seen[p.from] then from[#from + 1], seen[p.from] = Fixture.info(ctx, p.from).fid, true end
+                to[#to + 1] = Fixture.info(ctx, p.to).fid
+            end
+            for _, scope in ipairs(scopes) do
+                commands[#commands + 1] = "Clone Fixture " .. table.concat(from, " + ") .. " At Fixture " .. table.concat(to, " + ") .. " If " .. scopeText(scope)
+                    .. " /" .. c.mode .. (c.alone and " /NoDependencies" or "") .. " /NoConfirmation"
+                if #commands[#commands] > MAX_COMMAND_LENGTH then fail("bad_argument", "This makes a command that is too long for the console. Use a smaller scope or fewer fixtures.") end
+            end
+        end
+
+        local before = {} -- fingerprints of the targets in what will change
+        for _, box in ipairs(c.boxes) do
+            if box.want and next(box.want) ~= nil then
+                local _, mine = prints(ctx, c, box)
+                before[box.key] = mine
+            end
+        end
+        local saved
+        if a.save_show ~= false then
+            ctx.step = "saving the show"
+            Thing.saveShow(ctx)
+            local ok, need = pcall(NeedShowSave)
+            if ok and need ~= false then
+                fail("not_saved", "MA3 said OK, but it does not say that the show is saved, so nothing was cloned. Save it at the console and use save_show=False.")
+            end
+            saved = { show = Station.network("ShowFile"), at = os.date("%Y-%m-%d %H:%M:%S") }
+        end
+
+        local entry = { kind = "clone", summary = (change and "Redid: " or "") .. "Cloned " .. text .. " (" .. c.mode .. ")", saved = saved,
+            items = Json.array({}), undo_of = change and change.id,
+            args = { source = a.source, target = a.target, scope = a.scope, mode = a.mode, no_dependencies = a.no_dependencies, save_show = a.save_show } }
+        entry.step = "MCP: Clone " .. tostring(ctx.id)
+        ctx:openUndo(entry.step)
+        ctx.step = "cloning"
+        local changed, wrong, more, recooked
+        local _, id = Thing.change(ctx, entry, function()
+            local ok, err = pcall(function()
+                for try = 1, 5 do
+                    local at = positions(ctx)
+                    if not a.allow_live then Stage.stopIfLive(onStage(ctx, c.boxes, wantOf, true)) end
+                    if ctx:hold(function()
+                        if positions(ctx) ~= at then return false end
+                        for _, command in ipairs(commands) do ctx:cmd(command, true) end
+                        return true
+                    end) then return end
+                    if try == 5 then
+                        fail("changed", "The sequences went on every time I looked whether this would change the stage, so nothing was cloned. "
+                            .. "Try again when they stay in a cue.", { retry_safe = true })
+                    end
+                end
+            end)
+            if not ctx.touched then error(err, 0) end
+            ctx.step, ctx.cleaning = "reading everything again", true
+            for _ = 1, 2 do
+                ctx:pause(0.3)
+                changed, wrong, more, recooked = compare(ctx, c, readAll(ctx, wanted))
+                if #wrong == 0 then break end
+            end
+            for i, box in ipairs(changed) do
+                local all = prints(ctx, c, box)
+                entry.items[i] = { key = box.key, kind = box.kind, sequence = box.seq and box.seq.no, k = box.k, before = before[box.key], after = all }
+            end
+            if not ok then error(err, 0) end
+            if #changed == 0 then fail("not_applied", "MA3 said OK, but nothing was cloned.") end
+        end)
+        out.changed, out.change_id, out.changed_objects, out.saved = true, id, #changed, saved
+        if #wrong > 0 then
+            out.differences = Json.array({})
+            for i = 1, math.min(#wrong, 20) do out.differences[i] = wrong[i] end
+            ctx:warn("In " .. #wrong .. (#wrong == 1 and " object" or " objects") .. " MA3 did something else than the numbers here say, see differences. Look at them.")
+        end
+        if #more > 0 then
+            out.also_changed = Json.array({})
+            for i = 1, math.min(#more, 20) do out.also_changed[i] = more[i] end
+            ctx:warn("MA3 also changed the target in " .. #more .. (#more == 1 and " object" or " objects") .. " outside of the scope, see also_changed.")
+        end
+        if recooked > 0 then ctx:warn(recooked .. " values of recipes are different from those of the source, because MA3 cooked them again for the larger groups.") end
+        out.undo = "ma3_undo_change takes this back as long as nothing else was done at the station of the agent. After that: " .. wayBack(entry)
+        return out
+    end
+
+    -- One Oops takes back a clone completely. So this works as long as the clone is the newest step of this station, and
+    -- nobody at another one has changed the same objects: Oops would take that back as well.
+    Thing.undo.clone = function(ctx, change, a)
+        if change.undid then -- undoing an undo means cloning again, with all the checks
+            local args = { dry_run = a.dry_run, allow_live = a.allow_live }
+            for key, v in pairs(change.args) do args[key] = v end
+            args.override = a.override -- what was fine to lose then is not what would be lost now
+            local out = run(ctx, args, change)
+            out.undone, out.summary = out.change_id and change.id, change.summary
+            return out
+        end
+        if not a.dry_run then Setup.require(ctx, "the undo of a clone") end
+        local summary = tostring(change.summary)
+        if newestStep() ~= change.step then
+            fail("cannot_undo", "Something else was done at this station after the clone, and Oops would take that back first. Nothing was undone. " .. wayBack(change))
+        end
+        local c = pair(ctx, change.args)
+        local wanted = {}
+        for ui in pairs(c.from) do wanted[ui] = true end
+        local boxes, byKey, newer, touched = readAll(ctx, wanted), {}, {}, {}
+        for _, box in ipairs(boxes) do byKey[box.key] = box end
+        for _, item in ipairs(change.items or {}) do
+            local box = byKey[item.key]
+            if not box then newer[#newer + 1] = item.key
+            else
+                local all = prints(ctx, c, box)
+                if all ~= item.after then newer[#newer + 1] = item.key end
+                touched[box.key] = {}
+                for ui in pairs(box.rows or {}) do if c.from[math.floor(ui)] ~= nil then touched[box.key][ui] = true end end
+                if next(touched[box.key]) == nil then touched[box.key][-1] = true end
+            end
+        end
+        local problem = change.state ~= "done" and "This clone ended with an error, so I do not know everything that it changed, "
+            .. "or whether somebody changed the same since then. Nothing was undone. Use override=True to undo it anyway." or #newer > 0 and "Somebody changed the same objects since the clone: " .. some(newer)
+            .. ". Oops would take that back as well, so nothing was undone. To lose the newer values, use override=True." or nil
+        local effect = onStage(ctx, boxes, function(box) return touched[box.key] end, false)
+        local does = "one Oops takes the clone out of " .. #(change.items or {}) .. " objects"
+        if a.dry_run then
+            return { dry_run = true, summary = summary, does = Json.array({ does }), would_stop = not a.override and problem or nil, stage = effect }
+        end
+        if problem and not a.override then fail("changed", problem) end
+        if not a.allow_live then Stage.stopIfLive(effect) end
+        local entry = { kind = "clone", summary = undoneText(summary), undo_of = change.id, undid = true, args = change.args, saved = change.saved }
+        local left = {}
+        Log.begin(ctx, entry)
+        local ok, err = pcall(function()
+            ctx:hold(function()
+                if newestStep() ~= change.step then fail("changed", "Something else was done at this station just now, so nothing was undone. " .. wayBack(change)) end
+                ctx:cmd("Oops /NoConfirmation", true)
+            end)
+            ctx.cleaning = true
+            if not ctx:waitFor(2, function() return newestStep() ~= change.step end) then
+                fail("not_applied", "MA3 said OK, but the clone is still there. " .. wayBack(change))
+            end
+            ctx:pause(0.3)
+            for _, item in ipairs(change.items or {}) do
+                local box = byKey[item.key]
+                if box and Obj.alive(box.h) then
+                    if box.set then
+                        box.set = {}
+                        for _, m in ipairs(members(box.h)) do box.set[m.sf] = true end
+                    end
+                    local _, mine = prints(ctx, c, box)
+                    if item.before and mine ~= item.before then left[#left + 1] = item.key end
+                end
+            end
+            if #left > 0 and #left == #(change.items or {}) then fail("not_applied", "MA3 said OK, but the clone is still there. " .. wayBack(change)) end
+        end)
+        ctx.cleaning = true
+        Log.close(ctx, entry, ok, err)
+        if #left > 0 then
+            ctx:warn("The targets are not exactly as they were before the clone in " .. some(left) .. ". " .. wayBack(change))
+        end
+        return { undone = change.id, summary = summary, does = Json.array({ does }), change_id = entry.id }
+    end
+
+    operation("clone.run", "program", "cloning", function(ctx, a)
+        ctx.summary = "Clone " .. tostring(a.source) .. " to " .. tostring(a.target)
+        return run(ctx, a)
+    end)
+end
+cloning()
+end
+-- end clone
 
 
 -- =============================================================================
@@ -7628,6 +13504,7 @@ local function start(override)
     -- "full" is never taken over from the last time: it is saved with the show file.
     local stored = Mode.stored()
     if not stored or stored == "full" then Mode.set("program") end
+    Setup.reset()
 
     local user = Station.user()
     if user ~= G.user then G.lease, G.ours = nil, nil end -- those were about another programmer

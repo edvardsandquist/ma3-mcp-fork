@@ -7,6 +7,8 @@ import json
 import re
 
 import pytest
+from area_fixtures import FAULTS as NO_OOPS  # Oops of MA3 cannot bring back what was changed in the patch
+from areas import AREAS, collect
 from conftest import build_show, call, error, state
 from fake_ma3 import Console
 
@@ -105,7 +107,7 @@ TOOLS = EDITS | {
     "goto": (playing, lambda _: call(server.ma3_goto_cue, 3)),
     "picture of a cue": (None, lambda _: json.loads(server.ma3_look(cue=2)[0])),
     "executor": (assigned, lambda _: call(server.ma3_executor_go, 1, 201)),
-}
+} | collect("FAULTS")
 
 
 class Attempt:
@@ -162,7 +164,7 @@ class Attempt:
             executors = {(p.no, e.no): e.target.no for p in pool.Pages._kids for e in p._kids}
             pools = [(h.no, h.name) for pool in (agent.profile.Views, agent.profile.Cameras, self.console.images) for h in pool._kids]
             screen = self.console.screens[1].view["name"], self.console.flash._props["rgba"], pools
-            return (cues, executors, agent.live, screen), agent.previewed, agent.env.name, list(agent.env.selection)
+            return (cues, executors, agent.live, screen, [area.look(self.console) for area in AREAS]), agent.previewed, agent.env.name, list(agent.env.selection)
 
     @staticmethod
     def changes():
@@ -196,10 +198,13 @@ def test_a_command_does_nothing(attempt, name, fault):
             assert bad.answer != good.answer, f"{command}: nobody noticed that it was {fault}"
 
 
-@pytest.mark.parametrize("name", [*EDITS, "store", "store a part", "assign", "label"])
+@pytest.mark.parametrize("name", [*EDITS, "store", "store a part", "assign", "label", *(name for name in collect("FAULTS") if name not in NO_OOPS)])
 def test_an_edit_is_one_step_for_oops(attempt, name):
     """Everything that changes the show has to be in the same undo group of MA3."""
-    groups = {group for group, command in attempt(name).sent if re.match("(Store|Set|Copy|Delete|Label|Assign) ", command)}
+    sent = attempt(name).sent
+    groups = {group for group, command in sent if re.match("(Store|Set|Copy|Move|Clone|Delete|Label|Assign|Cook) ", command)}
+    if not groups and [command for _, command in sent] == ["Oops /NoConfirmation"]:
+        return  # an undo that is itself the Oops of MA3
     assert len(groups) == 1 and "" not in groups
 
 

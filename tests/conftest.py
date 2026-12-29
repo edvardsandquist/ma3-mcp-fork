@@ -83,7 +83,8 @@ def console(idle_console, agent):
 
 # What may run outside Preview: switching, making backups, and undoing. Nothing of it uses the
 # programmer or starts anything.
-OUTSIDE = r"^(Preview On|Preview Off|(Copy|Set|Delete) Sequence \d+ Cue .*|Assign (Filter|World) \d+ At Sequence \d+ Cue .*)$"
+OUTSIDE = (r"^(Preview On|Preview Off|(Copy|Set|Delete) Sequence \d+ Cue .*|Assign (Filter|World) \d+ At Sequence \d+ Cue .*"
+           r"|(Assign (Group|Preset|MAtricks) \S+ At|Cook) Sequence 99\d\d Cue .*|(Label|Delete|Move|Set) Preset .*)$")
 
 
 @pytest.fixture
