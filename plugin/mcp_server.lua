@@ -46,7 +46,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 ================================================================================
 --]]
 
-local VERSION = "3.1.0"
+local VERSION = "3.2.0"
 local PROTOCOL = 2
 
 local POLL_SECONDS = 0.1        -- how often the command file is read
@@ -1551,6 +1551,24 @@ do
         end
         if terms[1].op == "-" then fail("bad_argument", "A selection cannot start with -." .. HELP) end
         return terms
+    end
+
+    -- The fixtures and cells of a group in the order in which it selects them, as { { sf = 12 } }, or nil when it cannot
+    -- be read. MA3 lists them by their patch index, and only the grid tells the order.
+    function Selection.members(h)
+        local list, data = {}, Obj.get(h, "SelectionData")
+        if type(data) ~= "table" then return nil end
+        for i, f in ipairs(data) do
+            local g = type(f.grid) == "table" and f.grid or {}
+            if tonumber(f.sf_index) then
+                list[#list + 1] = { sf = math.floor(tonumber(f.sf_index)), tonumber(g.z) or 0, tonumber(g.y) or 0, tonumber(g.x) or 0, i }
+            end
+        end
+        table.sort(list, function(a, b)
+            for n = 1, 4 do if a[n] ~= b[n] then return a[n] < b[n] end end
+            return false
+        end)
+        return list
     end
 
     -- Fixtures and groups that are named one by one have to exist. Fixture numbers are looked up
@@ -9508,9 +9526,8 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
         end
         local function noCells() fail("bad_argument", "A cell has no position of its own. Use the whole fixture, for example 201 and not 201.1.") end
         local function members(group, out)
-            local data = Obj.get(group, "SelectionData")
-            for _, e in ipairs(type(data) == "table" and data or {}) do
-                local h = tonumber(e.sf_index) and handle(tonumber(e.sf_index))
+            for _, e in ipairs(Selection.members(group) or {}) do
+                local h = handle(e.sf)
                 while h and indexOf(h) and not placeOf(h) do h = Obj.parent(h) end
                 out[#out + 1] = h and indexOf(h) or nil
                 ctx:work(3)
@@ -10076,12 +10093,12 @@ do
                 for _, f in ipairs(found) do add(f.r, op) end
             end
             local function group(h, what, op)
-                local data = h and Obj.get(h, "SelectionData")
-                if type(data) ~= "table" then fail(h and "unreadable" or "not_found", what .. (h and " cannot be read." or " does not exist.")) end
+                local data = h and Selection.members(h)
+                if not data then fail(h and "unreadable" or "not_found", what .. (h and " cannot be read." or " does not exist.")) end
                 local bySf = {}
                 for _, r in ipairs(rows) do bySf[r.sf] = r end
                 for _, s in ipairs(data) do
-                    local r = bySf[tonumber(s.sf_index)]
+                    local r = bySf[s.sf]
                     if r then add(r, op) elseif op == "+" then
                         fail("bad_argument", what .. " contains cells of a fixture. Only a whole fixture has an address, so name the fixtures.")
                     end
@@ -11240,7 +11257,7 @@ do
             if now then
                 ids[#ids + 1] = math.floor(f.fid)
                 local is, different = Rig.record(now), {}
-                for _, name in ipairs(sortedKeys(is)) do if was and not Thing.same(is[name], was[name]) then different[#different + 1] = name end end
+                for _, name in ipairs(sortedKeys(is)) do if was and is[name] ~= was[name] then different[#different + 1] = name end end
                 if #different > 0 then newer[#newer + 1] = "somebody changed " .. table.concat(different, ", ") .. " of fixture " .. ids[#ids] end
             elseif was then
                 newer[#newer + 1] = "fixture " .. math.floor(f.fid) .. " does not exist any more"
@@ -12367,21 +12384,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
 
     -- ---- which fixtures ----
 
-    -- The fixtures of a group in the order in which it selects them: MA3 lists them by their patch index.
-    local function members(h)
-        local list, data = {}, Obj.get(h, "SelectionData")
-        for i, f in ipairs(type(data) == "table" and data or {}) do
-            local g = type(f.grid) == "table" and f.grid or {}
-            if tonumber(f.sf_index) then
-                list[#list + 1] = { sf = math.floor(tonumber(f.sf_index)), tonumber(g.z) or 0, tonumber(g.y) or 0, tonumber(g.x) or 0, i }
-            end
-        end
-        table.sort(list, function(a, b)
-            for n = 1, 4 do if a[n] ~= b[n] then return a[n] < b[n] end end
-            return false
-        end)
-        return list
-    end
+    local function members(h) return Selection.members(h) or {} end
 
     -- All fixtures with an ID, by that ID.
     local function byId(ctx)

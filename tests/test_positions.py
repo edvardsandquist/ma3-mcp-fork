@@ -44,6 +44,8 @@ def test_the_order_of_a_selection(console):
     assert order("Group 2 + Group 40") == [101, 102, 103, 104, 1]
     assert order("Group 1 Thru 2 - Fixture 3 Thru 10") == [1, 2, 101, 102, 103, 104]
     assert order("103 Thru") == [103, 104, 201]
+    console.add_group(5, "Mixed", [3, 101, 1])  # a group keeps the order in which its fixtures were selected
+    assert order("Group 5") == [3, 101, 1]
 
 
 def test_fixtures_in_a_grouping_fixture(console):

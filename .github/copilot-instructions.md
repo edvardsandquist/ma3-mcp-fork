@@ -17,6 +17,13 @@ Structure, setup and the files that server and plugin exchange are described in 
   console. Faults that a console can have go into `Quirks`.
 - **A new tool that sends commands gets a line in `tests/test_faults.py`.** There MA3 ignores or refuses each of the
   commands once, and the tool has to notice. For an edit (`EDITS`) the plugin is also killed after each command.
+- **Changes to other objects than cues go through `Thing.change`**: one step for Oops and one entry in the change log. Every
+  `kind` of entry needs its function in `Thing.undo`. What reaches the whole rig calls `Setup.require` first.
+- **Each area** (groups, recipes, positions, patch, fixtures, sequences, clone) has its own part between `-- begin` and
+  `-- end` in the plugin and in `server.py`, a file `tests/area_*.py` with how the console behaves there, and its tests. The areas share one
+  simulated show: groups and presets are those of `area_groups.py`, the patch is the one of `area_fixtures.py`.
+- A Lua function can have 200 local variables, and the main one of the plugin is close to that. So each area is a function of
+  its own.
 - The plugin has to load with Lua 5.4 and 5.5: `MA3_LUA=5.4 poetry run pytest`.
 
 ## How an edit is checked
@@ -148,6 +155,221 @@ edits except two.
   cue in between, has one half of a channel, only the other half is written, and only if something tracked in before.
 - A cue in front of the last break that has one half of a channel can get the other one too, even a Release cue.
 - With Cue Only the next cue gets the same treatment, except a Release cue.
+
+## Groups, recipes, the patch and other objects
+
+Measured on onPC 2.5.1 as well.
+
+### Groups and presets
+
+- `Store Group` and `Store Preset` out of Preview reach the real pools.
+- `SelectionData` of a group is sorted by the patch, **not** by the order of the group. The order is only in `grid.x` (then y
+  and z). `Selection.members` reads it. `SelectionNext` on a group with a grid also goes by the patch.
+- `Store Group N /Merge` appends at the next free x and moves fixtures that were in it to the end. `/Remove` leaves gaps in x.
+  With nothing selected MA3 answers OK and makes an empty group.
+- `GetPresetData(preset)`: `pm` is 1 for a selective value, 2 for global, 3 for universal. Global and universal values are
+  kept in the channel of one fixture that stands for the others.
+- `Store Preset /Universal` with different values for the fixtures keeps one of them without a word. `/Global` keeps the
+  others as selective values.
+- A preset pool with an input filter leaves other attributes out without a word. When nothing fits, MA3 answers OK and makes an
+  empty preset. The pool of an attribute is the number of the parent of its `Feature`.
+- `Delete Preset`: cues keep their numbers and lose the link; recipes lose their values. Oops brings back the preset and the
+  links. A copy to the same number, storing it again, or an import with the same GUID do not bring the links back.
+- `Move Preset A At Preset B` and `Move Group` keep all links in cues and recipes, also back again. So "delete" is a move here.
+- `Copy ... /Overwrite` and `Store ... /Overwrite` keep the object, so the links stay. **The cues follow later**: the preset has
+  its new values at once, `GetPresetData` of the cue for more than 5 frames (up to 0.2 s) still the old ones.
+- A cue value that was linked while the preset was Selective only follows a value of its own fixture. When the preset becomes
+  Global or Universal (`Store` or `Copy`), only the fixture that holds the value follows; the others keep the old value and the
+  link. All other changes of the scope work, and so does the way back. Nothing in the data of the cue shows how it was linked.
+- `Copy` without `/Overwrite` but with `/NoConfirmation` also overwrites. It takes name, appearance and note along; a source
+  without them wipes those of the target.
+- `handle:GetReferences()` lists what uses a preset or a group: `Part`, `StandardRecipe`, `Preset`, `Executor`.
+- A name that another object of the pool has becomes `Name#2`. `Set ... Property "Name" ""` gives back the default name.
+- `Set Group 1 Property "Appearance" "3"` takes a number or a name; `""` takes it away. An appearance gets its color with
+  `Property "BackRGBA" "00FF80FF"`.
+- A locked object answers "Object locked" to Set and Delete.
+- A group on an executor has the `Mode` "Positive" and is a group master.
+
+### Recipes, phasers and MAtricks
+
+- A recipe line is a child of a cue part, class `StandardRecipe`, with the address `Sequence 2 Cue 1 Part 0.1`. It has no
+  `No`, only an `Index`. `Store <address>` makes one. A number beyond the end makes the next one.
+- That store takes active values of the programmer into the line ("Int. Preset 1"). So it is sent in Preview with an empty one.
+- `Assign Group 2 At <line>`, `Assign Preset 21.2 At <line>` and `Assign MAtricks 5 At <line>` fill a line.
+  `Set <line> Property "Selection" "Group 3"` and the same with `Values` answer OK and EMPTY the field. An `Assign` of something
+  that does not exist answers OK and does nothing.
+- MA3 cooks by itself after every change of a line. The values have `mask_cooked` 511. A later line wins over an earlier one.
+- Values that were stored by hand hide those of a line until `Cook ... /Merge` is sent. That replaces them, under every line.
+- `EmptyLastCooking` is Yes on a line that makes nothing. `FailedCookedPart` names the reason.
+- What a line in one part cooks goes out of the other parts of the cue. It does not come back when that line goes away, only
+  after `Cook Sequence N Cue M /Merge`. `Cook ... Part 0` gives the values to part 0 instead.
+- `Copy` of a part drops its cooked values when a later part of the target cooks the same ones at that moment, also when that
+  part is replaced or deleted right after. So copy the later part first, or everything twice. Values by hand are not dropped.
+- Deleting a preset empties the lines that use it, and their values go. `preset:GetReferences()` lists the parts and lines.
+- Fields: `PhaseFromX`, `PhaseToX`, `SpeedFromX`, `XWings`, `XGroup`, `XBlock`, `XWidth`, `XShift` ... "None" clears one. Speed is
+  set in BPM, its Edit text is in Hz. The raw value of `XShift` -1 is 4294967295, its Edit text is right. What a line only has
+  from its MAtricks is in <> in the Display role.
+- `Copy ... Part 0 At ... Part 0` with "Content" and "Overwrite" takes the recipe lines along, with all fields and values, and
+  replaces those of the target. So a backup and an undo keep them.
+- `SetProgPhaser(channel, {speed=0.25, phase=90, measure=100, {absolute=0, trans=100, width=100}, {absolute=80, ...}})` makes a
+  phaser, also without a selection. Speed is in Hz. With `measure=100` the whole phaser takes one beat, without it every step does.
+  `Store Preset 21.40 /Universal` keeps one set of values for all fixtures. When several fixtures have
+  the phaser, it keeps the phase of the last one.
+- A higher phase runs later (`normed_phaser_time` in `GetRTChannel(...).info`). `XWings` 2 with a phase from 360 to 0 runs from the
+  center out. The phase follows the selection grid of the group: every row of the grid starts again, shifted by its place.
+- A store makes the programmer values inactive, so a second `Store Preset` right after it makes an empty preset.
+- A universal preset works in a recipe for other fixture types too, a selective one does not.
+- An option of `Store Preset` that MA3 does not know can become the name of the preset, without an error.
+- The phaser presets 21.2 and so on of the demo show hold no values. They have a `PhaserRecipe` as a child, which is only cooked
+  where the preset is used.
+
+### Positions in 3D
+
+- `PosX`, `PosY`, `PosZ` of a fixture are meters with three decimals: x to the right as the audience sees it, y to the back, z
+  up. `RotX`, `RotY`, `RotZ` are degrees. MA3 turns around x first, then y, then z, all three around the fixed axes of the
+  stage (worked out from `RotDirect`). Without rotation a fixture hangs and points straight down.
+  `RotX` above 0 turns the beam to the back, below 0 to the audience, `RotY` above 0 to the left as the audience sees it.
+- MA3 keeps a rotation as a quaternion and works out the three angles from it, with `RotY` from -90 to 90. `RotY` 125 on a
+  fixture without rotation reads 180, 55, 0, and at 90 `RotX` and `RotZ` get mixed up. So setting the angles one after the
+  other and comparing each of them fails. `Set Fixture 1 Property "RotDirect" "0.5,0.5,0.5,0.5"` (x, y, z, w) sets all at once, reads
+  back the same six decimals, and `Oops` takes it back. The tools send, compare and undo rotations like this.
+- `"1e-05"` for a position is read as 1, `"2m"` as 2. A text without a number changes nothing, and the answer is OK. There is no
+  limit for positions.
+- Inside one undo group 1,230 `Set` commands take 0.2 seconds, and one `Oops` takes all of them back. The tool with all of its
+  checks needs about 1 second for 176 fixtures.
+- With XYZ values active, `Pan` and `Tilt` have no source any more, and the beams stay on their point when the fixture is
+  moved in the patch: MA3 works out pan and tilt anew. Without them only the feedback of the XYZ channels changes. The DMX levels
+  could not be compared, because this onPC gets no universe (`GRANTED` is No, `GetDMXUniverse` returns nil).
+- A cell has no position: `Get("PosX")` returns no value, and `Set` answers "Illegal property".
+- What is in a grouping fixture is moved and turned together with it. Its position is relative to it.
+- `Handle:ToAddr()` of a fixture without an ID is wrong by one: for "LED Backwall" it says `Stage 1.2.39`, which is the next
+  one, "Stage and Set". `Stage 1.2.38` is right, and `Set` with the wrong address changes the wrong object with an OK.
+- A fixture alone cannot be locked. When the list of fixtures in the patch is locked, `IsLocked()` is true for each of them and
+  `Set` answers "Object locked". STRUCTURELOCKED does not matter.
+- `ObjectList("Fixture 8 Thru 5 + 1")` keeps the order of a selection.
+- "Follow Target" is only a Yes or No. The manual says that it makes something selectable for the Follow function of the 3D
+  viewer, not that a fixture follows a target.
+
+### The patch: existing fixtures
+
+**Addresses**
+
+- `Set Fixture 1 Property "Patch" "7.101"` works without the patch menu, in the same frame, and is one step for Oops.
+  `Break1` to `Break8` are the single addresses of a fixture with several. `Patch` shows all of them: `3.001,4.001`, or
+  `3.001,` when the second has none. One takes about 2 ms, and a name 0.02 ms. `Set ... "Patch" "8.001"` empties the others, so set `Break1`. A break that the mode
+  does not have answers "Illegal property".
+- An empty text unpatches. **A wrong address answers "Illegal value" and unpatches the fixture as well**: `None`, `0`, `-`,
+  `1.513`, `2000.1`, `abc`. So check an address before it is sent.
+- `7.1` is 7.001. `3001` is an absolute address (6.441), and `7 101` is 1.007.
+- MA3 puts two fixtures on the same address without a word. The property `ConflitedPatch` (MA3 writes it like that) is
+  "Yes" on both then. So a swap needs no free address in between.
+- MA3 also accepts 9.500 for a fixture with 54 channels. The rest of its channels are in universe 10 (channel 47 at
+  10.041), and `CheckDMXCollision` says that this is fine. At 1024.500 the rest has no address at all.
+- `DMXFootprint` of a mode (`fixture.ModeDirect`), as a text: `0,53,-1,-1,...` is the first and the last channel of each
+  break, counted from 0. `-1` means that there is no such break. A grouping fixture has none.
+- Compare addresses as texts. As numbers 1.001 and 1.005 are only 0.004 apart, and `Thing.same` takes them for the same.
+- `GetRTChannels(sf, true)[1]:Get("Coarse", Enums.Roles.Edit)` is where a channel really goes out. It follows a new address in
+  the same frame.
+- `GetDMXUniverse` returns nothing for a universe that this station was not granted (`Granted` of the DmxUniverse). An onPC
+  without parameters only gets universes in which nothing is patched.
+
+**Other properties**
+
+- `DMXInvertPan`, `DMXInvertTilt`, `EncInvertPan`, `Invert3DPan` and so on: set `Yes` or `No`. As a raw value they are true or
+  false, and as a text `Inverted` or empty. `On` and `None` are "Illegal value".
+- `OffsetPan` and `OffsetTilt`: a number, 0 for none. As a text they are `None`, `90°` or ` -45.50`, so read the raw value.
+  1000 is accepted too. A wrong value sets it to `None`.
+- An empty `Name` becomes the short name of the fixture type. Two fixtures can have the same name.
+
+**The patch menu**
+
+- When the patch is open at another station, every `Set Fixture ...` answers "Multi user access conflict".
+- **When it is open at the same station, `Set` works, but the change is lost when the menu is closed.** MA3 edits a copy in
+  `ShowData.Patch` then, and puts it in the place of `ShowData.LivePatch`. `ShowData.Patch` has no children while the menu is
+  closed, so that shows it.
+
+**Multipatch**
+
+- A multipatch fixture has no fixture ID. Its address on the command line is `Multipatch 1`, `MultipatchMain` is the handle
+  of its main fixture, and it has a DMX address of its own.
+- Creating one gives other fixtures another patch index, so never keep one.
+- `ToAddr()` of a fixture without any ID gives something like `Stage 1.2.39`. `ObjectList` finds another fixture there.
+
+### The patch: adding and deleting fixtures
+
+- `Patch()` is the live patch, named "LivePatch". `ChangeDestination Root`, then `ChangeDestination "ShowData"."Patch"` opens a copy
+  (named "Patch", and `Patch()` returns that one then). `ChangeDestination Root` puts it in place. No menu has to be open. Unquoted,
+  `ChangeDestination Patch` says OK and does nothing. A second user gets "Multi user access conflict", but for that command MA3 can
+  stand still for more than five seconds. Look at `Owned` of the live patch before: it is "Yes" while somebody has the patch open.
+- **Never use `AddFixtures`: it crashes the whole console.** It crashed onPC in most of the processes in which it was tried, always at
+  the same place, also when it was called as the manual says, with a pause before it, and with the arguments that MA's own wizard
+  passes. In one process it worked many times, so a test that works proves nothing. The crash reports look like it reads memory that
+  is not its own.
+- What works: open the patch, then `local h = Patch().Stages:Ptr(1).Fixtures:Append()` and `h:Set(...)` for `ModeDirect` (a handle from
+  the opened patch), `FID`, `Name`, `Patch`, `Layer` and `Class`. More than 50 rounds in four processes, no crash. The fixtures have the same
+  channels as those that were there before.
+- Nothing checks for used IDs or addresses while fixtures are added, so do that first. The tool does.
+- `CheckFIDCollision` and `CheckDMXCollision` return **false** when there is a collision. The first one only looks at the live patch.
+- After the patch closes, all handles of fixtures are new. Handles of sequences stay valid. The plugin goes on running.
+- New fixtures come at the end, so all channel numbers stay. After a delete, all fixtures and channels behind it move down. Nothing
+  that was remembered under a channel number may be used then.
+- `Delete Fixture 5` says "Failed". It works in the place where the fixture is: `Delete <position> /NoConfirmation`, and that is the
+  position in the list, not the ID.
+- Oops says "Failed" for all changes of the patch.
+- When the patch changes, all layers of Pan and Tilt in a programmer become active where a phaser runs, and the next store takes the
+  phaser along.
+- `Import Library "file.xml" /NoConfirmation` works in `"FixtureTypes"` of the opened patch, and imports a second time without asking.
+  `Delete <position>` there answers "Failed" when a fixture uses the type.
+- Once anybody had the patch open, `Object` of the layout elements for fixtures is nil until the show is loaded again. The layouts
+  themselves are fine: the text of `Object` stays, and after loading the saved show the handles are back.
+- Presets do not have fixtures that were added after them, in none of the modes Universal, Global and Selective (`GetPresetData`).
+- Running sequences kept their channels while fixtures were added and deleted. The DMX output itself could not be compared, because
+  that onPC puts out nothing but zeros.
+
+### Sequences and moving cues
+
+- `Move Sequence 1 Cue 2 At Sequence 1 Cue 5 /NoConfirmation` keeps everything: values, links, parts, times, trigger, note,
+  command, release, tracking break. The cue stays the same object. MA3 writes nothing into other cues, whatever the store
+  settings of the user are. It is one step for Oops, and safe for cues whose absolute and relative values are in different
+  parts. It works the same into another sequence and back.
+- When the new number is taken, `Move` answers OK and pushes the cue that is there to the next thousandth (3 to 3.001).
+- A cue that does not exist: "Illegal source list".
+- When the running cue moves, the sequence stays in it, with its new number. The output follows the new tracking at once.
+- While the demo sequence was running in cue 3, `GetRTChannel().info.cue_part` named cue 5 for the color of fixtures 21 to 23, and
+  cue 1 when cue 3 had moved to 0.5. So the console seems to name the next cue with a color there. Move in Black would explain
+  that, but this was not looked into. The check for changes on stage does not know about it.
+- Setting the property `No` is worse: with a taken number it opens a window, or leaves two cues with the same number.
+- A tracking distance with a plain cue number keeps this number.
+- Sequences that have the same cues (`Assign Sequence 1 At Sequence 2`) also have the moved ones.
+- `Store Sequence 7` creates cue 1 with the active values of the programmer. `DataPool().Sequences:Create(7, "Sequence", undo)`
+  creates an empty sequence, and Oops takes it back.
+- `Copy Sequence 1 At Sequence 7 /NoConfirmation` copies all cues and settings exactly and does no harm to split cues, unlike
+  the copy of a single cue. The name gets "#2". A name that exists gets that with `Set ... Property "Name"` too.
+- `Delete Sequence 7 /NoConfirmation` also deletes a running one, and its executors disappear. Oops brings all of it back.
+- An executor that is two rows high has a second child of the page, of the class "Proxy" (302 for 202). It goes along when the
+  sequence is deleted. `Assign Sequence 2 At Page 1.202` creates an executor in the default size, without it.
+- `h:GetReferences()` of a sequence lists its executors, sequences with the same cues, and outputs (class "Output") while it
+  runs.
+- `Set Sequence 1 Property "WrapAround" "No"` and the other settings: they read back as they are typed. Masters are called
+  "Speed1" to "Speed15", "Playback1", "BPM" (tried as speed master) and "None". For "Speed 1", "1" or "Master 3.1" MA3
+  answers OK and changes nothing, and also for "Speed16", which does not exist.
+- An appearance can be set by its number but reads back as a handle, not by its name. `Tags`: "Illegal value". A locked
+  sequence: "Object locked".
+
+### Cloning
+
+- `SaveShow /NoConfirmation` takes the option for a name: it saves a new show "NoConfirmation" and goes on working in that. `SaveShow "name" /NoConfirmation` with the name of the open show is right. After that `NeedShowSave()` is false. It is no step for Oops.
+- `Clone Fixture 1 + 2 At Fixture 5 + 6 If <scope> /MergeLowPriority /NoConfirmation` pairs in the order written. Fewer sources are repeated in turn, sources that are left over are ignored, and overlaps are accepted.
+- `If` takes `Group`, `World`, `Preset 4`, `Preset 4.1` and `Sequence`, also with `Thru` and `+`. `If Sequence 1 Cue 2 Thru 3` works alone. In `If Group 160 + World 40 + Sequence 910 Cue 1 + Sequence 912` MA3 took all cues of sequence 910, so cues get a command of their own. A scope that does not exist answers OK and changes nothing.
+- MergeLowPriority is the default. It looks at each part and preset by itself: when the target has the absolute or the relative value of a channel there, neither is written. If it has the channel in another part, both stay, and the higher part counts.
+- MergeHighPriority replaces the absolute and the relative value separately. Overwrite makes the target like the source and removes it where the source has nothing.
+- Presets and groups that the values and recipes use are cloned along, in the same mode. With `/NoDependencies` a value keeps its link only if the target is in the preset already or the preset is Global or Universal. Otherwise it becomes a plain value.
+- Global and Universal presets stay as they are between fixtures of the same type, also where they have selective rows.
+- In a group, a clone gets the grid position of its source.
+- One Oops takes back a whole undo group with clones exactly. `CmdObj()` has a child "Undos" with the steps, the newest last. Its name is the label from `CreateUndo`, and Oops removes it from the list.
+- Cloning cues with the absolute value in one part and the relative one in another did not stop playback (36 clones), unlike copying such a cue.
+- Clone writes into a running cue at once, visible 1 to 2 frames later. It does not touch programmers or the selection.
+- MA3 fills in `Color1` and the like of values from Universal presets whenever it wants, for the source as well.
 
 ---
 
@@ -906,7 +1128,7 @@ GetTextScreenLine(nothing): integer:internal line number
 GetTextScreenLineCount([integer:starting internal line number]): integer:line count
 GetDebugFPS(nothing): float:fps
 GetSample(string:type('MEMORY', 'CPU', 'CPUTEMP', 'GPUTEMP', 'SYSTEMP', 'FANRPM')): integer:current_value_in_percent
-AddFixtures({'mode'=light_userdata:dmx_mode, 'amount'=integer:amount[, 'undo'=string:undo_text][, 'parent'=light_userdata:handle][, 'insert_index'=integer:value][, 'idtype'=string:idtype][, 'cid'=string:cid][, 'fid'=string:fid][, 'name'=string:name][, 'layer'=string:layer][, 'class'=string:class][, 'patch'={table 1..8: string:address}]}): boolean:success or nothing
+(crashes the console, see The patch: adding and deleting fixtures) AddFixtures({'mode'=light_userdata:dmx_mode, 'amount'=integer:amount[, 'undo'=string:undo_text][, 'parent'=light_userdata:handle][, 'insert_index'=integer:value][, 'idtype'=string:idtype][, 'cid'=string:cid][, 'fid'=string:fid][, 'name'=string:name][, 'layer'=string:layer][, 'class'=string:class][, 'patch'={table 1..8: string:address}]}): boolean:success or nothing
 ClassExists(string:class_name): boolean:result
 IsClassDerivedFrom(string:derived_name, string:base_name): boolean:result
 GetClassDerivationLevel(string:class_name): integer:result or nothing

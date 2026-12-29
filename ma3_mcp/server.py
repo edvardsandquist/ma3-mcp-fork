@@ -55,25 +55,24 @@ mcp = StrictMCP(
     # Some clients cut everything after 2,048 characters.
     instructions=cleandoc("""
     Control a grandMA3 lighting console in a show that a person, "the operator", is programming
-    at the same time from another station. You have your own programmer. Stage output, cues,
-    presets and playback are shared.
+    at the same time from another station. You have your own programmer. Everything else (stage,
+    cues, presets, groups, patch) is shared.
 
     RULES
-    1. Change cues with ma3_apply_preset_to_cue, ma3_set_cue_values or ma3_program_cues. They
-       work in Preview: the stage does not change, the stored cue is read back and checked, and
-       nothing stays in the programmer. Prefer presets to raw values: then the cue follows when
-       the operator updates the preset.
+    1. Change cues with ma3_apply_preset_to_cue, ma3_set_cue_values, ma3_program_cues or
+       ma3_set_recipe (effects). They work in Preview: the stage does not change, and the stored
+       cue is checked. Prefer presets to raw values: then the cue follows its preset.
     2. Leave the live programmer alone (ma3_select, ma3_set_attribute, ma3_set_color,
        ma3_set_position, ma3_store_cue) unless the operator wants to see something on stage.
        Then always end with ma3_clear_programmer, also after an error.
     3. Read a cue before you change it (ma3_get_cue_values). If a tool says that it changed
-       since then, the operator is probably working on it: read it again and check that your
-       edit makes sense. Pass override=True or allow_live=True only when the operator
-       agrees.
-    4. Playback, faders and most raw commands are locked until the operator unlocks them at the
-       console. When something is locked, say what you need. Look for no other way.
-    5. Errors say whether something was changed ("ran"). After "ran: unknown" it may still run:
-       call ma3_check_command with the request_id first. Never blindly repeat a command.
+       since then, the operator is probably working on it: read it again. Pass override=True or
+       allow_live=True only when the operator agrees.
+    4. Cues follow changed presets and groups. Patch, clone, add or delete only what was asked
+       for, with dry_run=True first, and show the operator the result.
+    5. When something is locked, say what you need. Look for no other way.
+    6. Errors say whether something was changed ("ran"). After "ran: unknown" call
+       ma3_check_command first. Never blindly repeat a command.
 
     USUAL STEPS
     ma3_status -> ma3_get_sequence_overview -> ma3_get_cue_values -> a tool from rule 1 (large
@@ -83,7 +82,7 @@ mcp = StrictMCP(
     NOTATION
     - Fixtures: "1", "1 Thru 10 + 15", "Group 5 + Group 7". Use +, not a comma.
     - Presets: "4.1" is preset 1 in pool 4. Values are percent, times are seconds.
-    - sequence=0 is the one selected on this station. Results name the sequence they used.
+    - sequence=0 is the one selected on this station.
     - Cues track: a value stays until a later cue changes it. "tracks_into" lists the cues that
       also look different after an edit. cue_only=True keeps them as they are.
     """),
@@ -869,19 +868,22 @@ def ma3_undo_change(
     change_id: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True
 ) -> str:
     """
-    Put a cue back to how it was before one of your changes.
+    Take back one of your changes: to cues, sequences, recipes, groups, presets, positions, the patch.
 
-    Only what that change touched goes back: after a change of a time, the values stay as they
-    are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
+    Not possible for deleted fixtures. A clone can only be taken back while it is the last thing
+    done at this station. Changes to addresses and fixtures need MCP_SETUP again.
+
+    Only what that change touched goes back: after a change of a time, the values of a cue stay as
+    they are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
     again, see "taken_back". Stops when somebody changed the same things since then. "does"
     lists what it did. An undo is a change too, so it can be undone with its own change_id.
 
     Args:
         change_id: From the result of the change, or from ma3_get_change_log
         dry_run: Only tell what would be done
-        override: Go on although newer work on the cue is lost. Ask the operator first.
-        allow_live: Go on although a running sequence would change the stage now
-        backup: Copy the cue as it is now to the sequence "MCP Backup" first
+        override: Go on although newer work on the same thing is lost. Ask the operator first.
+        allow_live: Go on although the stage would change now
+        backup: For cues: copy the cue as it is now to the sequence "MCP Backup" first
     """
     return _show(_call("change.undo", changes=not dry_run, id=change_id, dry_run=dry_run, override=override,
                        allow_live=allow_live, backup=backup))

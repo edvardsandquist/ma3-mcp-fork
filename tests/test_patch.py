@@ -63,9 +63,10 @@ def test_universe(rig):
 
 @pytest.mark.parametrize("spec, fixtures", [
     ("1 Thru 3", [1, 2, 3]), ("3 Thru 1", [3, 2, 1]), ("Group 2", [101, 102, 103, 104]), ('Group "PARs" - Fixture 102', [101, 103, 104]),
-    ("104 Thru", [104, 201]), ("5 + 1", [5, 1]), ("Group 2 Thru 3", [101, 102, 103, 104, 201]),
+    ("Group 5", [3, 101, 1]), ("104 Thru", [104, 201]), ("5 + 1", [5, 1]), ("Group 2 Thru 3", [101, 102, 103, 104, 201]),
 ])
 def test_which_fixtures(rig, spec, fixtures):
+    rig.add_group(5, "Mixed", [3, 101, 1])  # a group keeps the order in which its fixtures were selected
     assert [r["fixture"] for r in call(server.ma3_get_patch, spec)["patched"]] == fixtures
 
 

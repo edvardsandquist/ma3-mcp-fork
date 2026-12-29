@@ -130,7 +130,7 @@ def test_the_undo_of_added_fixtures_stops_when_they_are_used(rig):
 
 def test_the_undo_of_added_fixtures_stops_when_somebody_changed_them(rig):
     change = add(2)["change_id"]
-    rig.fixture(302).patch = "9.001"
+    rig.fixture(302).patch = "3.017"  # it was 3.015, and as numbers they are almost the same
     e = error(server.ma3_undo_change, change)
     assert e.code == "changed" and "Address of fixture 302" in str(e), str(e)
     assert rig.fixture(301) and rig.fixture(302)

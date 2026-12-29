@@ -359,6 +359,6 @@ def look(console):
     """Everything that the tools of this area can change, to compare before and after."""
     recipes = {(s.no, c.no, p.no): (lines(console, s.no, c.no / 1000, p.no), cooked(console, s.no, c.no / 1000, p.no))
                for s in console.pool.Sequences._kids if s.no != 9900 for c in s.cues for p in c._kids if p._kids}
-    presets = [(p.no, q.no, q.name, [(ui, v.shown, repr(v.more), scope) for ui, (v, scope) in q.rows().items()])
+    presets = [(p.no, q.no, q.name, [(ui, v.shown, json.dumps(v.more, sort_keys=True), scope) for ui, (v, scope) in q.rows().items()])
                for p in console.pool.PresetPools._kids for q in p._kids]
     return recipes, presets
