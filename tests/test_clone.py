@@ -173,6 +173,7 @@ def test_another_type(show):
 # ---- the stage ------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_running_cue_stops_it(show):
     play(show, "Goto Sequence 1 Cue 1")
     before = everything(show)
@@ -185,6 +186,7 @@ def test_a_running_cue_stops_it(show):
     assert show.stage()[show.ui(11, "Dimmer")] == 80
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_preset_that_is_used_live_stops_it(show):
     from fake_ma3 import Value
     with show.lock:
@@ -195,6 +197,7 @@ def test_a_preset_that_is_used_live_stops_it(show):
     assert e.code == "would_change_stage" and "live programmer" in str(e)
 
 
+@pytest.mark.usefixtures("careful")
 def test_somebody_starts_the_sequence_meanwhile(show):
     show.before("SaveShow", lambda: show.operator.cmd("Goto Sequence 1 Cue 1"))
     e = error(server.ma3_clone, "1", "11")
@@ -239,6 +242,7 @@ def test_undo_says_when_it_cannot(show):
     assert e.code == "cannot_undo" and "tour_2026" in str(e) and r["saved"]["at"] in str(e) and everything(show) == now
 
 
+@pytest.mark.usefixtures("careful")
 def test_undo_does_not_change_the_stage(show):
     r = clone("1", "11", CUE)
     play(show, "Goto Sequence 1 Cue 1")
@@ -252,7 +256,6 @@ def test_the_plugin_is_ended_in_the_middle(show, impatient):
     assert error(server.ma3_clone, "1", "11").ran == "unknown"
     show.wait(lambda: not show.calls)
     show.call()
-    show.global_vars.data["MCP_SETUP"] = "yes"  # it does not outlast a start of the plugin
     change = call(server.ma3_get_change_log)["changes"][0]["id"]
     assert error(server.ma3_undo_change, change).code == "changed"
     call(server.ma3_undo_change, change, override=True)
@@ -308,6 +311,7 @@ def test_undo_stops_when_somebody_renamed_a_cue(show):
     assert show.sequence(1).cue(1).name != "Renamed"  # the trap
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_group_master(show):
     show._find("Group 1")._props["mode"] = "Positive"
     e = error(server.ma3_clone, "1", "11", "Group 1")

@@ -184,6 +184,7 @@ def test_a_cue_that_was_not_read(recipes):
     assert snapshot(recipes)[0] == before[0]
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_running_cue(recipes):
     play(recipes, "Goto Sequence 1 Cue 5")
     before = snapshot(recipes)

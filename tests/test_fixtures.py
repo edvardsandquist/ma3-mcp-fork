@@ -90,6 +90,7 @@ def test_a_dry_run_changes_nothing_and_needs_no_permission(console, name):
     before = everything(console)
     assert CHANGES[name](dry_run=True)["dry_run"] is True
     assert everything(console) == before and not change_log(console) and not console.sent("ShowData")
+    console.global_vars.data["MCP_SETUP"] = "no"
     e = error(CHANGES[name])
     assert (e.code, e.ran) == ("locked", "no"), str(e)
     assert everything(console) == before and not console.sent("ShowData")
@@ -112,7 +113,7 @@ def test_values_in_a_programmer_stop_it(rig, name):
     before = look(rig)
     more = {"override": True} if name == "delete" else {}
     e = error(CHANGES[name], **more)
-    assert e.code in ("programmer_in_use", "would_change_stage") and "LD" in str(e), str(e)
+    assert e.code == "programmer_in_use" and "LD" in str(e), str(e)
     assert look(rig) == before
     CHANGES[name](allow_live=True, **more)
     assert look(rig) != before

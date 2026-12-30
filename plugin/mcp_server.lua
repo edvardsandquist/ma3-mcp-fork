@@ -14,7 +14,7 @@ mcp_response.txt. Both files are in the exchange folder:
 Agents work as the user of the station where the plugin was started. Start it on one station
 only, logged in as a user with a profile of its own. Console commands at that station:
 
-  Plugin "MCP Server"                  start (agents may read and program)
+  Plugin "MCP Server"                  start (agents may do everything)
   Plugin "MCP Server" "stop"           stop
   Plugin "MCP Server" "status"         print the state
   Plugin "MCP Server" "macros=<n>"     store four macros for the modes at <n>
@@ -35,10 +35,10 @@ when other users have the profile of theirs. When nobody works as one of those u
 
   SetGlobalVariable "MCP_SHARED_PROFILE" "yes"
 
-Changes that reach the whole rig or the whole show (addresses, adding and deleting fixtures,
-cloning) need a second permission next to the mode. It ends when the plugin is started:
+The start of the plugin sets "full". Changes that reach the whole rig or the whole show (addresses,
+adding and deleting fixtures, cloning) can be locked on their own, until the next start:
 
-  SetGlobalVariable "MCP_SETUP" "yes"
+  SetGlobalVariable "MCP_SETUP" "no"
 
 Runs with Lua 5.4 and 5.5, written for grandMA3 2.5.
 Original plugin: https://github.com/Pahegi/ma3-mcp
@@ -46,7 +46,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 ================================================================================
 --]]
 
-local VERSION = "3.2.0"
+local VERSION = "3.3.0"
 local PROTOCOL = 2
 
 local POLL_SECONDS = 0.1        -- how often the command file is read
@@ -416,7 +416,7 @@ do
 end
 
 -- A second permission, for what reaches the whole rig or the whole show: addresses, the patch, cloning.
--- The mode counts as well. The operator gives it for the time of the setup, and never the agent.
+-- The mode counts as well. The start of the plugin gives it, and the operator can take it away, but never the agent.
 local Setup = {}
 do
     local VARIABLE = "MCP_SETUP"
@@ -430,15 +430,15 @@ do
     function Setup.require(ctx, what)
         ctx.setup = what or ctx.setup
         if Setup.allowed() then return end
-        fail("locked", "The operator has not unlocked changes to the whole rig, so " .. tostring(ctx.setup)
+        fail("locked", "The operator has locked changes to the whole rig, so " .. tostring(ctx.setup)
             .. " was not run. Only the person at the console can change this: SetGlobalVariable \"" .. VARIABLE .. "\" \"yes\".",
             { mode = Mode.get(), needs = "setup" })
     end
 
-    -- It never outlasts the start of the plugin: it is saved with the show file.
-    function Setup.reset()
-        if Setup.allowed() then pcall(function() SetVar(GlobalVars(), VARIABLE, "no") end) end
-        if Setup.allowed() then pcall(function() Cmd('SetGlobalVariable "' .. VARIABLE .. '" "no"') end) end
+    -- At the start of the plugin.
+    function Setup.unlock()
+        if not Setup.allowed() then pcall(function() SetVar(GlobalVars(), VARIABLE, "yes") end) end
+        if not Setup.allowed() then pcall(function() Cmd('SetGlobalVariable "' .. VARIABLE .. '" "yes"') end) end
     end
 end
 
@@ -3010,8 +3010,34 @@ do
 
     function Stage.stopIfLive(effect)
         if effect then
-            fail("would_change_stage", effect .. ". This would change the stage output now, so it was not done. "
-                .. "Wait until the sequence is elsewhere, or pass allow_live=True if the operator agrees.")
+            fail("would_change_stage", effect .. ". This would change the stage output now, so it was not done, as allow_live=False asks for.")
+        end
+    end
+
+    -- The operator goes on working while agents edit, so what an edit changes on stage does not stop it. The
+    -- answer tells it once.
+    function Stage.permit(ctx, effect, allowLive)
+        if not allowLive then return Stage.stopIfLive(effect) end
+        if effect and not ctx.toldLive then
+            ctx.toldLive = true
+            ctx:warn("The operator can see something of this on stage now. " .. effect .. ".")
+        end
+    end
+
+    -- Why cue k cannot be deleted now, as a sentence, or nil: a sequence is in it.
+    function Stage.holds(ctx, seq, k, quick)
+        for i, s in ipairs(sharing(ctx, seq)) do
+            local playing, current = Seq.playing(ctx, s, quick or i > 1)
+            if playing and not current then return nameOf(seq, s) .. " is running, and its current cue cannot be read" end
+            if playing and current == k then return nameOf(seq, s) .. " is running in cue " .. cueText(k) .. ", which is the cue that would be taken away" end
+        end
+        return nil
+    end
+
+    -- For what would take away the cue or the sequence that the operator is in. Nobody can allow that.
+    function Stage.keep(held)
+        if held then
+            fail("would_change_stage", held .. ". Nothing was changed. Do the rest of the work first, and this when the sequence is in another cue or off.")
         end
     end
 
@@ -3045,7 +3071,7 @@ do
     function Stage.ready(ctx, seq, watched, effect, allowLive, last)
         for _ = 1, 5 do
             local at, before = position(ctx, seq), ctx.total
-            if effect and not allowLive then Stage.stopIfLive(effect()) end
+            if effect and not (allowLive and ctx.toldLive) then Stage.permit(ctx, effect(), allowLive) end
             local short = ctx.total - before <= ONE_LOOK
             local still = ctx:hold(function()
                 if not seq.h and Seq.find(ctx, seq.no) then
@@ -6065,7 +6091,7 @@ operation("cue.store", "program", "storing", function(ctx, a)
         return out
     end
     if hidden then fail("conflict", hidden) end
-    if not a.allow_live then Stage.stopIfLive(effect) end
+    Stage.permit(ctx, effect, a.allow_live)
 
     ctx:openUndo("MCP: store cue " .. cueText(k))
     if a.backup ~= false then item.backup = Backup.copy(ctx, seq, k, item.snap) end
@@ -6535,13 +6561,15 @@ operation("cue.delete", "program", "deleting", function(ctx, a)
     local book = Book.with(Book.open(ctx, seq), k, pageOf(k, snap))
     local function effect(quick) return Stage.effect(ctx, seq, steps, { quick = quick }) end
     local after, out = Book.apply(ctx, book, steps[1]), sequenceHead(seq)
+    local held = Stage.holds(ctx, seq, k)
     out.cue, out.name, out.values, out.tracks_into = cueText(k), snap.props.name, snap.count, Book.later(ctx, book, after, k)
     if a.dry_run then
         foreseeBreaks(ctx, book, after, k, out.tracks_into)
-        out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effect()
+        out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or held, effect()
         return out
     end
-    if not a.allow_live then Stage.stopIfLive(effect()) end
+    Stage.keep(held)
+    Stage.permit(ctx, effect(), a.allow_live)
 
     ctx:openUndo("MCP: delete cue " .. cueText(k))
     local target = { k = k, part = 0, action = "delete", before = Cue.record(snap), read = known or nil }
@@ -6555,7 +6583,7 @@ operation("cue.delete", "program", "deleting", function(ctx, a)
         watched[#watched + 1] = b
         book = Book.with(book, b.k, pageOf(b.k, b.snap))
     end
-    local was = Stage.ready(ctx, seq, watched, effect, a.allow_live)
+    local was = Stage.ready(ctx, seq, watched, effect, a.allow_live, function() Stage.keep(Stage.holds(ctx, seq, k, true)) end)
     Log.begin(ctx, entry, behind)
     local ok, err = pcall(deleteCue, ctx, seq, k)
     ctx.cleaning = true -- only the log and the answer are missing
@@ -6839,12 +6867,12 @@ local function doUndo(ctx, seq, step, touched, allowLive)
         snap = h and Cue.snapshot(ctx, h) or nil
         return snap
     end
-    local function watched(command)
-        local now = changeValues(ctx, seq, k, snap, step.onlyProps and "props" or nil, undoSteps(ctx, step, snap), touched, allowLive, command)
+    local function watched(command, last)
+        local now = changeValues(ctx, seq, k, snap, step.onlyProps and "props" or nil, undoSteps(ctx, step, snap), touched, allowLive, command, last)
         was = was or now -- where it was before the first command
     end
     if step.delete then
-        watched(function() deleteCue(ctx, seq, k) end)
+        watched(function() deleteCue(ctx, seq, k) end, function() Stage.keep(Stage.holds(ctx, seq, k, true)) end)
         return nil, was
     end
     if #step.does == 0 then return snap, nil end
@@ -7177,6 +7205,7 @@ operation("change.undo", "program", "the undo", function(ctx, a)
         for _, s in ipairs(undoSteps(ctx, step, step.snap)) do steps[#steps + 1] = s end
     end
     local effect = #steps > 0 and Stage.effect(ctx, seq, steps) or nil
+    local held = #steps > 0 and step.delete and Stage.holds(ctx, seq, step.k) or nil
     local out, before = sequenceHead(seq), Book.open(ctx, seq)
     out.summary, out.does = change.summary, Json.array({})
     for _, does in ipairs(step.does) do table.insert(out.does, does) end
@@ -7203,11 +7232,12 @@ operation("change.undo", "program", "the undo", function(ctx, a)
         out.tracks_into = Book.later(ctx, before, after, t.k)
         foreseeBreaks(ctx, before, after, t.k, out.tracks_into)
         out.would_take_back = #back > 0 and back or nil
-        out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or nil, effect
+        out.dry_run, out.would_stop, out.live_effect = true, problem and problem.message or held, effect
         return out
     end
     if problem then fail(problem.code, problem.message) end
-    if not a.allow_live then Stage.stopIfLive(effect) end
+    Stage.keep(held)
+    Stage.permit(ctx, effect, a.allow_live)
     -- This one needs Preview. Find out now whether that works, not when half of the undo is done.
     if step.source == "nothing" then Preview.run(ctx, "preparing the undo", function() end) end
 
@@ -8369,7 +8399,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
         if problem and not a.dry_run then fail("occupied", problem) end
         if before then tellBackups(ctx, item, use) end
         local effect = before and onStage(ctx, item, use, true) or nil
-        if not a.dry_run and not a.allow_live then Stage.stopIfLive(effect) end
+        if not a.dry_run then Stage.permit(ctx, effect, a.allow_live) end
         return before, use, problem, effect
     end
 
@@ -8785,7 +8815,7 @@ do (function() -- a function of its own, because Lua allows only 200 local varia
                 used_in = effect and usedIn(use) or nil }
         end
         if problem then fail(blocked and "cannot_undo" or interrupted and "interrupted" or "changed", problem) end
-        if not a.allow_live then Stage.stopIfLive(effect) end
+        Stage.permit(ctx, effect, a.allow_live)
         ctx.summary = entry.summary
         local id = change(ctx, item, now, entry, run, entry.backup and use)
         return { undone = c.id, summary = c.summary, does = Json.array({ does }), change_id = id }
@@ -9008,7 +9038,7 @@ do
     --          goes into the answer
     local function edit(ctx, a, seq, k, part, snap, known, what, run)
         local steps = { { k = k, touches = true, trigger = not snap and Edit.triggerAfter(seq, k) or nil } }
-        if not a.allow_live then Stage.stopIfLive(Stage.effect(ctx, seq, steps)) end
+        Stage.permit(ctx, Stage.effect(ctx, seq, steps), a.allow_live)
         ctx:openUndo("MCP: recipe in cue " .. cueText(k))
         local backup = a.backup ~= false and Backup.copy(ctx, seq, k, snap, true) or nil
         local draft = Backup.ready(ctx)
@@ -9660,13 +9690,6 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
             .. (#out == 1 and "the real fixture would turn" or "the real fixtures would turn")
     end
 
-    local function stopIfAimed(effect)
-        if effect then
-            fail("would_change_stage", effect .. ". This would change the stage output now, so it was not done. "
-                .. "Wait until those values are gone, or pass allow_live=True if the operator agrees.")
-        end
-    end
-
     -- Sends what is needed and reads it back: one step for Oops, one line in the change log.
     --   items: list of { address =, h =, to = { x =, y =, z =, turn = } }, with only what changes
     local PROPERTIES = { { "x", "PosX" }, { "y", "PosY" }, { "z", "PosZ" }, { "turn", "RotDirect" } }
@@ -9782,12 +9805,12 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
         local effect, open = effectOf(ctx, set), Thing.patchOpen()
         if a.dry_run then
             out.dry_run, out.summary, out.would_stop = true, summary, open
-            if effect and a.allow_live then ctx:warn(effect .. ".") else out.would_stop = open or effect end
+            if a.allow_live then out.live_effect = effect else out.would_stop = open or effect end
             return out
         end
         if open then fail("busy", open) end
-        if not a.allow_live then stopIfAimed(effect) end
-        out.change_id = move(ctx, summary, items, nil, function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end)
+        Stage.permit(ctx, effect, a.allow_live)
+        out.change_id = move(ctx, summary, items, nil, function() if not a.allow_live then Stage.stopIfLive(effectOf(ctx, set)) end end)
         for i, item in ipairs(items) do row(i, item.was, placeOf(item.h)) end
         return out
     end
@@ -9812,14 +9835,14 @@ do (function() -- a function of its own: this file has almost 200 locals, and th
         end
         local problem = #newer > 0 and "Somebody changed the same things since then: " .. table.concat(newer, "; ")
             .. ". Nothing was undone. To lose the newer values, use override=True." or nil
-        local effect, open = not a.allow_live and effectOf(ctx, set) or nil, Thing.patchOpen()
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = open or not a.override and problem or effect } end
+        local effect, open = effectOf(ctx, set), Thing.patchOpen()
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = open or not a.override and problem or not a.allow_live and effect or nil, live_effect = effect } end
         if open then fail("busy", open) end
         if problem and not a.override then fail("changed", problem) end
         if #items == 0 then Thing.nothingLeft(problem) end
-        stopIfAimed(effect)
+        Stage.permit(ctx, effect, a.allow_live)
         return { undone = change.id, summary = change.summary, does = does, change_id = move(ctx, undoneText(change.summary), items, change.id,
-            function() if not a.allow_live then stopIfAimed(effectOf(ctx, set)) end end) }
+            function() if not a.allow_live then Stage.stopIfLive(effectOf(ctx, set)) end end) }
     end
 
     operation("pos.get", "read", "the query", function(ctx, a)
@@ -10377,7 +10400,7 @@ do
                 local names = {}
                 for i, label in ipairs(live) do if i <= 20 then names[i] = tostring(label) end end
                 stop[#stop + 1] = { "would_change_stage", "A cue or a programmer is controlling these fixtures now, and they can jump or go dark: " .. table.concat(names, ", ")
-                    .. (#live > 20 and " and " .. #live - 20 .. " more" or "") .. ". Nothing was changed. Wait until they are off, or pass allow_live=True if the operator agrees.", live = true }
+                    .. (#live > 20 and " and " .. #live - 20 .. " more" or "") .. ". Nothing was changed, as allow_live=False asks for.", live = true }
             end
             local function stops(s) return s.always or (s.live and not a.allow_live) or (not s.live and not a.override) end
 
@@ -11253,16 +11276,15 @@ do
             for i, fid in ipairs(ids) do local f = all.byId[fid] list[i] = { fid = fid, name = f.name, type = f.type, address = f.address ~= "" and f.address or nil } end
             problem = text and "These fixtures are used: " .. text .. ". All of that is lost for them. " .. Rig.NO_WAY_BACK .. " Ask the operator, then use override=True." or nil
             live = Rig.values(ctx)
-            if uses.live then live = "Something is on stage from these fixtures now, or a running sequence holds them" .. (live and ". " .. live or "") end
         end
         look()
         if a.dry_run then
             return { dry_run = true, would_delete = list, used_by = text and uses or nil,
-                would_stop = not a.override and problem or not a.allow_live and live and live .. ". allow_live=True goes on." or nil }
+                would_stop = not a.override and problem or not a.allow_live and live or nil }
         end
         local function stop()
             if problem and not a.override then fail("in_use", problem .. " Nothing was changed.", { result = { used_by = uses } }) end
-            if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was changed. allow_live=True goes on.") end
+            if live and not a.allow_live then fail("programmer_in_use", live .. ", or go on with allow_live=True. Nothing was changed.") end
         end
         stop()
         local show = Rig.save(ctx, a)
@@ -11306,11 +11328,10 @@ do
         if text then newer[#newer + 1] = "the fixtures are used by now: " .. text end
         local problem = #newer > 0 and "Since then: " .. table.concat(newer, "; ") .. ". Nothing was undone. To delete them anyway, use override=True." or nil
         local live = Rig.values(ctx)
-        if uses.live then live = "Something is on stage from these fixtures now" end
         local does = Json.array({ "delete fixture " .. table.concat(ids, ", ") })
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, used_by = text and uses or nil, would_stop = not a.override and problem or not a.allow_live and live or nil } end
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, used_by = text and uses or nil, would_stop = not a.override and problem or not a.override and live or nil } end
         if problem and not a.override then fail("changed", problem) end
-        if live and not a.allow_live then fail("would_change_stage", live .. ". Nothing was undone. allow_live=True goes on.") end
+        if live and not a.override then fail("programmer_in_use", live .. ", or go on with override=True. Nothing was undone.") end
         local show = problem and Rig.save(ctx, a) or nil
         local id = Rig.delete(ctx, ids, undoneText(change.summary), { undo_of = change.id, plan = not problem and #ids == #change.plan.fixtures and change.plan or nil, saved_show = show, inside = uses.inside })
         return { undone = change.id, summary = change.summary, does = does, saved_show = show, change_id = id }
@@ -11330,8 +11351,8 @@ do
             return p
         end
         local new, values, does = make(), Rig.values(ctx), Json.array({ "add the fixtures again" })
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
-        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and values or nil } end
+        if values and not a.override then fail("programmer_in_use", values .. ", or go on with override=True. Nothing was changed.") end
         local id = Rig.add(ctx, new, make, { undo_of = change.id })
         return { undone = change.id, summary = change.summary, does = does, change_id = id }
     end
@@ -11346,9 +11367,9 @@ do
         end
         problem = (problem or #change.items == 0 and "It is not known what was imported") and (problem or "It is not known what was imported") .. ", so nothing was undone." or nil
         local values, does = Rig.values(ctx), Json.array({ "delete the fixture type" })
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem or not a.allow_live and values or nil } end
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = problem or not a.override and values or nil } end
         if problem then fail("changed", problem) end
-        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        if values and not a.override then fail("programmer_in_use", values .. ", or go on with override=True. Nothing was changed.") end
         local entry = { kind = "types_deleted", undo_of = change.id, file = change.file, summary = undoneText(change.summary), setup = true }
         local _, id = Thing.change(ctx, entry, function()
             ctx:hold(function()
@@ -11370,8 +11391,8 @@ do
     Thing.undo.types_deleted = function(ctx, change, a)
         if not a.dry_run then Rig.start(ctx, "importing a fixture type") end
         local values, does = Rig.values(ctx), Json.array({ "import " .. change.file .. " again" })
-        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.allow_live and values or nil } end
-        if values and not a.allow_live then fail("programmer_in_use", values .. ", or go on with allow_live=True. Nothing was changed.") end
+        if a.dry_run then return { dry_run = true, summary = change.summary, does = does, would_stop = not a.override and values or nil } end
+        if values and not a.override then fail("programmer_in_use", values .. ", or go on with override=True. Nothing was changed.") end
         local id = Rig.bring(ctx, change.file, { undo_of = change.id, summary = undoneText(change.summary) })
         return { undone = change.id, summary = change.summary, does = does, change_id = id }
     end
@@ -11519,51 +11540,101 @@ do (function() -- in a function of its own, because one function can only have 2
         return ctx.sharing[seq.no]
     end
 
-    -- What these steps would do to the stage now, as a sentence, or nil. Second result: whether nobody may allow
-    -- it: the running cue would be taken away.
-    local function effectOf(ctx, seq, steps, quick)
-        for i, s in ipairs(sharing(ctx, seq)) do
-            local playing, current = Seq.playing(ctx, s, quick or i > 1)
-            if playing then
-                local head = "Sequence " .. s.no .. (i > 1 and ", which has the same cues as sequence " .. seq.no .. "," or "") .. " is running"
-                if not current then return head .. ", and its current cue cannot be read" end
-                head = head .. " in cue " .. cueText(current)
-                local before = Book.open(ctx, s)
-                local after, channels, planned = before, reachOf(ctx, s, before, steps), {}
-                for j, step in ipairs(steps) do
-                    local at, replaced = follow(steps, current, j)
-                    if not at or replaced then return head .. ", which is the cue that would be taken away", true end
-                    after = apply(after, step)
-                    local n = differ(ctx, before, current, after, at, channels)
-                    if n == 0 and before.wraps and before.tracks and not before.first then
-                        n = differ(ctx, before, current, after, at, channels, { round = true })
-                    end
-                    if n > 0 then return head .. ", where this would change " .. n .. (n == 1 and " value" or " values") .. " by tracking" end
-                    if step.out then planned[step.out] = false end
-                    if step.into then planned[step.into] = { type = step.snap.props.trigger_type or "Go", time = step.snap.props.trigger_time or 0 } end
-                end
-                local now, new = Seq.goesOn(s, current), Seq.goesOn(s, follow(steps, current), planned)
-                local same = not now and not new
-                if now and new then
-                    local k = now.k
-                    if k ~= Seq.OFF then k = follow(steps, k) end
-                    same = k == new.k and lower(now.type) == lower(new.type) and Obj.sameTime(now.time, new.time)
-                end
-                if not same then
-                    local function name(c) return not c and "nothing" or c.k == Seq.OFF and "the OffCue" or "cue " .. cueText(c.k)
-                        .. (lower(c.type) ~= "go" and " (trigger " .. c.type .. ")" or "") end
-                    return head .. ", and " .. name(new) .. " would be the next to play instead of " .. name(now)
-                end
+    -- Whether one of these steps takes cue k from its number.
+    local function leaves(steps, k)
+        for _, s in ipairs(steps) do if s.out == k then return true end end
+        return false
+    end
+
+    -- Whether these steps only give cues other numbers, in the same order. Then no cue looks different, and it does
+    -- not matter in which one a sequence is. A tracking distance can name a number, so with one it does.
+    local function onlyNumbers(ctx, seq, steps)
+        local last = -1
+        for _, s in ipairs(steps) do if not (s.out and s.into) then return false end end
+        for _, c in ipairs(Seq.cues(seq)) do
+            local k, replaced = follow(steps, c.k)
+            if not k or replaced or k <= last then return false end
+            last = k
+            for _, p in ipairs(Cue.parts(c.h)) do if Cue.flag(p.h, "TrackingDistance") ~= nil then return false end end
+            ctx:work(4)
+        end
+        return true
+    end
+
+    -- The running cues that leave their number, as a text to compare.
+    local function standing(ctx, seq, steps)
+        local out = {}
+        for _, s in ipairs(sharing(ctx, seq)) do
+            local playing, current = Seq.playing(ctx, s, true)
+            if playing and (not current or leaves(steps, current)) then out[#out + 1] = s.no .. ":" .. tostring(current) end
+        end
+        return table.concat(out, ",")
+    end
+
+    -- What these steps would do to the stage now while sequence s runs, as a sentence, or nil. Second result: whether
+    -- nobody may allow it, because the running cue would be taken away or get another place. New numbers in
+    -- the same order do nothing.
+    local function effectOn(ctx, seq, s, i, steps, quick)
+        local playing, current = Seq.playing(ctx, s, quick or i > 1)
+        if not playing then return nil end
+        local head = "Sequence " .. s.no .. (i > 1 and ", which has the same cues as sequence " .. seq.no .. "," or "") .. " is running"
+        if not current then
+            local any = false
+            for _, step in ipairs(steps) do any = any or step.out ~= nil end
+            return head .. ", and its current cue cannot be read", any
+        end
+        head = head .. " in cue " .. cueText(current)
+        local mine, before = leaves(steps, current), Book.open(ctx, s)
+        local after, channels, planned = before, reachOf(ctx, s, before, steps), {}
+        for j, step in ipairs(steps) do
+            local at, replaced = follow(steps, current, j)
+            if not at or replaced then return head .. ", which is the cue that would be taken away", true end
+            after = apply(after, step)
+            local n = differ(ctx, before, current, after, at, channels)
+            if n == 0 and before.wraps and before.tracks and not before.first then
+                n = differ(ctx, before, current, after, at, channels, { round = true })
             end
+            if n > 0 then return head .. ", where this would change " .. n .. (n == 1 and " value" or " values") .. " by tracking", mine end
+            if step.out then planned[step.out] = false end
+            if step.into then planned[step.into] = { type = step.snap.props.trigger_type or "Go", time = step.snap.props.trigger_time or 0 } end
+        end
+        local now, new = Seq.goesOn(s, current), Seq.goesOn(s, follow(steps, current), planned)
+        local same = not now and not new
+        if now and new then
+            local k = now.k
+            if k ~= Seq.OFF then k = follow(steps, k) end
+            same = k == new.k and lower(now.type) == lower(new.type) and Obj.sameTime(now.time, new.time)
+        end
+        if not same then
+            local function name(c) return not c and "nothing" or c.k == Seq.OFF and "the OffCue" or "cue " .. cueText(c.k)
+                .. (lower(c.type) ~= "go" and " (trigger " .. c.type .. ")" or "") end
+            return head .. ", and " .. name(new) .. " would be the next to play instead of " .. name(now), mine
         end
         return nil
     end
 
-    local function stopIfLive(effect, never, allowLive)
-        if effect and never then
-            fail("would_change_stage", effect .. ". Nothing was changed. Do it when the sequence is in another cue or off. allow_live does not help here.")
+    -- The same for all sequences with these cues.
+    local function effectOf(ctx, seq, steps, quick)
+        local first
+        for i, s in ipairs(sharing(ctx, seq)) do
+            local text, never = effectOn(ctx, seq, s, i, steps, quick)
+            if never then return text, true end
+            first = first or text
         end
-        if not allowLive then Stage.stopIfLive(effect) end
+        return first
+    end
+
+    local function stopIfLive(ctx, effect, never, allowLive)
+        if never then Stage.keep(effect) end
+        Stage.permit(ctx, effect, allowLive)
+    end
+
+    -- For the last look, see Stage.ready: the operator can have gone into one of these cues since "was".
+    local function stillStanding(ctx, seq, steps, was)
+        if standing(ctx, seq, steps) ~= was then
+            fail("changed", "Sequence " .. seq.no .. " went on just now, while I was looking whether it is in one of these cues. Nothing more was changed. Try again.",
+                { retry_safe = true })
+        end
     end
 
     -- Tells about tracking distances that name a cue number, when these steps change what that means.
@@ -11671,14 +11742,15 @@ do (function() -- in a function of its own, because one function can only have 2
             if s.out then watched[#watched + 1] = { k = m.k, snap = m.snap, what = #moves > 20 and "props" or nil } end
         end
         local function effect(quick) return effectOf(ctx, seq, steps, quick) end
+        local numbers, at = onlyNumbers(ctx, seq, steps), standing(ctx, seq, steps)
         local text, never = effect()
-        stopIfLive(text, never, more.allow_live)
+        stopIfLive(ctx, text, never, more.allow_live)
         ctx:openUndo("MCP: " .. tostring(more.summary):sub(1, 60))
         local was = Stage.ready(ctx, seq, watched, function(quick)
             local now, cannot = effect(quick)
-            stopIfLive(now, cannot, more.allow_live)
+            stopIfLive(ctx, now, cannot, more.allow_live)
             return nil
-        end, false)
+        end, more.allow_live, more.allow_live and not numbers and function() stillStanding(ctx, seq, steps, at) end)
         Log.begin(ctx, entry)
         local ok, err = pcall(function()
             ctx:atOnce(function() for _, m in ipairs(moves) do moveOne(ctx, m) end end)
@@ -11835,7 +11907,8 @@ do (function() -- in a function of its own, because one function can only have 2
             out.dry_run, out.would_stop, out.live_effect = true, problem, effectOf(ctx, seq, steps)
             return out
         end
-        stopIfLive(effectOf(ctx, seq, steps), select(2, effectOf(ctx, seq, steps, true)), a.allow_live)
+        local text, never = effectOf(ctx, seq, steps)
+        stopIfLive(ctx, text, never, a.allow_live)
         local away, free
         local entry = { kind = "order", sequence = seq.no, items = Json.array({}), summary = "Copied " .. (#cues == 1 and "cue " .. cueText(cues[1].k)
             or #cues .. " cues (" .. cueText(cues[1].k) .. " to " .. cueText(cues[#cues].k) .. ")") .. (from.no ~= seq.no and " of sequence " .. from.no or "")
@@ -11847,11 +11920,16 @@ do (function() -- in a function of its own, because one function can only have 2
             for _, item in ipairs(items) do
                 local rest = {}
                 for j = at, #steps do rest[#rest + 1] = steps[j] end
+                local was = standing(ctx, seq, rest)
+                Stage.keep(item.old and Stage.holds(ctx, seq, item.to))
                 Stage.ready(ctx, seq, { { k = item.to, snap = item.old } }, function(quick)
-                    local text, never = effectOf(ctx, seq, rest, quick)
-                    stopIfLive(text, never, a.allow_live)
+                    local now, cannot = effectOf(ctx, seq, rest, quick)
+                    stopIfLive(ctx, now, cannot, a.allow_live)
                     return nil
-                end, false, function() Cue.unchanged(ctx, from, item.k, item.snap) end)
+                end, a.allow_live, function()
+                    Cue.unchanged(ctx, from, item.k, item.snap)
+                    if a.allow_live then stillStanding(ctx, seq, rest, was) end
+                end)
                 if not begun then Log.begin(ctx, entry) begun = true end
                 local note = { act = "copy", from_sequence = from.no, from = item.k, to_sequence = seq.no, to = item.to, print = item.snap.print }
                 ctx:atOnce(function()
@@ -12249,7 +12327,7 @@ do (function() -- in a function of its own, because one function can only have 2
             return out
         end
         if next(changes) == nil then out.unchanged = true return out end
-        if not a.allow_live then Stage.stopIfLive(text) end
+        Stage.permit(ctx, text, a.allow_live)
         local _, id = Thing.setAll(ctx, "Set " .. table.concat(out.set, ", ") .. " of sequence " .. seq.no,
             { { address = "Sequence " .. seq.no, h = seq.h, values = changes } }, { kind = "sequence_settings" })
         out.sequence_name, out.settings, out.change_id = Obj.name(seq.h), settingsOf(seq.h), id
@@ -12266,7 +12344,7 @@ do (function() -- in a function of its own, because one function can only have 2
             if was and was ~= Obj.text(seq.h, setting[1]) then values[setting[1]], quiet = was, quiet and setting.quiet or false end
         end
         local text, later = effectOfSettings(ctx, seq, values, not quiet)
-        if not a.dry_run and not a.allow_live then Stage.stopIfLive(text) end
+        if not a.dry_run then Stage.permit(ctx, text, a.allow_live) end
         local out = Thing.undo.props(ctx, change, a)
         out.tracks_into = later
         if a.dry_run then out.live_effect = text end
@@ -12297,11 +12375,11 @@ do (function() -- in a function of its own, because one function can only have 2
         out.named_in_commands = mentions(ctx, seq)
         local live = Seq.playing(ctx, seq) and "Sequence " .. seq.no .. " is running, and deleting it switches it off" or nil
         if a.dry_run then
-            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem and problem.message or nil, live
+            out.dry_run, out.would_stop, out.live_effect = true, not a.override and problem and problem.message or live, live
             return out
         end
         if problem and not a.override then fail(problem.code, problem.message) end
-        if not a.allow_live then Stage.stopIfLive(live) end
+        Stage.keep(live)
         local free
         for no = BACKUP_SEQUENCE_FIRST, BACKUP_SEQUENCE_LAST do if not Seq.find(ctx, no) then free = no break end end
         if not free then
@@ -12315,7 +12393,7 @@ do (function() -- in a function of its own, because one function can only have 2
             entry.backup = { sequence = free, print = copied }
             ctx:hold(function()
                 if not Obj.alive(seq.h) or Seq.find(ctx, seq.no) == nil then fail("changed", "Somebody deleted sequence " .. seq.no .. " just now.") end
-                if not a.allow_live then Stage.stopIfLive(Seq.runs(seq.h) and "Sequence " .. seq.no .. " was started just now" or nil) end
+                Stage.keep(Seq.runs(seq.h) and "Sequence " .. seq.no .. " was started just now" or nil)
                 if #cues ~= #Seq.cues(seq) then fail("changed", "Somebody changed sequence " .. seq.no .. " just now. It was not deleted.") end
                 for _, c in ipairs(cues) do Cue.unchanged(ctx, seq, c.k, c.snap, #cues > 20 and "props" or nil) end
                 ctx:cmd("Delete Sequence " .. seq.no .. " /NoConfirmation", true)
@@ -13164,7 +13242,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
         local effect = c.changes > 0 and onStage(ctx, c.boxes, wantOf, true) or nil
         if a.dry_run then
             out.dry_run, out.would_stop = true, not a.override and loss or nil
-            out.stage = effect and effect .. ". It needs allow_live=True, or the sequence has to be elsewhere." or nil
+            out.stage = effect
             out.needs_setup = not Setup.allowed() or nil
             return out
         end
@@ -13173,7 +13251,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
             return out
         end
         if loss and not a.override then fail("would_overwrite", loss .. " Nothing was changed. dry_run=True shows where.") end
-        if not a.allow_live then Stage.stopIfLive(effect) end
+        Stage.permit(ctx, effect, a.allow_live)
         for _, box in ipairs(c.boxes) do
             if box.want and next(box.want) ~= nil and (Obj.locked(box.h) or box.cue and (Obj.locked(box.cue) or Obj.locked(box.seq.h))) then
                 fail("object_locked", box.key .. " is locked at the console. Nothing was changed.")
@@ -13235,7 +13313,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
                     local at = positions(ctx)
                     if not a.allow_live then Stage.stopIfLive(onStage(ctx, c.boxes, wantOf, true)) end
                     if ctx:hold(function()
-                        if positions(ctx) ~= at then return false end
+                        if not a.allow_live and positions(ctx) ~= at then return false end
                         for _, command in ipairs(commands) do ctx:cmd(command, true) end
                         return true
                     end) then return end
@@ -13316,7 +13394,7 @@ local function cloning() -- a function has 200 local names of its own, and the f
             return { dry_run = true, summary = summary, does = Json.array({ does }), would_stop = not a.override and problem or nil, stage = effect }
         end
         if problem and not a.override then fail("changed", problem) end
-        if not a.allow_live then Stage.stopIfLive(effect) end
+        Stage.permit(ctx, effect, a.allow_live)
         local entry = { kind = "clone", summary = undoneText(summary), undo_of = change.id, undid = true, args = change.args, saved = change.saved }
         local left = {}
         Log.begin(ctx, entry)
@@ -13501,10 +13579,10 @@ local function start(override)
         log("cannot write " .. Files.response .. ". Not started.")
         return
     end
-    -- "full" is never taken over from the last time: it is saved with the show file.
-    local stored = Mode.stored()
-    if not stored or stored == "full" then Mode.set("program") end
-    Setup.reset()
+    -- The plugin only runs while somebody programs, so starting it is the permission for everything. Agents cannot
+    -- start it, and the operator can lower the mode at any time.
+    if Mode.stored() ~= "full" then Mode.set("full") end
+    Setup.unlock()
 
     local user = Station.user()
     if user ~= G.user then G.lease, G.ours = nil, nil end -- those were about another programmer

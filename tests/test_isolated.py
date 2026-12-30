@@ -739,10 +739,10 @@ def test_the_operator_can_allow_a_shared_profile(shared):
                                      'SetGlobalVariable "MCP_SETUP" "yes"'])
 def test_the_agent_cannot_allow_it_itself(shared, command):
     """The error message contains the command, so an agent with full access could be tempted."""
-    shared.global_vars.data["MCP_MODE"] = "full"
+    shared.global_vars.data["MCP_SETUP"] = "no"
     e = error(server.ma3_command, command)
     assert (e.code, e.ran) == ("locked", "no") and "Ask them" in str(e)
-    assert not {"MCP_SHARED_PROFILE", "MCP_SETUP"} & set(shared.global_vars.data)
+    assert "MCP_SHARED_PROFILE" not in shared.global_vars.data and shared.global_vars.data["MCP_SETUP"] == "no"
 
 
 # ---- batches that stop ----------------------------------------------------------------------------

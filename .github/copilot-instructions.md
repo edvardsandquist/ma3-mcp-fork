@@ -24,6 +24,9 @@ Structure, setup and the files that server and plugin exchange are described in 
   simulated show: groups and presets are those of `area_groups.py`, the patch is the one of `area_fixtures.py`.
 - A Lua function can have 200 local variables, and the main one of the plugin is close to that. So each area is a function of
   its own.
+- **The operator works at the same time.** Whatever they do with the playback must not stop an edit: no loops that wait
+  for a sequence to stand still, unless `allow_live=False` asks for that. `tests/test_alongside.py` runs the edits while the
+  sequence is in another cue in every frame. A new edit gets a line there.
 - The plugin has to load with Lua 5.4 and 5.5: `MA3_LUA=5.4 poetry run pytest`.
 
 ## How an edit is checked
@@ -38,8 +41,9 @@ In `plugin/mcp_server.lua`, in the order in which an edit goes through them:
 3. **`Preview.run`** builds the look in Preview, and cleans up whatever happens. Before that it writes a note to
    `mcp_state.json`, for `ma3_recover`.
 4. **`Stage.ready`** is the last look before every command that changes a cue: is everything still as this request knows
-   it, and would the command change the stage now? The console waits from there on, so the command has to follow without a
-   pause. Otherwise the operator could still get in between.
+   it? The console waits from there on, so the command has to follow without a pause. Otherwise the operator could still
+   get in between. What the command changes on stage is only told (`Stage.permit`), and stops it with `allow_live=False`.
+   `Stage.keep` always stops: for what takes away the cue that a sequence is in.
 5. **`Edit.verify`** reads the cue back. `withoutOthers` keeps what somebody else did in the same moment out of the change
    log, so that an undo does not throw it away.
 
@@ -48,11 +52,11 @@ a list of steps, and `Book.apply` returns the sequence after one of them, togeth
 writes into the next cue, and a tracking break gets the old values. `Book.differences` and `Book.later` compare how the cues
 look before and after. The rules for this are in [What MA3 writes by itself](#what-ma3-writes-by-itself).
 
-A start of the sequence shows up a frame or two after the command. So a store in the same frame cannot be stopped, and
+A start of the sequence shows up a frame or two after the command. So a store in the same frame cannot take it into account, and
 **`Stage.moved`** looks again afterwards and tells it.
 
 An **undo** is planned first (`planUndo`), then judged like an edit with all of its steps, and done one command after the
-other (`doUndo`). No state in between may change the stage either. Then `takeBack` takes out what MA3 had written into other
+other (`doUndo`). Then `takeBack` takes out what MA3 had written into other
 cues because of the change. An undo of that undo puts it in again (`planBack`).
 
 ## Traps

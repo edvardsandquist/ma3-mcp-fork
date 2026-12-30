@@ -8,24 +8,27 @@ really stored, and stops before it gets in the way of the operator.
 
 > ⚠️ **Not tried in a session with several stations yet, and not with real DMX output.** It was tested on grandMA3 onPC 2.5.1, with an operator and an
 > agent as two users of one station. Do the [live check](#check-it-on-your-console-first) on a rig that nobody needs
-> before you use it in a show. Use it at your own risk.
+> before you program a real show with it. It is made for programming, not for running a show: start the plugin when you
+> program, and stop it after that. Use it at your own risk.
 
 ## How the show is protected
 
 | What could go wrong | What happens |
 |---|---|
 | An edit is visible on stage | Cues are built in Preview, which has a programmer without output. The live programmer is not used. |
-| The agent starts something | Playback, faders and raw commands are locked until you [unlock them at the console](#at-the-console). The plugin enforces this, not the agent. |
+| The agent starts something | It is told to run playback and move faders only when you ask for it. You can also [lock them](#at-the-console). |
 | "Cue stored", but the cue is empty | Every cue is read back and compared with what it should hold, links to presets included. |
 | MA3 does not answer | The error says whether the command was never sent or may still run, and `ma3_check_command` finds out what became of it. No command runs twice, and nothing runs that was written before the plugin was started. |
 | The agent overwrites your work | It has to read a cue before it changes it. If you changed the cue since then, the edit stops. |
 | You both set the same channel | MA3 keeps only one value per channel, for all users together, and throws the other one away. The agent's tools stop before that happens, in the live programmer and in Preview. |
-| The cue on stage changes | An edit stops if it reaches the running cue, also by tracking or through a second sequence with the same cues, or if it changes which cue starts by itself next. It only goes on when that was explicitly allowed. |
+| You step through the cues while the agent works | That stops nothing. When an edit reaches the cue you are in, also by tracking, you see it on stage, and the answer of the agent says so. |
+| The agent takes away the cue you are in | A cue is not deleted, replaced or moved to another place while a sequence is in it. The agent does the rest first. New numbers in the same order are fine. |
 | The edit was a mistake | Before values change or a cue is deleted, the old cue is copied to the sequence "MCP Backup". Old names, times and triggers are in the change log. `ma3_undo_change` takes back what the change did and nothing else. It stops if you worked on the same things after that. |
 | Values are left behind | The Preview programmer is cleared after every edit, also after an error. If the console stops in the middle, the next edit waits for `ma3_recover`. |
 | Two agents work at the same time | They take turns, and only one of them can use the live programmer. |
 | The plugin runs at your station by mistake | It runs on one station only, and it stops changing things when somebody else logs in there. |
-| The rig is changed by accident | DMX addresses, adding and deleting fixtures and cloning are locked until you [unlock the setup](#at-the-console). It ends when the plugin is started again. In the mode "full" an agent can also change addresses with raw commands. |
+| The rig is changed by accident | The agent is told to change the patch and to clone only when you asked for it, and to show you a dry run first. Before fixtures are added or deleted and before cloning, the show is saved. You can also [lock all of this](#at-the-console). |
+| Values in your programmer get lost | Adding and deleting fixtures stops while anybody has values in the programmer, because MA3 can change which of them are active. |
 | A preset, group or sequence is deleted that something uses | The agent is told what uses it. Presets and groups move to a free slot as "MCP Backup", sequences are copied, so an undo can bring them back. |
 | Another show is opened | The next change is refused, and the agent is told which show is open now. What it had read before does not count any more. |
 
@@ -132,28 +135,26 @@ Whoever can write to that folder can control the console within the current mode
 
 ## At the console
 
-You decide what agents may do, and they cannot raise it themselves. This works on every station in the session, also
-while an agent is working:
+Starting the plugin gives agents the permission for everything, so there is nothing to type after it. You can take some
+of it away until the next start, and they cannot raise it themselves. This works on every station in the session, also while
+an agent is working:
 
 | Mode | Command | Agents may |
 |---|---|---|
 | off | `SetGlobalVariable "MCP_MODE" "off"` | do nothing. A running edit stops and cleans up. |
 | read | `SetGlobalVariable "MCP_MODE" "read"` | look at everything |
-| program | `SetGlobalVariable "MCP_MODE" "program"` | also change cues, sequences, groups, presets and positions, use their own programmer and assign free executors. **This is the default.** |
-| full | `SetGlobalVariable "MCP_MODE" "full"` | also run playback, move faders and send any command |
+| program | `SetGlobalVariable "MCP_MODE" "program"` | also change cues, sequences, groups, presets and positions, use their own programmer and assign free executors |
+| full | `SetGlobalVariable "MCP_MODE" "full"` | also run playback, move faders and send any command. **Every start of the plugin sets this.** |
 
-**Changes to the rig need a second permission** next to the mode: DMX addresses, DMX inverts and offsets, adding and
-deleting fixtures, fixture types and cloning. Switch it on for the setup, and off again when you are done:
+**Changes to the rig** can be locked on their own: DMX addresses, DMX inverts and offsets, adding and deleting fixtures,
+fixture types and cloning. A dry run still works then, and in the mode "full" raw commands can still change addresses.
 
 ```text
-SetGlobalVariable "MCP_SETUP" "yes"
 SetGlobalVariable "MCP_SETUP" "no"
+SetGlobalVariable "MCP_SETUP" "yes"
 ```
 
-It also ends when the plugin is started. A dry run works without it, so the agent can show its plan first.
-
-In every mode they can clear their own live programmer, so that nothing of theirs has to stay on stage. The mode is saved
-with the show, except that "full" goes back to "program" when the plugin is started.
+In every mode they can clear their own live programmer, so that nothing of theirs has to stay on stage.
 
 At the station of the agent:
 
@@ -214,7 +215,7 @@ programmer alone. `sequence=0` means the sequence that is selected at the statio
 | `ma3_undo_change` | Take back one of these changes. This works for an undo, too. |
 
 With `dry_run=True` a change is only checked: the result shows what would happen, and which later cues would look
-different because of tracking. With `cue_only=True` the first three keep the next cue as it is, and with it the ones
+different because of tracking. With `allow_live=False` it stops when it would change the stage now. With `cue_only=True` the first three keep the next cue as it is, and with it the ones
 behind it. If one of those looks different all the same, for example because of a tracking distance, the result says so.
 
 **Effects**
@@ -253,7 +254,7 @@ cue can only be undone once the move is undone.
 | `ma3_copy_object` | Copy a group or a preset. |
 | `ma3_delete_object` | Take a group or a preset out of its place. An undo brings it back with all links. |
 
-Every cue follows a changed preset. The tools stop when its values are on stage or in a programmer at that moment.
+Every cue follows a changed preset, also the one on stage at that moment, and so do values in a programmer.
 
 **Patch and positions**
 
@@ -261,22 +262,22 @@ Every cue follows a changed preset. The tools stop when its values are on stage 
 |---|---|
 | `ma3_get_patch` | Names, types, modes, addresses, inverts, offsets, layers and notes. How full each universe is, and which fixtures overlap. |
 | `ma3_find_addresses` | The next free addresses where fixtures fit one after the other. |
-| `ma3_set_patch` | Names, notes, addresses, inverts and offsets of fixtures that exist. Can swap addresses. Partly needs the [setup permission](#at-the-console). |
+| `ma3_set_patch` | Names, notes, addresses, inverts and offsets of fixtures that exist. Can swap addresses. |
 | `ma3_list_fixture_types` | Fixture types of the show with their modes, and what the library has. |
-| `ma3_import_fixture_type` | Get a fixture type from the library into the show. Needs the setup permission. |
-| `ma3_add_fixtures` | Add fixtures: type, amount, first ID, address. Never replaces anything. Needs the setup permission. |
-| `ma3_delete_fixtures` | Delete fixtures, after telling what uses them. Needs the setup permission. **No undo.** |
+| `ma3_import_fixture_type` | Get a fixture type from the library into the show. |
+| `ma3_add_fixtures` | Add fixtures: type, amount, first ID, address. Never replaces anything. |
+| `ma3_delete_fixtures` | Delete fixtures, after telling what uses them. **No undo.** |
 | `ma3_get_positions` | Where fixtures are in the 3D space, and how they are turned. |
 | `ma3_set_positions` | Move or turn fixtures, to a value or by an amount. |
 | `ma3_arrange_fixtures` | Place fixtures in a line, a grid, a circle or an arc. |
-| `ma3_clone` | Give fixtures the same programming as others, in groups, worlds, presets and cues. Needs the setup permission. |
+| `ma3_clone` | Give fixtures the same programming as others, in groups, worlds, presets and cues. |
 
 - Close the patch menu on all stations. MA3 lets only one user at a time change the patch, and the tools stop while it is open.
 - After fixtures or types were added or deleted, MA3 may not show in layouts which fixture an element belongs to, until the show
   is loaded again. The layouts themselves keep it.
 - **Deleted fixtures cannot be brought back**, not even with Oops. The show is saved under its own name right before, and
   loading it is the only way back, so do not save over it. Their multipatch fixtures go along. Adding fixtures and cloning also save the show first.
-- Fixtures that a cue or a programmer controls at that moment are not touched without `allow_live`.
+- A new address counts at once, also for fixtures that are on stage. They can jump or go dark then.
 - Moving a fixture changes the 3D picture, and the light only where fixtures are aimed by XYZ values.
 - Only fixtures with an ID can be moved. Positions in a grouping fixture, like a truss, are relative to it.
 - A clone keeps what the target has already, unless the agent asks for something else. It can only be undone as long as
@@ -329,7 +330,7 @@ More about these [below](#pictures-and-films-of-the-3d-view).
 | Tool | |
 |---|---|
 | `ma3_assign_to_executor`, `ma3_label_executor` | Stops when something else is on the executor. A label renames the sequence itself. |
-| `ma3_playback`, `ma3_goto_cue`, `ma3_executor_go`, `ma3_executor_fader` | Need the mode "full". |
+| `ma3_playback`, `ma3_goto_cue`, `ma3_executor_go`, `ma3_executor_fader` | Only when you ask for it. Need the mode "full". |
 | `ma3_command` | Raw commands. Selecting, `At` and `ClearAll` always work, everything else needs the mode "full". |
 
 ## Pictures and films of the 3D view
@@ -414,12 +415,11 @@ differently. The file contains names from your show.
 - **Notice every change of a cue.** It compares values, presets, name, times, trigger, command, and how the values
   track, but not notes, for example.
 - **Foresee everything that reaches the stage.** It follows tracking, but not Move in Black: an edit to a later cue can
-  still move dark fixtures now. Where it cannot know what the console will do, it stops and says that the edit "could"
-  change something. A tracking break with a filter that has rules is such a case.
+  still move dark fixtures now, and the answer does not tell it. Where it cannot know what the console will do, it says that
+  the edit "could" change something. A tracking break with a filter that has rules is such a case.
   In rare combinations, for example a tracking distance that has ended and a new first cue with Cue Only, the forecast
   misses a later cue. The answer after the edit names it.
-- **Stop a sequence that you start in the very moment of a store.** MA3 only shows the start a moment later. The cue comes
-  up as the edit left it, so nothing jumps, and the answer tells the agent about it.
+- **Notice a cue that you start in the very moment in which it is deleted.** MA3 only shows the start a moment later.
 - **Always take back what MA3 wrote into other cues.** With Cue Only or a tracking break MA3 writes old values into a later
   cue. An undo takes them out again. If MA3 damages other values of that cue on the way, which can happen in cues with
   several parts, the cue is put back as it was, and the answer says that these values are still there.
@@ -436,6 +436,9 @@ differently. The file contains names from your show.
 Install the plugin and the server together: copy the plugin again (`./deploy.sh --copy`), import it, and start it. Since
 0.3.0 the server needs one more package, so run `poetry lock` and `poetry install --without dev` in this folder. It brings
 its own ffmpeg, nothing else has to be installed.
+
+**Since 0.5.0** every start of the plugin sets the mode "full" and unlocks the setup, and edits go on when they reach the cue
+on stage. Macros that did this before are not needed any more. `ma3_delete_sequence` has no `allow_live` any more.
 
 ## Coming from the original version
 

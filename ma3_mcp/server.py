@@ -66,11 +66,12 @@ mcp = StrictMCP(
        ma3_set_position, ma3_store_cue) unless the operator wants to see something on stage.
        Then always end with ma3_clear_programmer, also after an error.
     3. Read a cue before you change it (ma3_get_cue_values). If a tool says that it changed
-       since then, the operator is probably working on it: read it again. Pass override=True or
-       allow_live=True only when the operator agrees.
+       since then, read it again: the operator works on it. override=True only when they agree.
     4. Cues follow changed presets and groups. Patch, clone, add or delete only what was asked
        for, with dry_run=True first, and show the operator the result.
-    5. When something is locked, say what you need. Look for no other way.
+    5. The operator steps through cues meanwhile. Never run playback or move faders unless they
+       ask. If a cue is refused because they are in it, do the rest first. If something is
+       locked, say so. Look for no other way.
     6. Errors say whether something was changed ("ran"). After "ran: unknown" call
        ma3_check_command first. Never blindly repeat a command.
 
@@ -326,7 +327,7 @@ def ma3_apply_preset_to_cue(
     cue_only: bool = False,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -347,7 +348,8 @@ def ma3_apply_preset_to_cue(
         cue_only: Keep the following cues as they are (otherwise the change tracks on)
         dry_run: Only show what would be stored
         override: Change a cue that you did not read, or that changed since you read it
-        allow_live: Go on although a running sequence would change the stage now
+        allow_live: False = stop when a running sequence would change the stage now. Only when
+            the operator asks for that
         backup: Copy the old cue to the sequence "MCP Backup" first
     """
     edit = CueEdit(cue=cue, part=part, name=name, mode=mode, cue_only=cue_only, fade_in=fade_in, fade_out=fade_out,
@@ -369,7 +371,7 @@ def ma3_set_cue_values(
     cue_only: bool = False,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -396,7 +398,7 @@ def ma3_program_cues(
     cues: list[CueEdit],
     sequence: int = 0,
     dry_run: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -423,12 +425,11 @@ def ma3_program_cues(
 @tool(changes=True, destructive=True)
 def ma3_command(command: str) -> str:
     """
-    Run a raw grandMA3 command. Prefer the other tools: they check the result.
+    Run a raw grandMA3 command. Only for what no other tool can do: those check the result.
 
-    Allowed without the mode "full" (they only touch your own programmer, but change the stage
-    at once): "Fixture 1 Thru 10", "Group 1 + Group 3 At Full", "At 50", "At Preset 4.1",
-    "ClearAll". Everything else needs the mode "full", which only the operator can set at the
-    console.
+    No playback (Go, Goto, Off, faders) unless the operator asks for it. "Fixture 1 Thru 10",
+    "At 50", "At Preset 4.1" and "ClearAll" only touch your own programmer, but change the stage
+    at once. They work without the mode "full", which everything else needs.
 
     In a raw command use + to combine and Thru for ranges, and end commands that ask back
     (Store, Delete, Copy, Assign, Import, ...) with /NC, because otherwise a window opens at
@@ -683,7 +684,7 @@ def ma3_store_cue(
     cue_only: bool = False,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -722,7 +723,7 @@ def ma3_store_cue_part(
     delay_in: Optional[float] = None,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -757,7 +758,7 @@ def ma3_set_cue_timing(
     name: Optional[str] = None,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Change times (and the name) of an existing cue. Returns the times as the console has them.
@@ -771,7 +772,7 @@ def ma3_set_cue_timing(
         name: New name for the cue or part
         dry_run: Only tell what would happen
         override: Change a cue that you did not read, or that changed since you read it
-        allow_live: Go on although the cue is running and may be fading right now
+        allow_live: False = stop when the cue is running
     """
     k = _thousandths(cue)
     return _show(_call("cue.props", changes=not dry_run, cue=k, sequence=sequence, part=part, name=name,
@@ -787,7 +788,7 @@ def ma3_set_cue_trigger(
     sequence: int = 0,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Choose how a cue starts.
@@ -800,8 +801,8 @@ def ma3_set_cue_trigger(
         sequence: 0 = selected sequence
         dry_run: Only tell what would happen
         override: Change a cue that you did not read, or that changed since you read it
-        allow_live: Go on although the sequence is running and would then start this cue by
-            itself, or not start it any more
+        allow_live: False = stop when the sequence is running and would then start this cue by
+            itself
     """
     k, timed = _thousandths(cue), _timed(trigger_type)
     # Changing the type resets the time, so 0 only has to be sent when a time makes sense.
@@ -819,7 +820,7 @@ def ma3_delete_cue(
     sequence: int = 0,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     backup: bool = True,
 ) -> str:
     """
@@ -865,13 +866,13 @@ def ma3_get_change_log(limit: int = 20) -> str:
 
 @tool(changes=True, destructive=True)
 def ma3_undo_change(
-    change_id: str, dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True
+    change_id: str, dry_run: bool = False, override: bool = False, allow_live: bool = True, backup: bool = True
 ) -> str:
     """
     Take back one of your changes: to cues, sequences, recipes, groups, presets, positions, the patch.
 
     Not possible for deleted fixtures. A clone can only be taken back while it is the last thing
-    done at this station. Changes to addresses and fixtures need MCP_SETUP again.
+    done at this station.
 
     Only what that change touched goes back: after a change of a time, the values of a cue stay as
     they are. Values that MA3 wrote into later cues because of it (cue_only, tracking breaks) go out
@@ -881,8 +882,9 @@ def ma3_undo_change(
     Args:
         change_id: From the result of the change, or from ma3_get_change_log
         dry_run: Only tell what would be done
-        override: Go on although newer work on the same thing is lost. Ask the operator first.
-        allow_live: Go on although the stage would change now
+        override: Go on although newer work on the same thing is lost, or for fixtures although
+            there are values in a programmer. Ask the operator first.
+        allow_live: False = stop when the stage would change now
         backup: For cues: copy the cue as it is now to the sequence "MCP Backup" first
     """
     return _show(_call("change.undo", changes=not dry_run, id=change_id, dry_run=dry_run, override=override,
@@ -912,7 +914,7 @@ def ma3_recover(override: bool = False) -> str:
 @tool(changes=True, destructive=True)
 def ma3_goto_cue(cue: float, sequence: int = 0) -> str:
     """
-    LIVE: jump to a cue. Changes the stage at once and needs the mode "full".
+    LIVE: jump to a cue. Changes the stage at once. Only when the operator asks for it.
 
     Args:
         cue: Cue number
@@ -924,7 +926,7 @@ def ma3_goto_cue(cue: float, sequence: int = 0) -> str:
 @tool(changes=True, destructive=True)
 def ma3_playback(action: str, sequence: int = 1) -> str:
     """
-    LIVE: run a sequence. Changes the stage at once and needs the mode "full".
+    LIVE: run a sequence. Changes the stage at once. Only when the operator asks for it.
 
     Args:
         action: "go" or "next", "back" or "prev", "off", "top" (first cue), "pause"
@@ -981,7 +983,7 @@ def ma3_list_executors(page: int = 1) -> str:
 @tool(changes=True, destructive=True)
 def ma3_executor_fader(page: int, executor: int, value: float) -> str:
     """
-    LIVE: move the master fader of an executor. Needs the mode "full".
+    LIVE: move the master fader of an executor. Only when the operator asks for it.
 
     Args:
         page: Page number
@@ -994,7 +996,8 @@ def ma3_executor_fader(page: int, executor: int, value: float) -> str:
 @tool(changes=True, destructive=True)
 def ma3_executor_go(page: int, executor: int, action: str = "go") -> str:
     """
-    LIVE: press a button of an executor. Changes the stage at once and needs the mode "full".
+    LIVE: press a button of an executor. Changes the stage at once. Only when the operator
+    asks for it.
 
     Args:
         page: Page number
@@ -1241,7 +1244,7 @@ def ma3_store_group(
     name: str = "",
     mode: Literal["merge", "overwrite", "remove"] = "merge",
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     dry_run: bool = False,
 ) -> str:
     """
@@ -1258,7 +1261,7 @@ def ma3_store_group(
         mode: For a group that exists: "merge" adds these at the end, "overwrite" replaces all,
             "remove" takes these out
         override: Change a group that exists. Without it this only creates new ones.
-        allow_live: Go on although a running cue uses the group, or it is a group master
+        allow_live: False = stop when a running cue uses the group, or it is a group master
         dry_run: Only tell what would be stored
     """
     return _show(_call("group.store", changes=not dry_run, group=group, fixtures=fixtures, name=name or None, mode=mode,
@@ -1273,7 +1276,7 @@ def ma3_store_preset(
     mode: Literal["merge", "overwrite", "remove"] = "merge",
     scope: Literal["", "Selective", "Global", "Universal"] = "",
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     dry_run: bool = False,
 ) -> str:
     """
@@ -1297,7 +1300,7 @@ def ma3_store_preset(
             "Universal" for every fixture. Left out: as the preset or its pool is set, but Selective
             when the fixtures have different values. A Selective preset that cues use stays Selective
         override: Change a preset that exists. Without it this only creates new ones.
-        allow_live: Go on although values of the preset are on stage or in a programmer now
+        allow_live: False = stop when values of the preset are on stage or in a programmer now
         dry_run: Only tell what would be stored
     """
     items = [{"fixtures": look.fixtures, "presets": look.presets, "values": list(look.values.items())}
@@ -1329,7 +1332,7 @@ def ma3_copy_object(
     target: str,
     name: str = "",
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     dry_run: bool = False,
 ) -> str:
     """
@@ -1341,7 +1344,7 @@ def ma3_copy_object(
         target: Number for the copy: "6", "4.13"
         name: Name for the copy
         override: Replace what is in the target. A backup is made, and ma3_undo_change brings it back.
-        allow_live: Replace it although something on stage uses it now
+        allow_live: False = stop when something on stage uses it now
         dry_run: Only tell what would be done
     """
     return _show(_call("pool.copy", changes=not dry_run, kind=kind, source=source, target=target, name=name or None,
@@ -1419,7 +1422,7 @@ def ma3_set_recipe(
     speed: Spread = None, phase: Spread = None, delay: Spread = None, fade: Spread = None,
     wings: Optional[int] = None, groups: Optional[int] = None, blocks: Optional[int] = None, width: Optional[int] = None,
     matricks: str = "", more: Optional[dict[str, Union[bool, float, str]]] = None, enabled: Optional[bool] = None,
-    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+    dry_run: bool = False, override: bool = False, allow_live: bool = True, backup: bool = True,
 ) -> str:
     """
     Add a recipe line to a cue or change one: an effect that the operator can still edit by hand.
@@ -1445,7 +1448,8 @@ def ma3_set_recipe(
         enabled: Switch the line on or off
         dry_run: Only check, and show the line as it is now
         override: Change a cue that you did not read, or that changed since you read it
-        allow_live: Go on although a running sequence would change the stage now
+        allow_live: False = stop when a running sequence would change the stage now. Only when
+            the operator asks for that
         backup: Copy the old cue to the sequence "MCP Backup" first
     """
     k = _thousandths(cue)
@@ -1460,7 +1464,7 @@ def ma3_set_recipe(
 @tool(changes=True, destructive=True)
 def ma3_delete_recipe(
     cue: float, line: int, part: int = 0, sequence: int = 0,
-    dry_run: bool = False, override: bool = False, allow_live: bool = False, backup: bool = True,
+    dry_run: bool = False, override: bool = False, allow_live: bool = True, backup: bool = True,
 ) -> str:
     """
     Delete a recipe line of a cue, and the values that it makes. The lines behind it get new numbers.
@@ -1563,7 +1567,7 @@ def ma3_get_positions(fixtures: str = "") -> str:
 
 
 @tool(changes=True, destructive=True)
-def ma3_set_positions(items: list[Place], relative: bool = False, dry_run: bool = False, allow_live: bool = False) -> str:
+def ma3_set_positions(items: list[Place], relative: bool = False, dry_run: bool = False, allow_live: bool = True) -> str:
     """
     Move or turn fixtures in the 3D space of the patch.
 
@@ -1580,7 +1584,7 @@ def ma3_set_positions(items: list[Place], relative: bool = False, dry_run: bool 
             [{"fixtures": "1 Thru 4", "z": 6}, {"fixtures": "5", "x": -2, "rot_x": -30}]. What is not given stays
         relative: Move by these amounts instead of to these values
         dry_run: Only tell what would change
-        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+        allow_live: False = stop when fixtures on stage would turn now
     """
     places = [Place.model_validate(item).model_dump(exclude_none=True) for item in items]
     return _show(_call("pos.set", changes=not dry_run, items=places, relative=relative, dry_run=dry_run, allow_live=allow_live))
@@ -1604,7 +1608,7 @@ def ma3_arrange_fixtures(
     rot_y: Optional[float] = None,
     rot_z: Optional[float] = None,
     dry_run: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Place fixtures in a line, a grid or a circle, in the order of the selection.
@@ -1629,7 +1633,7 @@ def ma3_arrange_fixtures(
         rot_y: The same for rot_y
         rot_z: The same for rot_z
         dry_run: Only tell what would change
-        allow_live: Go on although fixtures on stage would turn now. Ask the operator first.
+        allow_live: False = stop when fixtures on stage would turn now
     """
     return _show(_call(
         "pos.arrange", changes=not dry_run, fixtures=fixtures, shape=shape, start=start, end=end, center=center, columns=columns, spacing=spacing,
@@ -1705,12 +1709,11 @@ def ma3_find_addresses(fixtures: str = "", channels: Optional[int] = None, amoun
 
 
 @tool(changes=True, destructive=True)
-def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool = False, allow_live: bool = True) -> str:
     """
     Change the patch of fixtures that exist: name, note, DMX address, inverts and offsets.
 
-    Addresses, dmx_invert_... and offset_... change the DMX output at once, so the operator has
-    to unlock them at the console first (MCP_SETUP). Use dry_run=True before that: it shows
+    Addresses, dmx_invert_... and offset_... change the DMX output at once. dry_run=True shows
     what would change, which addresses are taken, and which fixtures are in use on stage now.
     All items are done at the same moment, so two fixtures can swap their addresses in one
     call. ma3_undo_change takes the call back.
@@ -1724,8 +1727,8 @@ def ma3_set_patch(items: list[PatchEdit], dry_run: bool = False, override: bool 
         dry_run: Only tell what would happen
         override: Also use addresses that another fixture has. Both then follow the same DMX
             channels. Ask the operator first.
-        allow_live: Also change fixtures that a cue or a programmer is controlling now. They can
-            jump or go dark. Ask the operator first.
+        allow_live: False = stop when a cue or a programmer is controlling one of them now. They
+            can jump or go dark
     """
     return _show(_call("patch.set", changes=not dry_run, items=[item.model_dump(exclude_none=True) for item in items],
                        dry_run=dry_run, override=override, allow_live=allow_live))
@@ -1761,13 +1764,12 @@ def ma3_import_fixture_type(
     """
     Get a fixture type from the library of the console into the show, to add fixtures of it.
 
-    Needs the setup permission of the operator, like every change of the patch. For a moment the
-    patch is locked for everybody else. ma3_undo_change takes the type out again if no fixture
-    uses it.
+    For a moment the patch is locked for everybody else. ma3_undo_change takes the type out again
+    if no fixture uses it.
 
     Args:
         file: Name of the file, from ma3_list_fixture_types(search="...")
-        dry_run: Only tell whether it would work. Needs no permission
+        dry_run: Only tell whether it would work
         override: Import it although the show has this fixture type already
         allow_live: Go on although there are values in a programmer, see ma3_add_fixtures
         save_show: Save the show under its name first (the default). MA3 keeps the file from
@@ -1795,9 +1797,9 @@ def ma3_add_fixtures(
     Add new fixtures to the patch, for example 12 spots from ID 101 on, starting at universe 3.
 
     Checks first that the fixture IDs and the DMX addresses are free, and never replaces
-    anything. All fixtures are read back. They are at the origin in 3D and in no group. Needs the
-    setup permission of the operator. Nobody may have the patch menu open. Use dry_run=True first
-    and show the operator the list. ma3_undo_change deletes these fixtures again, as long as
+    anything. All fixtures are read back. They are at the origin in 3D and in no group.
+    Nobody may have the patch menu open. Use dry_run=True first and show the operator the list.
+    ma3_undo_change deletes these fixtures again, as long as
     nobody has used or changed them.
 
     Args:
@@ -1810,7 +1812,7 @@ def ma3_add_fixtures(
         name: Name of the first one. A number at its end counts up: "Spot 1". Empty = type and ID
         layer: Layer for them. It has to exist
         class_name: Class for them. It has to exist
-        dry_run: Only tell what would be added. Needs no permission
+        dry_run: Only tell what would be added
         allow_live: Go on although there are values in the programmer of somebody. When the patch
             changes, MA3 can activate more of these values, and the next store takes that along
         save_show: Save the show under its name first (the default). MA3 keeps the file from
@@ -1831,16 +1833,16 @@ def ma3_delete_fixtures(
     There is NO UNDO: MA3 cannot bring a deleted fixture back, not even with Oops, and adding it
     again does not bring its values back. The only way back is to load the show file that is
     saved right before. Always use dry_run=True first and show the operator "used_by": the
-    groups, presets, sequences, worlds and layouts that lose these fixtures. Needs the setup
-    permission of the operator. Nobody may have the patch menu open.
+    groups, presets, sequences, worlds and layouts that lose these fixtures.
+    Nobody may have the patch menu open.
 
     Args:
         fixtures: Whole fixtures, for example "101 Thru 112 + 115" or "Group 5". At most 200
-        dry_run: Only tell what would be deleted and what uses it. Needs no permission
+        dry_run: Only tell what would be deleted and what uses it
         override: Delete them although something uses them, or although there are other fixtures
             inside them. Ask the operator first
-        allow_live: Delete them although something is on stage from them now, or although there
-            are values in the programmer of somebody, see ma3_add_fixtures
+        allow_live: Go on although there are values in the programmer of somebody, see
+            ma3_add_fixtures
         save_show: Save the show under its name first (the default). Without that there is no way back
     """
     try:
@@ -1879,7 +1881,7 @@ def ma3_move_cues(
     sequence: int = 0,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Move cues to other places in their sequence, or give them other numbers.
@@ -1890,6 +1892,9 @@ def ma3_move_cues(
     not moved has one of the new numbers, also with override. Commands in macros and cues that
     name the old numbers are listed in "named_in_commands", but not changed.
 
+    The cue that a sequence is in keeps its place: moving it to another one stops. Move the
+    others, and that one later. New numbers in the same order are always possible.
+
     Args:
         cues: 5, "2 Thru 8", "1 + 3 Thru 5", "10 Thru" (all from 10 on)
         to: New number of the first of these cues
@@ -1898,8 +1903,8 @@ def ma3_move_cues(
         sequence: 0 = selected sequence
         dry_run: Only show the new numbers and which cues would look different
         override: Move cues that changed since you read them, or that you did not read
-        allow_live: Go on although a running sequence would change the stage now, or would go on
-            to another cue next
+        allow_live: False = stop when a running sequence would change the stage now, or would go
+            on to another cue next
     """
     ranges = _cue_ranges(cues)
     return _show(_call("cues.move", changes=not dry_run, cues=ranges, to=_thousandths(to), step=None if step is None else _thousandths(step),
@@ -1915,7 +1920,7 @@ def ma3_copy_cues(
     to_sequence: Optional[int] = None,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Copy cues with their parts, presets, times and triggers, also into another sequence.
@@ -1932,8 +1937,8 @@ def ma3_copy_cues(
         dry_run: Only show the numbers and which cues would look different
         override: Replace cues that have these numbers already. They go to the sequence
             "MCP Backup", and ma3_undo_change brings them back
-        allow_live: Go on although a running sequence would change the stage now, or would go on
-            to another cue next
+        allow_live: False = stop when a running sequence would change the stage now, or would go
+            on to another cue next
     """
     return _show(_call("cues.copy", changes=not dry_run, cues=_cue_ranges(cues), to=_thousandths(to), step=None if step is None else _thousandths(step),
                        sequence=from_sequence, to_sequence=to_sequence, dry_run=dry_run, override=override, allow_live=allow_live))
@@ -1968,7 +1973,7 @@ def ma3_set_sequence(
     name: str = "",
     settings: Optional[dict[str, str | bool | int]] = None,
     dry_run: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
 ) -> str:
     """
     Change the name and the settings of a sequence. Shows them all with dry_run=True alone.
@@ -1988,28 +1993,27 @@ def ma3_set_sequence(
         settings: For example {"wrap_around": false, "priority": "High"}
         dry_run: Only show what would change. Without name and settings: all settings as they are
             now, with their possible values
-        allow_live: Go on although the sequence is running and the setting counts at once
+        allow_live: False = stop when the sequence is running and the setting counts at once
     """
     return _show(_call("seq.set", changes=not dry_run, sequence=sequence, name=name or None, settings=settings or None, dry_run=dry_run, allow_live=allow_live))
 
 
 @tool(changes=True, destructive=True)
-def ma3_delete_sequence(sequence: int, dry_run: bool = False, override: bool = False, allow_live: bool = False) -> str:
+def ma3_delete_sequence(sequence: int, dry_run: bool = False, override: bool = False) -> str:
     """
     Delete a sequence with all its cues.
 
     A complete copy stays at a number from 9900 on. ma3_undo_change brings the sequence back from
     it and puts it on its executors again, but in default size, with default buttons and faders,
-    and does not start it.
+    and does not start it. Stops while the sequence is running.
 
     Args:
         sequence: Its number. Here 0 does not work
         dry_run: Only show what is in it and what uses it
         override: Delete it although it is on an executor or used elsewhere, or although you did
             not read its cues or they changed since then
-        allow_live: Delete it although it is running. That switches it off
     """
-    return _show(_call("seq.delete", changes=not dry_run, sequence=sequence, dry_run=dry_run, override=override, allow_live=allow_live,
+    return _show(_call("seq.delete", changes=not dry_run, sequence=sequence, dry_run=dry_run, override=override,
                        seen=connection.seen_within([[1]], sequence)))
 # end sequences
 
@@ -2028,13 +2032,13 @@ def ma3_clone(
     no_dependencies: bool = False,
     dry_run: bool = False,
     override: bool = False,
-    allow_live: bool = False,
+    allow_live: bool = True,
     save_show: bool = True,
 ) -> str:
     """
     Clone: give fixtures the same programming as others, in groups, worlds, presets and cues.
 
-    Needs the setup permission, except for dry_run. Always do a dry_run first and show the
+    Always do a dry_run first and show the
     operator its "pairs" and counts: add, replace, remove, and keep (what the target has and keeps).
 
     Args:
@@ -2050,7 +2054,7 @@ def ma3_clone(
             True leaves them alone
         dry_run: Only tell what would happen
         override: Allow replacing and removing what the target has
-        allow_live: Allow changing what is on stage now. Only if the operator agrees
+        allow_live: False = stop when something on stage would change now
         save_show: Save the show file first, the safest way back
     """
     return _show(_call("clone.run", changes=not dry_run, source=source, target=target, scope=scope, mode=mode, no_dependencies=no_dependencies,

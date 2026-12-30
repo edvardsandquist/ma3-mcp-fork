@@ -22,7 +22,7 @@ def nothing_is_sent(console):
 def test_whoami(console):
     r = call(server.ma3_whoami)
     assert {k: r[k] for k in ("user", "profile", "station", "session", "showfile", "environment", "mode")} == {
-        "user": "MCP", "profile": "MCP", "station": "FOH-2", "session": "Tour", "showfile": "tour_2026", "environment": "Normal", "mode": "program"}
+        "user": "MCP", "profile": "MCP", "station": "FOH-2", "session": "Tour", "showfile": "tour_2026", "environment": "Normal", "mode": "full"}
     assert {"name": "LD", "profile": "LD"} in r["users"]
     assert r["profile_shared_with"] == [] and r["unavailable"] == []
 
@@ -41,7 +41,7 @@ def test_whoami_does_not_guess_who_shares_the_profile(console):
 
 def test_status(console):
     r = call(server.ma3_status)
-    assert (r["connected"], r["mode"], r["showfile"], r["environment"]) == (True, "program", "tour_2026", "Normal")
+    assert (r["connected"], r["mode"], r["showfile"], r["environment"]) == (True, "full", "tour_2026", "Normal")
     assert "needs_recovery" not in r and "last_change" not in r
 
 

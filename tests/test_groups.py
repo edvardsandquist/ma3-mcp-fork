@@ -75,6 +75,7 @@ def test_a_group_is_not_changed_by_accident(console):
     assert look(console) == before and len(change_log(console)) == changes and console._find("Group 9001") is None
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_group_master_and_a_recipe_on_stage(console):
     console._find("Group 2")._props["mode"] = "Positive"
     assert "group master" in str(error(server.ma3_store_group, "2", "5", override=True))
@@ -162,6 +163,7 @@ def test_values_are_taken_out_of_a_preset(console):
     assert look(console) == before
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_preset_on_stage_is_not_changed(console):
     play(console, "Goto Sequence 1 Cue 2")
     before = look(console), state(console)
@@ -175,12 +177,14 @@ def test_a_preset_on_stage_is_not_changed(console):
     assert (look(console), state(console)) == before
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_preset_in_a_programmer_is_not_changed(console):
     console.operator.cmd("Fixture 1 At Preset 4.2")
     e = error(server.ma3_store_preset, "4.2", LOOK, override=True)
     assert e.code == "would_change_stage" and "programmer of LD holds values from Preset 4.2" in str(e)
 
 
+@pytest.mark.usefixtures("careful")
 def test_the_operator_starts_the_cue_while_a_preset_is_prepared(console):
     before = look(console)
     in_the_next_frame(console, "^Preview On", lambda: console.operator.cmd("Goto Sequence 1 Cue 2"))
@@ -273,6 +277,7 @@ def test_undo_after_somebody_changed_the_content(console):
     assert console._find("Preset 4.1").gives(next(iter(console._find("Preset 4.1").rows()))).level == 100
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_recipe_that_shows_nothing_now_counts_on_stage(console):
     """It is cooked again, and what is new in it tracks into the running cue."""
     console.add_recipe(1, 1, 2, "4.1")

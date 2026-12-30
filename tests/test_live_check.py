@@ -319,8 +319,8 @@ def test_with_a_person_at_the_other_station(console, check):
     assert "ok    whose value it is: it belongs to LD" in text
     assert "no false alarm; the cue reads 45 for the preset that went from 30 to 45" in text
     assert not console._find("Preset 1.9990")
-    assert console.global_vars.data["MCP_MODE"] == "program"
-    assert call(server.ma3_status)["mode"] == "program"
+    assert console.global_vars.data["MCP_MODE"] == "full"
+    assert call(server.ma3_status)["mode"] == "full"
     assert console.operator.live == {} and console.operator.previewed == {}
 
 
