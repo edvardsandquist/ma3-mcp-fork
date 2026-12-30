@@ -207,7 +207,9 @@ def test_clearing_is_no_way_around_the_mode(console, command):
     assert console.sent() == []
 
 
-def test_playback_is_locked_by_default(ready):
+def test_playback_is_locked_in_mode_program(ready):
+    set_mode(ready, "program")
+    ready.commands.clear()
     e = error(server.ma3_playback, "go")
     assert "Playback and raw commands are locked" in str(e)
     assert ready.stage_changes == [] and ready.sent() == []
@@ -222,15 +224,16 @@ def steps(console, n=5):
 
 
 @pytest.mark.parametrize("saved, argument, mode", [
-    (None, None, "program"), ("read", None, "read"), ("off", "start", "off"), ("full", None, "program"), ("full", "start", "program"),
+    (None, None, "full"), ("read", None, "full"), ("off", "start", "full"), ("program", None, "full"), ("full", "start", "full"),
 ])
 def test_the_mode_at_the_start(idle_console, saved, argument, mode):
-    """The mode is saved with the show, but full access is never taken over from last time."""
+    """Whoever starts the plugin gives the permission, for the setup as well. Nobody has to type anything after it."""
     if saved:
         idle_console.global_vars.data["MCP_MODE"] = saved
+        idle_console.global_vars.data["MCP_SETUP"] = "no"
     idle_console.call(argument)
     steps(idle_console)
-    assert idle_console.global_vars.data["MCP_MODE"] == mode
+    assert idle_console.global_vars.data["MCP_MODE"] == mode and idle_console.global_vars.data["MCP_SETUP"] == "yes"
     assert len(idle_console.calls) == 1
 
 
@@ -286,7 +289,7 @@ def test_status_at_the_console(idle_console):
     idle_console.call()
     steps(idle_console)
     idle_console.call("status")
-    assert "is running since" in idle_console.messages[-2] and "mode program" in idle_console.messages[-1]
+    assert "is running since" in idle_console.messages[-2] and "mode full" in idle_console.messages[-1]
 
 
 # ---- one station, one user ----------------------------------------------------------------
@@ -498,6 +501,8 @@ def test_commands_that_only_touch_our_programmer(console, command):
     "Fixture 1 Thru 10 Delete", "Quit", "Reboot",
 ])
 def test_every_other_command_is_locked(console, command):
+    set_mode(console, "program")
+    console.commands.clear()
     e = error(server.ma3_command, command)
     assert (e.code, e.ran) == ("locked", "no")
     assert console.sent() == []
@@ -655,6 +660,7 @@ def test_an_occupied_executor_is_not_replaced(ready):
 
 
 def test_replacing_a_running_executor_is_playback(ready):
+    set_mode(ready, "program")
     ready.operator.cmd("Go+ Page 1.201")
     e = error(server.ma3_assign_to_executor, "Sequence", 1, 1, 201, override=True)
     assert (e.code, e.ran) == ("locked", "no") and "running" in str(e)

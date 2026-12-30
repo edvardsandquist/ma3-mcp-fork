@@ -132,6 +132,7 @@ def test_a_fixture_with_two_addresses(rig):
     assert refused({"fixtures": "1", "address": "9.001,9.101"}).code == "bad_argument"
 
 
+@pytest.mark.usefixtures("careful")
 def test_multipatch(rig):
     add_multipatch(rig, 1, rig.fixture(1), "12.001")
     assert call(server.ma3_get_patch, "Multipatch 1")["patched"][0]["multipatch_of"] == 1
@@ -167,6 +168,7 @@ def test_addresses_that_are_taken(rig):
     assert refused({"fixtures": "1", "address": "8.001"}, {"fixtures": "2", "address": "8.010"}).code == "occupied"
 
 
+@pytest.mark.usefixtures("careful")
 def test_dry_run(rig):
     rig.global_vars.data["MCP_SETUP"] = "no"
     rig.operator.cmd("Fixture 1 At 50")
@@ -177,6 +179,7 @@ def test_dry_run(rig):
     assert "would_stop" not in patch({"fixtures": "1", "address": "8.001"}, dry_run=True, allow_live=True)
 
 
+@pytest.mark.usefixtures("careful")
 def test_what_is_on_stage(rig):
     """A cue counts as well as a programmer."""
     rig.operator.cmd("Go+ Sequence 5")
@@ -240,6 +243,7 @@ def test_an_undo_names_everything_that_override_accepts(rig):
     assert e.code == "changed" and "8.301" in str(e) and "taken" in str(e) and "fixture 10" in str(e)
 
 
+@pytest.mark.usefixtures("careful")
 def test_undo_needs_the_same_permissions(rig):
     change = patch({"fixtures": "1", "address": "8.001"})["change_id"]
     rig.operator.cmd("Fixture 1 At 50")

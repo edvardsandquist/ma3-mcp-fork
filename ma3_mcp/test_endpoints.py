@@ -679,7 +679,7 @@ class LiveCheck:
 
         def running() -> str:
             cue = run(server.ma3_get_current_cue, self.sequence)["current_cue"]
-            return refused("would_change_stage", server.ma3_set_cue_values, str(one), {"Dimmer": 1}, cue, self.sequence, override=True)
+            return refused("would_change_stage", server.ma3_delete_cue, cue, self.sequence, override=True)
 
         def off() -> str:
             self.same_show()

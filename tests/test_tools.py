@@ -246,6 +246,7 @@ def test_waiting_for_the_console_does_not_block_the_server(console, impatient):
 def test_cmd(console):
     assert ma3_mcp.cmd("Fixture 1 Thru 3 At 50") == "OK"
     assert ma3_mcp.cmd("ClearAll") == "OK"
+    console.global_vars.data["MCP_MODE"] = "program"
     with pytest.raises(MA3Error, match="locked"):
         ma3_mcp.cmd("Go+")
 

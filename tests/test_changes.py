@@ -371,6 +371,7 @@ def test_a_cue_that_cannot_be_read_can_be_brought_back(unreadable):
 
 
 @pytest.mark.parametrize("tool, args", [(server.ma3_delete_cue, (2,)), (server.ma3_set_cue_values, ("1", {"Zoom": 5}, 2))])
+@pytest.mark.usefixtures("careful")
 def test_a_cue_that_cannot_be_read_could_track_into_the_running_one(unreadable, tool, args):
     unreadable.operator.cmd("Goto Sequence 1 Cue 3")
     before = state(unreadable)
@@ -488,6 +489,7 @@ def test_the_operator_stops_the_agent_right_after_a_delete(console):
 
 
 @pytest.mark.parametrize("cue, stops", [(1, False), (2, True), (3, True), (4.5, False)])
+@pytest.mark.usefixtures("careful")
 def test_delete_while_the_sequence_runs(console, cue, stops):
     """Runs in cue 3: the colors of cue 2 are on stage, the dimmers of cue 1 are not."""
     play(console, "Goto Sequence 1 Cue 3")
@@ -500,6 +502,7 @@ def test_delete_while_the_sequence_runs(console, cue, stops):
     assert console.stage_changes == []
 
 
+@pytest.mark.usefixtures("careful")
 def test_deleting_the_next_cue_can_start_the_one_behind_it(console):
     play(console, "Goto Sequence 1 Cue 2")
     console.sequence(1).cue(4.5).trigger = "Time"

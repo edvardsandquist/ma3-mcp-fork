@@ -1,5 +1,6 @@
 """The show that the tests work with, and the console that runs the real plugin."""
 
+import inspect
 import json
 import re
 import sys
@@ -121,6 +122,19 @@ def agent(folder, monkeypatch):
     monkeypatch.setattr(ma3_comm, "connection", connection)
     monkeypatch.setattr(server, "connection", connection)
     return connection
+
+
+@pytest.fixture
+def careful(monkeypatch):
+    """
+    Every tool is called with allow_live=False when a test does not say something else. Then an edit that
+    would change the stage stops, which shows what the plugin knows about it.
+    """
+    for function in vars(server).values():
+        parameters = inspect.signature(function).parameters.values() if inspect.isfunction(function) else ()
+        if any(p.name == "allow_live" and p.default is True for p in parameters):
+            defaults = [p for p in parameters if p.default is not p.empty]
+            monkeypatch.setattr(function, "__defaults__", tuple(False if p.name == "allow_live" else p.default for p in defaults))
 
 
 @pytest.fixture

@@ -75,6 +75,7 @@ def test_a_number_that_is_taken(console):
     assert numbers(console) == [1, 3, 4, 4.5]
 
 
+@pytest.mark.usefixtures("careful")
 def test_a_move_that_changes_the_stage(console):
     play(console, "Goto Sequence 1 Cue 3")
     before = state(console)
@@ -236,6 +237,7 @@ def test_settings(console):
     assert (s.name, s.tracking) == ("Show", "No")
 
 
+@pytest.mark.usefixtures("careful")
 def test_settings_of_a_running_sequence(console):
     play(console, "Goto Sequence 1 Cue 2")
     call(server.ma3_set_sequence, 1, settings={"restart_mode": "Next Cue"})

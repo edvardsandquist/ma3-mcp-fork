@@ -7,6 +7,8 @@ from fake_ma3 import Value
 from ma3_mcp import ma3_comm, server
 from ma3_mcp.errors import MA3Error
 
+pytestmark = pytest.mark.usefixtures("careful")
+
 CHANGES = {
     "new cue": lambda: call(server.ma3_apply_preset_to_cue, "4.1", "1", 10, name="New"),
     "merge": lambda: call(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2, fade_in=7, name="Changed"),

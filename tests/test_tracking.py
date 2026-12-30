@@ -10,6 +10,8 @@ from fake_ma3 import Value
 from ma3_mcp import server
 from ma3_mcp.errors import MA3Error
 
+pytestmark = pytest.mark.usefixtures("careful")
+
 RED = {"ColorRGB_R": 100, "ColorRGB_G": 0, "ColorRGB_B": 0}
 
 
@@ -336,7 +338,7 @@ def test_another_sequence_with_the_same_cues(console):
     before = state(console)
     head = "Sequence 2, which has the same cues as sequence 1, is running in cue 3"
     for e in (error(server.ma3_set_cue_values, "1 Thru 10", {"Dimmer": 0}, 3), error(server.ma3_delete_cue, 3), error(server.ma3_set_cue_timing, 3, fade_in=1)):
-        assert e.code == "would_change_stage" and f"{head}, which is the cue you " in str(e)
+        assert e.code == "would_change_stage" and f"{head}, which is the cue " in str(e)
     assert f"{head}, where this would change 10 values by tracking" in str(error(server.ma3_apply_preset_to_cue, "4.2", "1 Thru 5", 2))
     assert f"{head} and cue 4.5 is next and would start by itself" in str(error(server.ma3_set_cue_trigger, 4.5, "Follow"))
     assert state(console) == before and console.stage_changes == []

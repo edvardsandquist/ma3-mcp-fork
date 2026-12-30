@@ -223,6 +223,7 @@ def aimed(console):
     return console
 
 
+@pytest.mark.usefixtures("careful")
 def test_aimed_by_xyz(aimed):
     e = error(server.ma3_set_positions, [{"fixtures": "11 Thru 12", "x": 1}])
     assert (e.code, e.ran) == ("would_change_stage", "no") and "Fixture 11 is aimed" in str(e)
@@ -236,6 +237,7 @@ def test_aimed_by_xyz(aimed):
     assert error(server.ma3_undo_change, undo).code == "would_change_stage"
 
 
+@pytest.mark.usefixtures("careful")
 def test_the_truss_with_an_aimed_fixture(aimed):
     truss = aimed.add_fixture(300, "Truss", ())
     inside = aimed.add_fixture(301, None, (*SPOT, *XYZ), parent=truss)
